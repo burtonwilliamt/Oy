@@ -67,7 +67,7 @@ impl Client {
         self.clock = clock;
     }
 
-    /// The phone's clock `ms` off (spec 6.2: signed requests are within 5 minutes of the hub's).
+    /// The phone's clock `ms` off (spec 4.1: signed requests are within 5 minutes of the hub's).
     pub fn set_clock_skew(&mut self, ms: i64) {
         self.skew_ms = ms;
     }
@@ -77,7 +77,7 @@ impl Client {
         self.passed_ms += ms;
     }
 
-    /// How far off the hub told this device's clock is (spec 6.2), ms.
+    /// How far off the hub told this device's clock is (spec 4.1), ms.
     pub fn hub_offset_for_tests(&self) -> i64 {
         self.hub_offset_ms.get()
     }
@@ -105,7 +105,7 @@ impl Client {
 
     /// This account's access key as a delivery shows it (`Yo-Access`), once its profile key is made.
     pub fn access_key_for_tests(&self) -> Option<String> {
-        self.state.profile_key.map(|key| yo_wire::b64(&access_key(&key)))
+        self.state.profile_key.map(|key| yoip::b64(&access_key(&key)))
     }
 
     pub fn reset_recovery_limits_for_tests(&mut self) {

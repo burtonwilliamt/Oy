@@ -1,4 +1,4 @@
-//! The Yo client core (spec/v1.md): sessions, delivery and the outbox for iOS and Android; the platform supplies
+//! The Yo client core (yoip/SPEC.md): sessions, delivery and the outbox for iOS and Android; the platform supplies
 //! HTTP and opens the local database.
 
 mod aead;
@@ -13,8 +13,8 @@ pub mod help;
 mod hub;
 pub mod identity;
 pub mod keychain;
-pub mod legacy;
 pub mod media;
+pub mod migrations;
 pub mod net;
 mod outbox;
 mod prekeys;
@@ -35,11 +35,11 @@ pub use testing::{Memory, Saved};
 
 pub use error::{Error, Result};
 pub use net::{Response, Transport};
-pub use yo_wire::api::anonymous as anonymous_request;
-pub use yo_wire::api::{Backup, Push, SupportThread, BACKUP_VERSION, REPORT_ABUSE, REPORT_OTHER, REPORT_SPAM};
-pub use yo_wire::content::{Content, Media};
-/// Usernames as the hub takes and compares them (spec 3.3), for the apps.
-pub use yo_wire::{handle, unb64};
+pub use yoip::net::api::anonymous as anonymous_request;
+pub use yoip::net::api::{Backup, Push, SupportThread, BACKUP_VERSION, REPORT_ABUSE, REPORT_OTHER, REPORT_SPAM};
+pub use yoip::protocol::content::{Content, Media};
+/// Usernames as the hub takes and compares them (spec 2.2), for the apps.
+pub use yoip::{net::handle, unb64};
 
 use identity::Key;
 use libsignal_protocol::{
@@ -52,24 +52,24 @@ use state::{hex, unhex, Contact, DecryptionError, DevicePayload, Outgoing, Regis
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use yo_wire::api::{self, status};
-use yo_wire::content::Message;
-use yo_wire::envelope::{ForDevice, Payload, Plain, KIND_MESSAGE, KIND_PLAINTEXT, KIND_PREKEY};
-use yo_wire::handle::{same_name, Handle, KIND_USER, KIND_USERNAME};
-use yo_wire::hubsig;
-use yo_wire::limits::{MAX_INBOX_FETCH, PREKEY_REFILL_BELOW, PREKEY_TARGET};
-use yo_wire::request::{HEADER_DEVICE, HEADER_SIGNATURE, HEADER_TIME};
-use yo_wire::{decode, encode, sha256, DeviceId as HubDeviceId, UserId};
+use yoip::net::api::{self, status};
+use yoip::net::handle::{same_name, Handle, KIND_USER, KIND_USERNAME};
+use yoip::net::hubsig;
+use yoip::net::limits::{MAX_INBOX_FETCH, PREKEY_REFILL_BELOW, PREKEY_TARGET};
+use yoip::net::request::{HEADER_DEVICE, HEADER_SIGNATURE, HEADER_TIME};
+use yoip::protocol::content::Message;
+use yoip::protocol::envelope::{ForDevice, Payload, Plain, KIND_MESSAGE, KIND_PLAINTEXT, KIND_PREKEY};
+use yoip::{decode, encode, sha256, DeviceId as HubDeviceId, UserId};
 
 const OUTBOX_KEPT_MS: u64 = 30 * 24 * 3600 * 1000;
 const OUTBOX_PER_RECIPIENT: usize = 1_000;
-/// The signed prekey and the last resort Kyber prekey are replaced this often (spec 4.1)...
+/// The signed prekey and the last resort Kyber prekey are replaced this often (spec 3.1)...
 const ROTATE_EVERY_MS: u64 = 7 * 24 * 3600 * 1000;
 /// ... and the ones replaced kept this long (wall clock): a session started with one may still wait at the hub.
 const RETIRED_KEPT_MS: u64 = 31 * 24 * 3600 * 1000;
-/// One-time prekeys of each kind kept: lookups that never lead to a message use them up at the hub (spec 4.6).
+/// One-time prekeys of each kind kept: lookups that never lead to a message use them up at the hub (spec 3.2).
 const ONE_TIME_KEPT: usize = 4 * PREKEY_TARGET as usize;
-/// A saved signing time at most this far ahead of the clock is kept as the floor of the next (spec 6.2).
+/// A saved signing time at most this far ahead of the clock is kept as the floor of the next (spec 4.1).
 const SIGN_AHEAD_MS: u64 = 60 * 1000;
 /// Session message hashes remembered against redelivery.
 const SEEN: usize = 2000;
@@ -78,10 +78,10 @@ const KEPT_FOR_RESEND: usize = 64;
 /// Saves from before multi-device (sent messages without their devices, received ids without the sending device)
 /// are read until 1 March 2027 (UTC); a device not opened since starts those afresh. Remove the fallbacks then.
 pub(crate) const LEGACY_UNTIL_MS: u64 = 1_803_859_200_000;
-/// A sender certificate holds a day at the hub (spec 6.1); used for an hour less by this device's own clock.
+/// A sender certificate holds a day at the hub (spec 4.1); used for an hour less by this device's own clock.
 const CERTIFICATE_USED_MS: u64 = 23 * 3600 * 1000;
 
-/// A new profile key (Signal's, zkgroup): 32 bytes, sent to contacts (spec 4.10).
+/// A new profile key (Signal's, zkgroup): 32 bytes, sent to contacts (spec 3.3).
 fn new_profile_key() -> [u8; 32] {
     zkgroup::profiles::ProfileKey::generate(identity::random()).get_bytes()
 }
@@ -95,14 +95,15 @@ fn access_key(profile_key: &[u8; 32]) -> [u8; api::ACCESS_KEY_LEN] {
 fn test_trust_roots() -> Vec<Key> {
     #[cfg(feature = "test-support")]
     {
-        let private = libsignal_protocol::PrivateKey::deserialize(&yo_wire::envelope::TEST_TRUST_ROOT).expect("a key");
+        let private =
+            libsignal_protocol::PrivateKey::deserialize(&yoip::protocol::envelope::TEST_TRUST_ROOT).expect("a key");
         let public = private.public_key().expect("a key").public_key_bytes().try_into().expect("32 bytes");
         vec![public]
     }
     #[cfg(not(feature = "test-support"))]
     Vec::new()
 }
-/// How often a payload may make this device ask the hub for a user's device (spec 4.4).
+/// How often a payload may make this device ask the hub for a user's device (spec 3.2).
 const ROSTER_ASK_EVERY_MS: u64 = 60 * 1000;
 /// Lookups a day that unopened payloads may cause, by default: the rest of the hub's allowance (6.6) stays for the
 /// app. A bot the hub does not limit raises it (`set_recovery_lookups_per_day`).
@@ -118,10 +119,10 @@ pub const GUEST_EVENTS: usize = 2048;
 const REGISTER_TRIES: usize = 2;
 /// How often a send updates its view of a user's device and tries again before it leaves the rest to the next call.
 const DEVICE_ROUNDS: usize = 3;
-/// A contact whose app is too old for sessions is asked about again at most this often (spec 4.2).
+/// A contact whose app is too old for sessions is asked about again at most this often (spec 3.1).
 const OUTDATED_RETRY_MS: u64 = 3600 * 1000;
 
-/// Errors that say "not now", not "never" (spec 6.6): no network, `429`, `426`, `507`, `5xx`.
+/// Errors that say "not now", not "never" (spec 4.1): no network, `429`, `426`, `507`, `5xx`.
 pub fn retryable(error: &Error) -> bool {
     match error {
         Error::Network(_) | Error::Clock => true,
@@ -146,7 +147,7 @@ pub enum Event {
     Message { user: String, sent_at_ms: u64, content: Content },
     /// A contact's name.
     Profile { user: String, name: String },
-    /// A contact's account key changed: a verification is reset and must be confirmed before sending (spec 3.4).
+    /// A contact's account key changed: a verification is reset and must be confirmed before sending (spec 2.3).
     IdentityChanged { user: String },
     /// A Yo (with a photo or video or not) from `user` to a group (id, hex): `groups()` describes it.
     GroupMessage { group: String, user: String, sent_at_ms: u64, content: Content },
@@ -172,7 +173,7 @@ pub struct OutboxEntry {
     pub retry_at_ms: Option<u64>,
     /// It goes sealed (their key and a sender certificate here); else identified.
     pub sealed: bool,
-    /// It goes as a request: their profile key is not here (spec 4.10).
+    /// It goes as a request: their profile key is not here (spec 3.3).
     pub request: bool,
 }
 
@@ -216,13 +217,13 @@ pub struct ContactInfo {
     pub gone: bool,
     /// Its app is too old for sessions: what is sent to it waits until it is updated (`Error::Outdated`).
     pub outdated: bool,
-    /// A contact said yes to, or one this account added or wrote to; else a request (spec 4.10).
+    /// A contact said yes to, or one this account added or wrote to; else a request (spec 3.3).
     pub accepted: bool,
     /// Declares itself a bot, as the hub said last.
     pub bot: bool,
 }
 
-/// A session with one device of a contact, for the app to show (spec 4).
+/// A session with one device of a contact, for the app to show (spec 3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInfo {
     /// The device's key (hex).
@@ -312,8 +313,10 @@ impl Whois {
 }
 
 /// A username the hub tells, if it is one.
-fn spelled(username: Option<yo_wire::VLBytes>) -> Option<String> {
-    username.and_then(|n| String::from_utf8(n.into()).ok()).filter(|n| yo_wire::handle::check_username_form(n).is_ok())
+fn spelled(username: Option<yoip::VLBytes>) -> Option<String> {
+    username
+        .and_then(|n| String::from_utf8(n.into()).ok())
+        .filter(|n| yoip::net::handle::check_username_form(n).is_ok())
 }
 
 /// A request signed under the client and sent without it, so the client's lock is not held for the round trip.
@@ -352,13 +355,13 @@ fn gone_for_good(status: u16) -> bool {
     matches!(status, status::NOT_FOUND | status::BAD_REQUEST | status::TOO_LARGE)
 }
 
-/// How long a `429` that names no time holds the deliveries sharing its limit (spec 6.6; the hub's bucket refills
+/// How long a `429` that names no time holds the deliveries sharing its limit (spec 4.1; the hub's bucket refills
 /// evenly): not tried again with the next send or sync.
 const LIMIT_WAIT_MS: u64 = 5_000;
 /// How long a `429` to one of the outbox's session lookups holds them (a day's allowance, 6.6).
 const LOOKUP_LIMIT_WAIT_MS: u64 = 60_000;
 
-/// A delivery's answer that ends it: taken, refused for good, or a request the recipient refuses (spec 4.10).
+/// A delivery's answer that ends it: taken, refused for good, or a request the recipient refuses (spec 3.3).
 fn settled(status: u16, item: &Delivery) -> bool {
     status == status::ACCEPTED
         || (status == status::FORBIDDEN && item.access.is_none() && !item.endorsed)
@@ -374,22 +377,22 @@ pub struct Deliveries {
 }
 
 struct Delivery {
-    /// The recipient's profile key whose access key it shows; none: a request (spec 4.10).
+    /// The recipient's profile key whose access key it shows; none: a request (spec 3.3).
     access: Option<[u8; 32]>,
-    /// Without the profile key, a group send token for the recipient instead (spec 4.9): a contact's as well.
+    /// Without the profile key, a group send token for the recipient instead (spec 3.4): a contact's as well.
     endorsed: bool,
-    /// Sealed with this device's sender certificate; else identified (none to hand), signed (spec 6.1).
+    /// Sealed with this device's sender certificate; else identified (none to hand), signed (spec 4.1).
     sealed: bool,
     seq: u64,
     user: String,
     path: String,
     headers: Vec<(String, String)>,
     envelope: Vec<u8>,
-    /// The nonce a `409` must be signed for (spec 6.10), in `headers` too.
+    /// The nonce a `409` must be signed for (spec 4.1), in `headers` too.
     nonce: Option<[u8; hubsig::NONCE_LEN]>,
 }
 
-/// Whether a carried key of `generation` replaces the one held: only a later generation does (spec 4.10).
+/// Whether a carried key of `generation` replaces the one held: only a later generation does (spec 3.3).
 fn carried_key_taken(contact: &Contact, key: &[u8; 32], generation: u32) -> bool {
     match contact.profile_key {
         Some(held) if held == *key => true,
@@ -400,7 +403,7 @@ fn carried_key_taken(contact: &Contact, key: &[u8; 32], generation: u32) -> bool
 
 /// Whether a queued message is this account's profile key (type 10).
 fn is_key(item: &state::Outgoing) -> bool {
-    decode::<yo_wire::envelope::Plain>(&item.plain)
+    decode::<yoip::protocol::envelope::Plain>(&item.plain)
         .ok()
         .and_then(|plain| Message::decode(plain.content.as_slice()).ok())
         .is_some_and(|m| matches!(m.content, Content::ProfileKey(_)))
@@ -409,14 +412,14 @@ fn is_key(item: &state::Outgoing) -> bool {
 /// Sync copies and protocol traffic must never trigger a visible push.
 fn urgent(plain: &[u8], control_or_own: bool) -> bool {
     !control_or_own
-        && decode::<yo_wire::envelope::Plain>(plain)
+        && decode::<yoip::protocol::envelope::Plain>(plain)
             .ok()
             .filter(|plain| plain.to.is_none())
             .and_then(|plain| Message::decode(plain.content.as_slice()).ok())
             .is_some_and(|m| shown(&m.content) && !matches!(m.content, Content::Group(_)))
 }
 
-/// What a `429` holds back (spec 6.6), by the limit the hub names in its body.
+/// What a `429` holds back (spec 4.1), by the limit the hub names in its body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Limit {
     /// A request's bucket (4.10), or a recipient's inbound bytes (6.6): this recipient only, for the ms named.
@@ -444,7 +447,7 @@ fn limit_of(response: &Response) -> Option<Limit> {
     })
 }
 
-/// What a `429` holds back until when (`Client::monotonic`, ms; 0: nothing), by the limit it named (spec 6.6).
+/// What a `429` holds back until when (`Client::monotonic`, ms; 0: nothing), by the limit it named (spec 4.1).
 #[derive(Default, Clone, Copy)]
 struct Held {
     /// Every delivery: the sender's address (`ip`, `bytes`) or a limit not named.
@@ -502,7 +505,7 @@ impl Deliveries {
                 }
                 let answer = self.transport.request("POST", &item.path, &item.headers, &item.envelope);
                 let status = answer.as_ref().map_or(0, |r| r.status);
-                // A `429` holds back only what shares its limit (spec 6.6): a request's this recipient alone.
+                // A `429` holds back only what shares its limit (spec 4.1): a request's this recipient alone.
                 if let Some(limit) = answer.as_ref().ok().and_then(limit_of) {
                     limits.hit(limit);
                 }
@@ -556,7 +559,7 @@ pub struct Client {
     /// with every send and sync would spend the day's. Not saved.
     lookup_wait: BTreeMap<String, u64>,
     /// Until when (`monotonic`) a `429` holds every delivery (the address's limit), and what goes signed (the
-    /// device's), and the session lookups the outbox makes (spec 6.6). Not saved: a restart tries once more.
+    /// device's), and the session lookups the outbox makes (spec 4.1). Not saved: a restart tries once more.
     held_until: Held,
     /// An envelope was made (and its ratchet moved) since the state was last saved: saved before anything leaves.
     envelopes_unsaved: std::cell::Cell<bool>,
@@ -580,9 +583,9 @@ pub struct Client {
     replaced: std::cell::Cell<bool>,
     probe_requests: Vec<(String, [u8; 32])>,
     connect_requests: Vec<connect::ConnectRequest>,
-    /// The hub's public keys the app ships (spec 6.10): answers that hand out keys must be signed by one of them.
+    /// The hub's public keys the app ships (spec 4.1): answers that hand out keys must be signed by one of them.
     hub_keys: Vec<Key>,
-    /// Sender-certificate trust roots (spec 6.1): none, nothing sealed opens or is sent.
+    /// Sender-certificate trust roots (spec 4.1): none, nothing sealed opens or is sent.
     trust_roots: Vec<Key>,
     /// Lookups a day that unopened payloads may cause (`RECOVERY_LOOKUPS_PER_DAY`).
     recovery_lookups_per_day: u32,
@@ -596,7 +599,7 @@ pub struct Client {
     hub_offset_ms: std::cell::Cell<i64>,
     /// Time passed in tests beyond the monotonic clock's (`pass_time_for_tests`).
     passed_ms: u64,
-    /// The hub's zkgroup public params the app pins (spec 4.9, `set_zk_params`): none, no groups.
+    /// The hub's zkgroup public params the app pins (spec 3.4, `set_zk_params`): none, no groups.
     zk: Option<zkgroup::ServerPublicParams>,
     /// Today's group auth credential, for the day it is (seconds), fetched once a day.
     group_auth: Option<(u64, zkgroup::auth::AuthCredentialWithPniZkc)>,
@@ -607,10 +610,10 @@ pub struct Client {
     endorsed_sent: u64,
 }
 
-/// Request headers with the nonce a signed answer is asked for (spec 6.10), if any.
+/// Request headers with the nonce a signed answer is asked for (spec 4.1), if any.
 fn with_nonce(mut headers: Vec<(String, String)>, nonce: Option<[u8; hubsig::NONCE_LEN]>) -> Vec<(String, String)> {
     if let Some(nonce) = nonce {
-        headers.push((hubsig::NONCE_HEADER.to_owned(), yo_wire::b64(&nonce)));
+        headers.push((hubsig::NONCE_HEADER.to_owned(), yoip::b64(&nonce)));
     }
     headers
 }
@@ -619,7 +622,7 @@ fn with_nonce(mut headers: Vec<(String, String)>, nonce: Option<[u8; hubsig::NON
 fn validate_roster(devices: &[api::Device]) -> Result<()> {
     let mut keys = BTreeSet::new();
     let mut numbers = BTreeSet::new();
-    if devices.len() > yo_wire::limits::MAX_DEVICES
+    if devices.len() > yoip::net::limits::MAX_DEVICES
         || devices.iter().any(|d| !(1..=127).contains(&d.id) || !keys.insert(d.key) || !numbers.insert(d.id))
     {
         return Err(Error::Protocol("invalid device roster"));
@@ -627,7 +630,7 @@ fn validate_roster(devices: &[api::Device]) -> Result<()> {
     Ok(())
 }
 
-/// An answer that hands out keys, checked against the pinned hub keys and its signature cut off (spec 6.10).
+/// An answer that hands out keys, checked against the pinned hub keys and its signature cut off (spec 4.1).
 pub(crate) fn hub_signed<'a>(
     keys: &[Key],
     nonce: Option<&[u8; hubsig::NONCE_LEN]>,
@@ -653,16 +656,16 @@ fn wall_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
-/// The time and signature headers of a signed request (spec 6.2), signed by `sign` (XEdDSA).
+/// The time and signature headers of a signed request (spec 4.1), signed by `sign` (XEdDSA).
 fn signature_headers(
-    sign: impl FnOnce(&[u8]) -> [u8; yo_wire::SIGNATURE_LEN],
+    sign: impl FnOnce(&[u8]) -> [u8; yoip::SIGNATURE_LEN],
     method: &str,
     path: &str,
     time: u64,
     body_hash: &[u8; 32],
 ) -> Vec<(String, String)> {
-    let signature = sign(&yo_wire::request::to_be_signed_hash(method, path, time, body_hash));
-    vec![(HEADER_TIME.to_owned(), time.to_string()), (HEADER_SIGNATURE.to_owned(), yo_wire::b64(&signature))]
+    let signature = sign(&yoip::net::request::to_be_signed_hash(method, path, time, body_hash));
+    vec![(HEADER_TIME.to_owned(), time.to_string()), (HEADER_SIGNATURE.to_owned(), yoip::b64(&signature))]
 }
 
 fn user_bytes(user: &str) -> Result<UserId> {
@@ -724,8 +727,8 @@ fn shown(content: &Content) -> bool {
 impl Client {
     // ---- registration and state ----
 
-    /// Registers this device with a username (spec 6.4): a new account, or with `account_secret` from the backup
-    /// (spec 7) the same user again, replacing its old device. `409`: the name is taken by another key.
+    /// Registers this device with a username (spec 4.2): a new account, or with `account_secret` from the backup
+    /// (spec 2.4) the same user again, replacing its old device. `409`: the name is taken by another key.
     pub fn register_username(
         transport: Arc<dyn Transport>,
         username: &str,
@@ -757,7 +760,7 @@ impl Client {
         Ok(client)
     }
 
-    /// A device with its keys and its registration (spec 6.4) made, not yet sent.
+    /// A device with its keys and its registration (spec 4.2) made, not yet sent.
     fn registering(
         transport: Arc<dyn Transport>,
         username: &str,
@@ -777,7 +780,7 @@ impl Client {
         client.state.username = Some(String::from_utf8_lossy(handle.value.as_slice()).into_owned());
         // A restored account fetches its storage once registered, so its blocks hold before the first message.
         client.state.storage_fetched = account_secret.is_none();
-        // A new account has this one device: no own roster to ask for until a day has passed (spec 4.7).
+        // A new account has this one device: no own roster to ask for until a day has passed (spec 3.2).
         if account_secret.is_none() {
             client.state.own_roster_at = (client.clock)().max(1);
             client.state.own_roster_known = true;
@@ -805,6 +808,7 @@ impl Client {
                 match self.lookup(&mine, 0, Vec::new()) {
                     Ok((found, _)) if found.devices.iter().any(|d| d.key == self.state.device_key) => {
                         self.state.user_id = hex(&found.user_id);
+                        self.state.attestation.at_registration = true;
                         self.state.device_number =
                             found.devices.iter().find(|d| d.key == self.state.device_key).map_or(0, |me| me.id);
                         self.state.registering = None;
@@ -844,12 +848,12 @@ impl Client {
         self.persist()
     }
 
-    /// The account key's secret: what the backup seals (spec 7), so a new phone registers with it.
+    /// The account key's secret: what the backup seals (spec 2.4), so a new phone registers with it.
     pub fn account_secret(&self) -> [u8; 32] {
         self.state.account_secret
     }
 
-    /// Stores the backup record at the hub, replacing the one before (spec 7). `409`: another account's locator.
+    /// Stores the backup record at the hub, replacing the one before (spec 2.4). `409`: another account's locator.
     pub fn put_backup(&mut self, backup: &api::Backup) -> Result<()> {
         backup.check()?;
         let response = self.signed("PUT", api::BACKUP, &encode(backup))?;
@@ -857,7 +861,7 @@ impl Client {
         expect(response, status::NO_CONTENT).map(drop)
     }
 
-    /// Whether a username (NFC) is free, also in other spellings and look-alikes (spec 6.3). `Refused(400)`: no
+    /// Whether a username (NFC) is free, also in other spellings and look-alikes (spec 4.1). `Refused(400)`: no
     /// username; `Refused(429)`: asked too often.
     pub fn username_free(transport: &dyn Transport, username: &str) -> Result<bool> {
         let response = transport.request("GET", &api::username_path(username), &[], &[]).map_err(Error::Network)?;
@@ -868,7 +872,7 @@ impl Client {
         }
     }
 
-    /// A device's keys, certificate, first prekeys, and the proof of possession over its handle (spec 6.4).
+    /// A device's keys, certificate, first prekeys, and the proof of possession over its handle (spec 4.2).
     fn new_device(
         transport: Arc<dyn Transport>,
         handle: &Handle,
@@ -912,8 +916,9 @@ impl Client {
         let response = expect(self.transport.request("POST", path, &[], body).map_err(Error::Network)?, status::OK)?;
         let registered: api::Registered = decode(&response.body)?;
         self.state.user_id = hex(&registered.user_id);
+        self.state.attestation.at_registration = true;
         self.state.device_number = registered.device_id;
-        // A restored account keeps the name it has at the hub now, whatever the backup had (spec 6.4).
+        // A restored account keeps the name it has at the hub now, whatever the backup had (spec 4.2).
         self.state.username = registered.username.map(|name| String::from_utf8_lossy(name.as_slice()).into_owned());
         Ok(())
     }
@@ -989,7 +994,7 @@ impl Client {
         self.recovery_lookups_per_day = lookups;
     }
 
-    /// Pins the hub's sender-certificate trust roots (spec 6.1), 32 bytes each (Curve25519).
+    /// Pins the hub's sender-certificate trust roots (spec 4.1), 32 bytes each (Curve25519).
     pub fn set_trust_roots(&mut self, keys: Vec<Key>) {
         self.trust_roots = keys;
     }
@@ -1056,7 +1061,7 @@ impl Client {
         }
     }
 
-    /// Pins the hub's public keys (spec 6.10); none: answers are not checked.
+    /// Pins the hub's public keys (spec 4.1); none: answers are not checked.
     pub fn set_hub_keys(&mut self, keys: Vec<Key>) {
         self.hub_keys = keys;
     }
@@ -1065,7 +1070,7 @@ impl Client {
         !self.hub_keys.is_empty()
     }
 
-    /// A fresh nonce for an answer that hands out keys, when keys are pinned (spec 6.10).
+    /// A fresh nonce for an answer that hands out keys, when keys are pinned (spec 4.1).
     fn hub_nonce(&self) -> Option<[u8; hubsig::NONCE_LEN]> {
         self.hub_key_pinned().then(identity::random::<{ hubsig::NONCE_LEN }>)
     }
@@ -1149,7 +1154,7 @@ impl Client {
         let now = (self.clock)();
         let mut entries: Vec<OutboxEntry> = Vec::new();
         for item in &self.state.outbox {
-            let group = decode::<yo_wire::envelope::Plain>(&item.plain)
+            let group = decode::<yoip::protocol::envelope::Plain>(&item.plain)
                 .ok()
                 .and_then(|plain| Message::decode(plain.content.as_slice()).ok())
                 .and_then(|m| m.group)
@@ -1209,12 +1214,12 @@ impl Client {
         self.state.deferred.len()
     }
 
-    /// Envelopes waiting to be taken by the hub; not those held for a blocked user (spec 4.8).
+    /// Envelopes waiting to be taken by the hub; not those held for a blocked user (spec 3.3).
     pub fn waiting(&self) -> usize {
         self.state.outbox.iter().filter(|item| !self.blocked(&item.user)).count()
     }
 
-    /// Whether what waits for `user` waits for this recipient alone: a request past its bucket (`429`, spec 4.10: it
+    /// Whether what waits for `user` waits for this recipient alone: a request past its bucket (`429`, spec 3.3: it
     /// goes by itself at the hub's time, or at once when their key comes, a yes), their inbox full (`507`) or limited,
     /// no session to be had. The app says it on their row ("Waiting to Send"), never in the banner.
     pub fn request_held(&self, user: &str) -> bool {
@@ -1261,7 +1266,7 @@ impl Client {
         wall_ms().saturating_add_signed(self.skew_ms)
     }
 
-    /// The hub's time as this device knows it: its wall clock corrected by what the hub told (spec 6.2).
+    /// The hub's time as this device knows it: its wall clock corrected by what the hub told (spec 4.1).
     pub(crate) fn wall(&self) -> u64 {
         self.device_wall().saturating_add_signed(self.hub_offset_ms.get())
     }
@@ -1278,7 +1283,7 @@ impl Client {
     /// one.
     pub(crate) fn hub_told_time(&self, response: &Response) -> bool {
         let told =
-            (response.status == status::UNAUTHORIZED).then(|| yo_wire::request::clock_of(&response.body)).flatten();
+            (response.status == status::UNAUTHORIZED).then(|| yoip::net::request::clock_of(&response.body)).flatten();
         if let Some(hub) = told {
             let offset = hub as i64 - self.device_wall() as i64;
             self.hub_offset_ms.set(offset);
@@ -1341,7 +1346,7 @@ impl Client {
             self.records.commit();
         } else {
             self.records.rollback();
-            // The recovery lookup limits hold though the payload that used them failed (spec 4.6).
+            // The recovery lookup limits hold though the payload that used them failed (spec 3.2).
             let (asked, lookups) = (std::mem::take(&mut self.state.roster_asked), self.state.recovery_lookups);
             self.state = state;
             self.state.roster_asked = asked;
@@ -1591,7 +1596,7 @@ impl Client {
                 self.state.own_roster_at = (self.clock)().max(1);
                 if !std::mem::replace(&mut self.state.own_roster_known, true) {
                     // Joined an account with devices: they hold this one until it writes to them.
-                    self.queue_sync(yo_wire::content::SyncMessage::StorageChanged)?;
+                    self.queue_sync(yoip::protocol::content::SyncMessage::StorageChanged)?;
                 }
             }
             Err(error) => {
@@ -1603,7 +1608,7 @@ impl Client {
         self.persist()
     }
 
-    /// Starts a session with the user's device from its bundle: PQXDH, against the account key's identity (spec 4.1).
+    /// Starts a session with the user's device from its bundle: PQXDH, against the account key's identity (spec 3.1).
     fn take_bundles(&mut self, user: &str, account_key: Key, bundles: &[api::Bundle]) -> Result<()> {
         let identity = signal::identity_of(&account_key)?;
         for bundle in bundles {
@@ -1715,7 +1720,7 @@ impl Client {
     }
 
     /// One encryption per addressed device, advanced together in the caller's transaction: a payload each, with its
-    /// one copy (spec 4.4, Signal's per-device message), and the roster they were made for.
+    /// one copy (spec 3.2, Signal's per-device message), and the roster they were made for.
     fn encrypt_for(
         &mut self,
         user: &str,
@@ -1797,7 +1802,7 @@ impl Client {
         if contact.account_key != account_key {
             let known = contact.account_key != [0; 32];
             contact.account_key = account_key;
-            // A verified contact's new key is held until confirmed: the warning before the message (spec 3.4).
+            // A verified contact's new key is held until confirmed: the warning before the message (spec 2.3).
             contact.unconfirmed |= contact.verified;
             contact.verified = false;
             self.forget_device(user);
@@ -1863,7 +1868,7 @@ impl Client {
         !self.devices_of(user).is_empty()
     }
 
-    /// Starts writing to whoever `handle` names (spec 4.2), with a bundle; returns the user id.
+    /// Starts writing to whoever `handle` names (spec 3.1), with a bundle; returns the user id.
     fn start_chat(&mut self, handle: &Handle) -> Result<String> {
         let (found, username) = self.lookup(handle, api::LOOKUP_PREKEYS, Vec::new())?;
         let peer = hex(&found.user_id);
@@ -1890,7 +1895,7 @@ impl Client {
             let contact = c.state.contacts.get_mut(&peer).ok_or(Error::Internal("contact"))?;
             contact.chat |= !contact.probe_service;
             contact.profile_due = contact.chat && c.state.name.is_some();
-            // Added from here: accepted, and told this account's profile key (spec 4.10).
+            // Added from here: accepted, and told this account's profile key (spec 3.3).
             if !contact.accepted {
                 contact.accepted = true;
                 contact.key_due = true;
@@ -1925,7 +1930,7 @@ impl Client {
         Ok(())
     }
 
-    /// Writing to someone accepts them (spec 4.10): they get this account's profile key and its name.
+    /// Writing to someone accepts them (spec 3.3): they get this account's profile key and its name.
     fn accept_writing(&mut self, user: &str) {
         let name = self.state.name.is_some();
         if let Some(contact) = self.state.contacts.get_mut(user).filter(|c| !c.accepted && (!c.probe_service || c.chat))
@@ -1956,7 +1961,7 @@ impl Client {
         }
     }
 
-    /// Sends a message: starts writing to the user if this device has not yet (spec 4.2).
+    /// Sends a message: starts writing to the user if this device has not yet (spec 3.1).
     pub fn send(&mut self, to: &str, content: Content) -> Result<Vec<Event>> {
         let result = self.send_inner(to, content);
         self.finish_sent(result)
@@ -2002,7 +2007,7 @@ impl Client {
         self.promote_contact(&peer);
         self.accept_writing(&peer);
         self.send_profiles();
-        // Saved with the message and the due profile key ahead of it, or not made at all (spec 4.7); its envelope is
+        // Saved with the message and the due profile key ahead of it, or not made at all (spec 3.2); its envelope is
         // made in the same step, so one save precedes its leaving.
         self.atomic(|c| {
             c.queue_key(&peer)?;
@@ -2363,7 +2368,7 @@ impl Client {
         self.finish_receiving(result)
     }
 
-    // ---- contacts and requests (spec 4.10) ----
+    // ---- contacts and requests (spec 3.3) ----
 
     /// This account's profile key: made once, its check told to the hub, sent to every contact due it.
     fn profile_keys(&mut self) -> Result<()> {
@@ -2373,7 +2378,7 @@ impl Client {
     /// `deliver` false: the keys queued go with the caller's outbox, and the hub is told in a later round, after them.
     fn profile_keys_with(&mut self, deliver: bool) -> Result<()> {
         if self.state.profile_key.is_none() {
-            // A new phone goes on with the key in the storage (spec 6.9): fetched first. Not now: later.
+            // A new phone goes on with the key in the storage (spec 4.3): fetched first. Not now: later.
             match self.storage_fetched() {
                 Err(error) if retryable(&error) => return Ok(()),
                 other => other?,
@@ -2430,7 +2435,7 @@ impl Client {
     }
 
     /// Queues the profile key for `user` if due, ahead of what waits for them, so their answer comes as a contact's,
-    /// not a request (spec 4.10). Without a key yet, `profile_keys` sends it later.
+    /// not a request (spec 3.3). Without a key yet, `profile_keys` sends it later.
     fn queue_key(&mut self, user: &str) -> Result<()> {
         let Some(key) = self.state.profile_key else { return Ok(()) };
         if user == self.state.user_id
@@ -2456,7 +2461,7 @@ impl Client {
         self.state.groups.values().any(|g| g.accepted && !g.left && g.members.iter().any(|m| m == user))
     }
 
-    /// Neither an accepted contact nor a member of a group joined: whom a request comes from (spec 4.10).
+    /// Neither an accepted contact nor a member of a group joined: whom a request comes from (spec 3.3).
     pub(crate) fn stranger(&self, user: &str) -> bool {
         !self.in_joined_group(user) && self.state.contacts.get(user).is_none_or(|c| !c.accepted)
     }
@@ -2492,7 +2497,7 @@ mod handle_tests {
 
     #[test]
     fn urgency_is_only_visible_content_and_never_sync_or_control() {
-        use yo_wire::content::{GroupTag, Media};
+        use yoip::protocol::content::{GroupTag, Media};
         let tag = GroupTag { key: [1; 32], revision: 1 };
         let media = Media { id: [1; 16], key: [2; 32], sha256: [3; 32], size: 32, width: 1, height: 1 };
         let cases = vec![
@@ -2519,7 +2524,7 @@ mod handle_tests {
                     Message { sent_at_ms: 1, group, content: content.clone() }.encode().unwrap()
                 };
                 for to in [None, Some([5; 16])] {
-                    let plain = encode(&yo_wire::envelope::Plain { to, content: message.clone().into() });
+                    let plain = encode(&yoip::protocol::envelope::Plain { to, content: message.clone().into() });
                     assert_eq!(urgent(&plain, false), expected && to.is_none(), "{content:?}, {to:?}");
                     assert!(!urgent(&plain, true), "control reply or own-account copy, including group sync");
                 }
@@ -2532,7 +2537,7 @@ mod handle_tests {
     fn decryption_error_resends_remain_silent_after_reload() {
         let mut client = Client::registering(Arc::new(Offline), "RESEND", None, None, None, Push::none()).unwrap();
         let message = Message { sent_at_ms: 1, group: None, content: Content::Yo }.encode().unwrap();
-        let plain = encode(&yo_wire::envelope::Plain { to: None, content: message.into() });
+        let plain = encode(&yoip::protocol::envelope::Plain { to: None, content: message.into() });
         client.enqueue_with_urgency("other", plain, true);
         let item = client.state.outbox.back().unwrap();
         let value = serde_json::to_value(item).unwrap();
@@ -2575,7 +2580,7 @@ mod handle_tests {
         }
     }
 
-    /// A hub that checks only the time of a signed request against its own clock (spec 6.2): outside the window
+    /// A hub that checks only the time of a signed request against its own clock (spec 4.1): outside the window
     /// `401` telling its time (the second field added: a hub that keeps telling a time that will not do), else `204`.
     struct ClockHub(std::sync::Mutex<Vec<u64>>, i64);
     impl Transport for ClockHub {
@@ -2589,10 +2594,10 @@ mod handle_tests {
             let time: u64 = headers.iter().find(|(n, _)| n == HEADER_TIME).unwrap().1.parse().unwrap();
             self.0.lock().unwrap().push(time);
             let now = wall_ms();
-            match now.abs_diff(time) > yo_wire::limits::MAX_SKEW_MS || self.1 != 0 {
+            match now.abs_diff(time) > yoip::net::limits::MAX_SKEW_MS || self.1 != 0 {
                 true => Ok(Response {
                     status: status::UNAUTHORIZED,
-                    body: yo_wire::request::clock_body(now.saturating_add_signed(self.1)),
+                    body: yoip::net::request::clock_body(now.saturating_add_signed(self.1)),
                 }),
                 false => Ok(Response { status: status::NO_CONTENT, body: Vec::new() }),
             }
@@ -2752,7 +2757,7 @@ mod handle_tests {
 
     fn yo() -> Vec<u8> {
         let message = Message { sent_at_ms: 1, group: None, content: Content::Yo }.encode().unwrap();
-        encode(&yo_wire::envelope::Plain { to: None, content: message.into() })
+        encode(&yoip::protocol::envelope::Plain { to: None, content: message.into() })
     }
 
     /// The banner stayed on though every Yo went: a bot's echo queues a receipt, on its way (or waiting) just as the
@@ -2761,7 +2766,7 @@ mod handle_tests {
     fn a_receipt_or_a_yo_on_its_way_is_no_waiting_banner() {
         let mut client = Client::registering(Arc::new(Offline), "INFLIGHT", None, None, None, Push::none()).unwrap();
         let receipt = Message { sent_at_ms: 1, group: None, content: Content::Receipt }.encode().unwrap();
-        client.enqueue("bot", encode(&yo_wire::envelope::Plain { to: None, content: receipt.into() }));
+        client.enqueue("bot", encode(&yoip::protocol::envelope::Plain { to: None, content: receipt.into() }));
         assert_eq!((client.waiting(), client.waiting_unheld()), (1, 0), "a receipt is nothing the user sent");
         client.enqueue("friend", yo());
         client.delivering.insert("friend".into());
@@ -2901,7 +2906,7 @@ mod handle_tests {
         assert_eq!(contact.handles.last().map(String::as_str), Some("name19"), "a spelling replaces its name");
     }
 
-    /// Keys are ordered by their generation, never by a message's time (spec 4.10).
+    /// Keys are ordered by their generation, never by a message's time (spec 3.3).
     #[test]
     fn a_carried_key_replaces_only_an_older_one() {
         let mut contact = Contact { profile_key: Some([2; 32]), key_gen: 2, ..Contact::default() };

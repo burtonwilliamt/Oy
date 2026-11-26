@@ -1,7 +1,7 @@
-//! The product rules only the Android app uses (`yo_product`'s Android variants).
+//! The product rules only the Android app uses (`yo_ui`'s Android variants).
 
-use yo_product::list::Kind;
-use yo_product::{self as product, Language};
+use yo_ui::list::Kind;
+use yo_ui::{self as product, Language};
 
 /// Whether a friend may be on a widget: not blocked, not a request, not gone.
 #[uniffi::export]

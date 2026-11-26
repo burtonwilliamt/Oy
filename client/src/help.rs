@@ -1,10 +1,10 @@
-//! Help (spec 6.4): the support thread, reports of users, crash and error reports. Each goes by a random install id
+//! Help (spec 4.2): the support thread, reports of users, crash and error reports. Each goes by a random install id
 //! (`api::HEADER_INSTALL`), made and kept on the phone alone, never by the account and never signed: the hub cannot
 //! tie any of it to an account. Losing the id loses the thread.
 
 use crate::{expect, refused, Error, Result, Transport};
-use yo_wire::api::{self, status};
-use yo_wire::{decode, encode, UserId};
+use yoip::net::api::{self, status};
+use yoip::{decode, encode, UserId};
 
 /// A new install id: 128 random bits as 32 lowercase hex digits.
 pub fn new_install_id() -> String {
@@ -57,7 +57,7 @@ pub fn report(transport: &dyn Transport, install: &str, user: UserId, reason: u8
     }
 }
 
-/// A crash or error report, a JSON object of strings (core/README.md, Telemetry), as the app made it: the hub's
+/// A crash or error report, a JSON object of strings (README.md, Telemetry), as the app made it: the hub's
 /// status, so the app keeps what it should send again (5xx, 429) and drops what the hub will never take (4xx). A
 /// crash still queued as plain text by the first builds goes as the same report in JSON (`legacy_crash`).
 pub fn send_diagnostic(transport: &dyn Transport, install: &str, kind: Diagnostic, report: &[u8]) -> Result<u16> {
@@ -82,7 +82,7 @@ fn legacy_crash(text: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let meta: Vec<&str> = lines.first().unwrap_or(&"").split(" · ").collect();
     let field = |i: usize| meta.get(i).map(|v| v.trim()).filter(|v| !v.is_empty()).unwrap_or("?");
-    let hash = crate::state::hex(&yo_wire::sha256(text.as_bytes())[..16]);
+    let hash = crate::state::hex(&yoip::sha256(text.as_bytes())[..16]);
     let uuid = format!("{}-{}-{}-{}-{}", &hash[..8], &hash[8..12], &hash[12..16], &hash[16..20], &hash[20..32]);
     let frames: String = lines.iter().skip(2).copied().collect::<Vec<_>>().join("\n").chars().take(40_000).collect();
     serde_json::json!({"uuid": uuid, "app": field(0), "os": field(1), "model": field(2),

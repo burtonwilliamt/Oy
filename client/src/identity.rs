@@ -1,10 +1,10 @@
-//! Identities (spec 3): the account key, a libsignal identity key pair (Curve25519), vouches for devices by XEdDSA.
+//! Identities (spec 2): the account key, a libsignal identity key pair (Curve25519), vouches for devices by XEdDSA.
 
 use crate::error::{Error, Result};
 use crate::signal::identity_of;
 use libsignal_protocol::{Fingerprint, IdentityKey, IdentityKeyPair, PrivateKey};
-use yo_wire::cert::{self, DeviceCertificate};
-use yo_wire::KEY_LEN;
+use yoip::net::cert::{self, DeviceCertificate};
+use yoip::KEY_LEN;
 
 pub type Key = [u8; KEY_LEN];
 
@@ -21,7 +21,7 @@ pub fn new_account_secret() -> Key {
     pair.private_key().serialize().try_into().expect("a Curve25519 private key is 32 bytes")
 }
 
-/// The account's identity key pair from its secret (spec 3, 4.1): the session identity and the sealed sender's.
+/// The account's identity key pair from its secret (spec 2, 3.1): the session identity and the sealed sender's.
 pub fn account_pair(secret: &Key) -> Result<IdentityKeyPair> {
     let private = PrivateKey::deserialize(secret).map_err(|_| Error::Internal("account key"))?;
     let public = private.public_key().map_err(|_| Error::Internal("account key"))?;
@@ -34,7 +34,7 @@ pub fn account_key(pair: &IdentityKeyPair) -> Key {
 }
 
 /// The account key's XEdDSA signature over `message` (libsignal's `calculate_signature`).
-pub fn sign(pair: &IdentityKeyPair, message: &[u8]) -> [u8; yo_wire::SIGNATURE_LEN] {
+pub fn sign(pair: &IdentityKeyPair, message: &[u8]) -> [u8; yoip::SIGNATURE_LEN] {
     let signature = pair.private_key().calculate_signature(message, &mut rand::rng()).expect("a Curve25519 key signs");
     (*signature).try_into().expect("an XEdDSA signature is 64 bytes")
 }
@@ -44,8 +44,8 @@ pub fn certify(account: &IdentityKeyPair, device_key: &[u8]) -> DeviceCertificat
     DeviceCertificate { account_key: account_key(account), signature: sign(account, &cert::to_be_signed(device_key)) }
 }
 
-/// An XEdDSA signature by the Curve25519 private key `secret` (a device's auth key, spec 6.2).
-pub fn sign_with(secret: &Key, message: &[u8]) -> [u8; yo_wire::SIGNATURE_LEN] {
+/// An XEdDSA signature by the Curve25519 private key `secret` (a device's auth key, spec 4.1).
+pub fn sign_with(secret: &Key, message: &[u8]) -> [u8; yoip::SIGNATURE_LEN] {
     let private = PrivateKey::deserialize(secret).expect("32 bytes are a Curve25519 private key");
     let signature = private.calculate_signature(message, &mut rand::rng()).expect("a Curve25519 key signs");
     (*signature).try_into().expect("an XEdDSA signature is 64 bytes")
@@ -57,9 +57,9 @@ pub fn public_of(secret: &Key) -> Key {
     private.public_key().expect("a public key").public_key_bytes().try_into().expect("32 bytes")
 }
 
-pub use yo_wire::legacy::legacy_account_secret;
+pub use crate::migrations::keychain_v1::legacy_account_secret;
 
-/// Signal's safety number: its fingerprint version and hash iterations (spec 3.4).
+/// Signal's safety number: its fingerprint version and hash iterations (spec 2.3).
 const FINGERPRINT_VERSION: u32 = 2;
 const FINGERPRINT_ITERATIONS: u32 = 5200;
 
@@ -70,7 +70,7 @@ fn fingerprint(me: (&[u8], &Key), them: (&[u8], &Key)) -> Result<Fingerprint> {
         .map_err(|_| Error::Internal("fingerprint"))
 }
 
-/// The safety number of two users (spec 3.4): 60 digits in twelve fives, the same on both sides.
+/// The safety number of two users (spec 2.3): 60 digits in twelve fives, the same on both sides.
 pub fn safety_number(me: (&[u8], &Key), them: (&[u8], &Key)) -> Result<String> {
     let digits = fingerprint(me, them)?.display_string().map_err(|_| Error::Internal("fingerprint"))?;
     let fives: Vec<&str> = digits.as_bytes().chunks(5).map(|five| std::str::from_utf8(five).unwrap_or("")).collect();

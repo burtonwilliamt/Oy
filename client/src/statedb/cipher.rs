@@ -96,7 +96,7 @@ impl Cipher {
             conn.pragma_update(None, "synchronous", "FULL").map_err(sqlite_error)?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sqlite_error)?;
             if version(&tx)? == 0 {
-                tx.execute_batch(include_str!("../../migrations/V0001__initial_state.sql")).map_err(sqlite_error)?;
+                tx.execute_batch(include_str!("schema.sql")).map_err(sqlite_error)?;
                 tx.execute(
                     "UPDATE state_meta SET key_check = ?1 WHERE id = 1",
                     [seal(&cipher.key, ["state_meta", "1", "", "key_check"], b"yo state v3")?],

@@ -1,4 +1,4 @@
-//! The sessions (spec 4): libsignal's PQXDH and Double Ratchet with SPQR, over a store sealed with the state. The
+//! The sessions (spec 3): libsignal's PQXDH and Double Ratchet with SPQR, over a store sealed with the state. The
 //! account key is the identity key, so a contact checks every session against the key it pinned. A peer device's
 //! `ProtocolAddress` is the user id as an ACI and the device's number.
 
@@ -126,7 +126,7 @@ pub fn address(user: &[u8; 16], slot: u8) -> Result<ProtocolAddress> {
     Ok(ProtocolAddress::new(Aci::from_uuid_bytes(*user).service_id_string(), device))
 }
 
-/// libsignal's store as entries the state seals (spec 2); the identity key pair is the account's, never stored.
+/// libsignal's store as entries the state seals (spec 1.3); the identity key pair is the account's, never stored.
 /// One part per store trait, as libsignal borrows several at once.
 pub struct Records {
     pub sessions: Sessions,
@@ -285,7 +285,7 @@ impl Records {
         self.sessions.0.remove(&session_key(address));
     }
 
-    /// Signal's answer to a `DecryptionErrorMessage` (spec 4.6): archives the session if it still sends with
+    /// Signal's answer to a `DecryptionErrorMessage` (spec 3.2): archives the session if it still sends with
     /// `ratchet_key`, so the next message starts a new one. Whether it did.
     pub fn archive_if_current(&mut self, address: &ProtocolAddress, ratchet_key: &PublicKey) -> bool {
         let key = session_key(address);
@@ -349,15 +349,15 @@ impl Records {
     }
 
     /// A new one-time EC prekey, saved: its public part for the hub.
-    pub fn new_prekey(&mut self, id: u32) -> Result<yo_wire::api::Prekey> {
+    pub fn new_prekey(&mut self, id: u32) -> Result<yoip::net::api::Prekey> {
         let pair = KeyPair::generate(&mut rand::rng());
         let record = PreKeyRecord::new(PreKeyId::from(id), &pair);
         self.prekeys.0.insert(id.to_string(), record.serialize().map_err(signal)?);
-        Ok(yo_wire::api::Prekey { id, key: pair.public_key.serialize().to_vec().into() })
+        Ok(yoip::net::api::Prekey { id, key: pair.public_key.serialize().to_vec().into() })
     }
 
     /// A new signed EC prekey, saved, signed by the identity key.
-    pub fn new_signed(&mut self, id: u32, now_ms: u64) -> Result<yo_wire::api::SignedPrekey> {
+    pub fn new_signed(&mut self, id: u32, now_ms: u64) -> Result<yoip::net::api::SignedPrekey> {
         let pair = KeyPair::generate(&mut rand::rng());
         let public = pair.public_key.serialize();
         let signature = self
@@ -369,18 +369,18 @@ impl Records {
         let record =
             SignedPreKeyRecord::new(SignedPreKeyId::from(id), Timestamp::from_epoch_millis(now_ms), &pair, &signature);
         self.signed.0.insert(id.to_string(), record.serialize().map_err(signal)?);
-        Ok(yo_wire::api::SignedPrekey { id, key: public.to_vec().into(), signature: signature.to_vec().into() })
+        Ok(yoip::net::api::SignedPrekey { id, key: public.to_vec().into(), signature: signature.to_vec().into() })
     }
 
     /// A new Kyber prekey, saved, signed by the identity key: a one-time one or a last resort.
-    pub fn new_kyber(&mut self, id: u32, last_resort: bool) -> Result<yo_wire::api::SignedPrekey> {
+    pub fn new_kyber(&mut self, id: u32, last_resort: bool) -> Result<yoip::net::api::SignedPrekey> {
         let record = KyberPreKeyRecord::generate(KYBER, KyberPreKeyId::from(id), self.identities.pair.private_key())
             .map_err(signal)?;
         let public = record.public_key().map_err(signal)?.serialize();
         let signature = record.signature().map_err(signal)?;
         let prefix = if last_resort { "kl" } else { "k" };
         self.kyber.keys.insert(format!("{prefix}/{id}"), record.serialize().map_err(signal)?);
-        Ok(yo_wire::api::SignedPrekey { id, key: public.to_vec().into(), signature: signature.into() })
+        Ok(yoip::net::api::SignedPrekey { id, key: public.to_vec().into(), signature: signature.into() })
     }
 }
 
@@ -403,7 +403,7 @@ impl IdentityKeyStore for Identities {
         Ok(IdentityChange::from_changed(changed))
     }
 
-    /// Only the identity of the account key pinned for the user (spec 4.1): the client says which before each use.
+    /// Only the identity of the account key pinned for the user (spec 3.1): the client says which before each use.
     async fn is_trusted_identity(&self, address: &ProtocolAddress, identity: &IdentityKey, _: Direction) -> R<bool> {
         Ok(self.trusted.as_ref().is_some_and(|(name, trusted)| name == address.name() && trusted == identity))
     }

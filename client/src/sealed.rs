@@ -1,9 +1,10 @@
-//! Sealed sender (spec 6.1), libsignal's: every envelope is a sealed sender v1 message to the recipient's account
+//! Sealed sender (spec 4.1), libsignal's: every envelope is a sealed sender v1 message to the recipient's account
 //! key, with the sender's certificate from the hub and the payload, padded to exactly one bucket. The recipient checks
 //! the certificate against its pinned trust roots at the time the hub took the envelope.
 //! Without a certificate an envelope goes identified: the padded payload, signed by the sending device, as Signal's.
 
 use crate::error::{Error, Result};
+#[cfg(feature = "test-support")]
 use crate::identity::Key;
 use crate::signal;
 use libsignal_protocol::{
@@ -11,8 +12,12 @@ use libsignal_protocol::{
     Direction, IdentityChange, IdentityKey, IdentityKeyPair, IdentityKeyStore, ProtocolAddress, PublicKey,
     SenderCertificate, SignalProtocolError, Timestamp, UnidentifiedSenderMessageContent,
 };
-use yo_wire::envelope::{self, BUCKETS};
-use yo_wire::UserId;
+use yoip::protocol::envelope;
+#[cfg(feature = "test-support")]
+use yoip::protocol::envelope::BUCKETS;
+use yoip::protocol::sealed;
+pub use yoip::protocol::sealed::roots;
+use yoip::UserId;
 
 /// A sender certificate is fetched anew once it has less than this left (the hub's hold a day).
 pub const REFRESH_MS: u64 = 2 * 3600 * 1000;
@@ -48,11 +53,6 @@ impl IdentityKeyStore for Between {
     }
 }
 
-/// The pinned trust roots as libsignal's keys (32 bytes each, as the apps write them).
-pub fn roots(keys: &[Key]) -> Vec<PublicKey> {
-    keys.iter().filter_map(|k| PublicKey::from_djb_public_key_bytes(k).ok()).collect()
-}
-
 /// Seals `payload` from the holder of `own` to the account `recipient`: an envelope of exactly one bucket.
 pub fn seal(
     certificate: &SenderCertificate,
@@ -76,24 +76,7 @@ pub fn seal(
         .map_err(signal::signal)?;
         signal::now(sealed_sender_encrypt_from_usmc(&address, &usmc, &store, &mut rand::rng())).map_err(signal::signal)
     };
-    let needed = envelope::HEADER + payload.len();
-    // What sealing adds (the certificate, keys, MACs, protobuf lengths), measured: the padding makes up the rest.
-    let overhead = make(needed)?.len() - needed;
-    for bucket in BUCKETS {
-        let Some(mut size) = bucket.checked_sub(overhead).filter(|s| *s >= needed) else { continue };
-        // A length's varint may grow by a byte on the way up: a few rounds settle it.
-        for _ in 0..3 {
-            let sealed = make(size)?;
-            if sealed.len() == bucket {
-                return Ok(sealed);
-            }
-            match (size + bucket).checked_sub(sealed.len()).filter(|s| *s >= needed) {
-                Some(next) => size = next,
-                None => break,
-            }
-        }
-    }
-    Err(Error::Protocol("too large"))
+    sealed::seal(payload.len(), make, Error::Protocol("too large"))
 }
 
 /// An opened envelope: the payload and who the certificate names (`None`: identified, the session says who).
@@ -106,11 +89,7 @@ pub struct Opened {
 /// Opens an envelope sealed to `own`, the certificate checked against `roots` at `received_ms`, when the hub took
 /// it, as Signal checks at the server's timestamp.
 pub fn open(own: &IdentityKeyPair, sealed: &[u8], roots: &[PublicKey], received_ms: u64) -> Result<Opened> {
-    if !BUCKETS.contains(&sealed.len()) {
-        return Err(Error::Protocol("not a bucket"));
-    }
-    if sealed[0] == yo_wire::VERSION {
-        let payload = envelope::unpad(sealed, &BUCKETS)?.to_vec();
+    if let Some(payload) = sealed::identified(sealed).map_err(Error::Protocol)? {
         return Ok(Opened { sender: None, payload });
     }
     let store = Between { own: *own, them: *own.identity_key() };
@@ -165,7 +144,7 @@ pub mod testing {
     /// The payload and the sender certificate of an envelope sealed to the account with `account_secret`.
     pub fn open(account_secret: &[u8; 32], sealed: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
         // Identified (a request, or none in date): the payload padded, no certificate.
-        if sealed.first() == Some(&yo_wire::VERSION) {
+        if sealed.first() == Some(&yoip::VERSION) {
             return Ok((envelope::unpad(sealed, &BUCKETS)?.to_vec(), Vec::new()));
         }
         let own = crate::identity::account_pair(account_secret)?;

@@ -63,7 +63,7 @@ impl Client {
         // They stay out of the state while the batch is received: each envelope's transaction copies the state.
         // A sender is parked by its account key only once one of its messages opened (or a key no contact here has,
         // whose first message waits for its lookup): a payload names any account it likes, and a forgery naming a
-        // contact must never hold back the contact's own messages (spec 4.6).
+        // contact must never hold back the contact's own messages (spec 3.2).
         let sender_of = |opened: &[u8]| opened.get(16..).and_then(|p| decode::<Payload>(p).ok()).map(|p| p.account_key);
         let mut kept: BTreeSet<Key> = BTreeSet::new();
         let mut refreshed = BTreeSet::new();
@@ -86,7 +86,7 @@ impl Client {
             self.bound_guest_events();
         }
         for item in inbox.items {
-            // Not sealed to this account, or its sender certificate was not good when the hub took it (spec 6.1).
+            // Not sealed to this account, or its sender certificate was not good when the hub took it (spec 4.1).
             let payload = match self.open(item.envelope.as_slice(), item.received_ms) {
                 Ok(payload) => payload,
                 Err(error) => {
@@ -288,7 +288,7 @@ impl Client {
         }
     }
 
-    /// Opens an envelope (spec 6.1): what `receive` takes is the user its certificate names (16 zero bytes when
+    /// Opens an envelope (spec 4.1): what `receive` takes is the user its certificate names (16 zero bytes when
     /// identified) and the payload. The certificate must name the payload's device and account key.
     pub(super) fn open(&self, envelope: &[u8], received_ms: u64) -> Result<Vec<u8>> {
         let own = identity::account_pair(&self.state.account_secret)?;
@@ -432,7 +432,7 @@ impl Client {
         let plaintext = match decrypted {
             Ok(plaintext) => plaintext,
             Err(error) => {
-                // A session out of step (spec 4.6): a `DecryptionErrorMessage` goes to that device so it starts a new
+                // A session out of step (spec 3.2): a `DecryptionErrorMessage` goes to that device so it starts a new
                 // session and resends. Also for an unseen "duplicate" made with used message keys by a sender whose
                 // state went back. Only to the user's known device at its number (the hub asked at most once a minute),
                 // at most `KEPT_FOR_RESEND` per contact; someone not pinned here is pinned for it only when the hub
@@ -529,7 +529,7 @@ impl Client {
         }
     }
 
-    /// A carried profile key with its generation: taken unless older than the one held (spec 4.10).
+    /// A carried profile key with its generation: taken unless older than the one held (spec 3.3).
     pub(super) fn take_key_carried(&mut self, user: &str, key: [u8; 32], generation: u32) {
         let Some(contact) = self.state.contacts.get_mut(user) else { return };
         if carried_key_taken(contact, &key, generation) {
@@ -538,7 +538,7 @@ impl Client {
         }
     }
 
-    /// The one way a contact's key is taken: kept, also in the storage (spec 6.9), and what waits for them goes now as
+    /// The one way a contact's key is taken: kept, also in the storage (spec 4.3), and what waits for them goes now as
     /// a contact's. A type 10 tells no generation: the one held stays the bound until a content message tells it
     /// (4.10).
     pub(crate) fn adopt_key(&mut self, user: &str, key: [u8; 32]) {
@@ -551,7 +551,7 @@ impl Client {
         self.refused_until_read.remove(user);
     }
 
-    /// A message from `user` came identified (spec 4.10): an accepted contact or joined group member gets the current
+    /// A message from `user` came identified (spec 3.3): an accepted contact or joined group member gets the current
     /// key back at once, at most once an hour per key, so a missed key heals and request limits bind only strangers.
     pub(super) fn identified_from(&mut self, user: &str) -> Result<()> {
         let now = (self.clock)();
@@ -608,7 +608,7 @@ impl Client {
             self.first_time(user, device, plaintext);
             return Ok(());
         }
-        // The carried key is kept even from a blocked user: after an unblock theirs is a contact's again (spec 4.10).
+        // The carried key is kept even from a blocked user: after an unblock theirs is a contact's again (spec 3.3).
         if let Some((key, generation)) = Message::profile_key_of(plaintext) {
             self.take_key_carried(user, key, generation);
         }
@@ -616,7 +616,7 @@ impl Client {
         if self.blocked(user) && !matches!(message.content, Content::Group(_) | Content::ProfileKey(_)) {
             return Ok(());
         }
-        // Requests off (spec 4.10): a stranger's content is dropped unseen and unanswered; so is what a stranger sends
+        // Requests off (spec 3.3): a stranger's content is dropped unseen and unanswered; so is what a stranger sends
         // to a group not joined (a group a stranger made with this account in it is a request too), a Yo or a change.
         // A group known and not fetched yet holds its Yos until it is (`release_held` decides).
         if !self.state.requests_open && self.stranger(user) {
@@ -640,7 +640,7 @@ impl Client {
         if !self.first_time(user, device, plaintext) {
             return Ok(());
         }
-        // Everything but a receipt gets a receipt so the ratchet moves on (spec 4.5); not a request yet (4.10).
+        // Everything but a receipt gets a receipt so the ratchet moves on (spec 3.2); not a request yet (4.10).
         if !matches!(message.content, Content::Receipt) {
             if let Some(contact) = self.state.contacts.get_mut(user).filter(|c| c.accepted && !c.blocked) {
                 contact.receipt_due = true;
@@ -673,7 +673,7 @@ impl Client {
                 let accepted = contact.accepted;
                 contact.receipt_due = accepted;
                 if !std::mem::replace(&mut contact.chat, true) {
-                    // A request (spec 4.10): no name goes to them until it is said yes to (`accept`).
+                    // A request (spec 3.3): no name goes to them until it is said yes to (`accept`).
                     contact.profile_due = accepted && self.state.name.is_some();
                     self.push_event(Event::NewChat { user: user.to_owned() });
                 }
@@ -684,7 +684,7 @@ impl Client {
         }
     }
 
-    /// A `DecryptionErrorMessage` from a contact's device (spec 4.6), taken as Signal does: the session is archived if
+    /// A `DecryptionErrorMessage` from a contact's device (spec 3.2), taken as Signal does: the session is archived if
     /// it still sends with the named ratchet key, and the message sent at the named time goes again if kept (else a
     /// receipt starts the new session). A forger (not the session's peer) gets at most a message the contact has
     /// already.
@@ -743,7 +743,7 @@ impl Client {
         Ok(())
     }
 
-    /// The receipts and decryption errors due (spec 4.5, 4.6).
+    /// The receipts and decryption errors due (spec 3.2, 3.2).
     pub(super) fn answer_due(&mut self) -> Result<()> {
         let due: Vec<(String, bool, Vec<DecryptionError>)> = self
             .state
@@ -777,7 +777,7 @@ impl Client {
     }
 }
 
-/// A copy's session message by its kind (spec 6.1).
+/// A copy's session message by its kind (spec 4.1).
 fn session_message(kind: u8, bytes: &[u8]) -> Result<CiphertextMessage> {
     match kind {
         KIND_PREKEY => PreKeySignalMessage::try_from(bytes).map(CiphertextMessage::PreKeySignalMessage),

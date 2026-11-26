@@ -1,7 +1,7 @@
 //! The iCloud Keychain's account item and the one-time sign-in of an old install (Migrations/KeychainV1.swift).
 
 use yo_core::keychain::Item;
-use yo_core::legacy::{self, Found, Shown, Source};
+use yo_core::migrations::keychain_v1::{self as legacy, Found, Shown, Source};
 
 #[uniffi::remote(Record)]
 #[uniffi(name = "SyncedItem")]

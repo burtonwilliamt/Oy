@@ -1,4 +1,4 @@
-//! Groups (spec 4.9): a small part of Signal's Groups v2 with zkgroup. The hub keeps each group encrypted under its
+//! Groups (spec 3.4): a small part of Signal's Groups v2 with zkgroup. The hub keeps each group encrypted under its
 //! master key with its revision and checks every request by zero-knowledge proof; members hold the key. A change is
 //! one revision on (of two at once, the loser is made again on the winner). A Yo goes to each member over the
 //! sessions, endorsed where the sender lacks a member's profile key, and names the revision so a member behind fetches.
@@ -6,10 +6,10 @@
 use crate::state::{hex, unhex, Group};
 use crate::{expect, refused, retryable, shown, user_bytes, Client, Content, Error, Event, Result};
 use libsignal_protocol::{Aci, Pni};
-use yo_wire::api::{self, status, GroupAction, GroupAnswer, NewMember};
-use yo_wire::content::{GroupKey, GroupTag, MAX_GROUP, MAX_NAME_LEN};
-use yo_wire::limits::MAX_BLOB_FETCHES;
-use yo_wire::{decode, encode};
+use yoip::net::api::{self, status, GroupAction, GroupAnswer, NewMember};
+use yoip::net::limits::MAX_BLOB_FETCHES;
+use yoip::protocol::content::{GroupKey, GroupTag, MAX_GROUP, MAX_NAME_LEN};
+use yoip::{decode, encode};
 use zkgroup::auth::{AuthCredentialWithPni, AuthCredentialWithPniZkc, AuthCredentialWithPniZkcResponse};
 use zkgroup::groups::{
     GroupMasterKey, GroupSecretParams, GroupSendEndorsement, GroupSendEndorsementsResponse, UuidCiphertext,
@@ -29,7 +29,7 @@ pub struct GroupView {
     pub revision: u32,
     /// This account is not in it (any more).
     pub left: bool,
-    /// Joined: else someone not yet a contact added this account to it, a request (spec 4.10).
+    /// Joined: else someone not yet a contact added this account to it, a request (spec 3.3).
     pub accepted: bool,
 }
 
@@ -100,7 +100,7 @@ enum Intent {
 }
 
 impl Client {
-    /// Pins the hub's zkgroup `ServerPublicParams` (spec 4.9); without them no group is made, changed or fetched.
+    /// Pins the hub's zkgroup `ServerPublicParams` (spec 3.4); without them no group is made, changed or fetched.
     pub fn set_zk_params(&mut self, bytes: &[u8]) -> Result<()> {
         self.zk = Some(zkgroup::deserialize(bytes).map_err(|_| Error::Protocol("not ServerPublicParams"))?);
         Ok(())
@@ -110,7 +110,7 @@ impl Client {
         self.zk.clone().ok_or(Error::Protocol("no group params pinned for this hub"))
     }
 
-    /// The groups this account is or was in (fetched at least once); with requests off (spec 4.10) none a stranger
+    /// The groups this account is or was in (fetched at least once); with requests off (spec 3.3) none a stranger
     /// added it to and it said no yes to.
     pub fn groups(&self) -> Vec<GroupView> {
         self.state
@@ -344,7 +344,7 @@ impl Client {
         self.wall() / 1000
     }
 
-    /// A group request (spec 4.9): unsigned, on the connection that names no account (`api::anonymous`); its zkgroup
+    /// A group request (spec 3.4): unsigned, on the connection that names no account (`api::anonymous`); its zkgroup
     /// proof is all that authorises it, so the hub never learns which account is in which group.
     fn zk_request(&self, method: &str, path: &str, body: &[u8]) -> Result<crate::Response> {
         debug_assert!(api::anonymous(method, path));
@@ -395,7 +395,7 @@ impl Client {
         }
     }
 
-    /// A profile key credential presentation for `user` holding `key` (spec 4.9): `None` one that does not verify;
+    /// A profile key credential presentation for `user` holding `key` (spec 3.4): `None` one that does not verify;
     /// `Refused(404)` the hub has no commitment of theirs, `Refused(403)` another key's.
     fn presentation(
         &mut self,
@@ -458,14 +458,14 @@ impl Client {
         if !unreadable.is_empty() {
             self.note(format!("group: {} entries no member can open", unreadable.len()));
         }
-        // Its name as a name may be (spec 4.9: 1 to 32 bytes, no control characters), else none.
+        // Its name as a name may be (spec 3.4: 1 to 32 bytes, no control characters), else none.
         let name = secret
             .decrypt_blob_with_padding(answer.state.title.as_slice())
             .ok()
             .and_then(|t| String::from_utf8(t).ok())
             .filter(|name| name.len() <= MAX_NAME_LEN && !name.chars().any(char::is_control))
             .unwrap_or_default();
-        // Endorsements (spec 4.9): for the members with their key in, as Signal's full members; a hub of before
+        // Endorsements (spec 3.4): for the members with their key in, as Signal's full members; a hub of before
         // endorsed every member. Each is checked against the entries it is for, and kept by their user.
         let mut endorsements = std::collections::BTreeMap::new();
         let mut endorsed_until = 0;
@@ -510,7 +510,7 @@ impl Client {
         }
         members.sort();
         let left = !members.contains(&me);
-        // Joined (spec 4.10): once said yes to, until this account is out (leaving says no; added back by a stranger it
+        // Joined (spec 3.3): once said yes to, until this account is out (leaving says no; added back by a stranger it
         // is a request again), or with its key in its entry, or added by itself or an accepted contact.
         let accepted = (old.accepted && !old.left && !left)
             || keyed
@@ -536,7 +536,7 @@ impl Client {
         self.state.groups.insert(id.to_owned(), group);
         // Its key into the account's storage, as Signal's: a new phone of this account fetches it at once.
         self.store_group(id);
-        // Its members get this account's profile key, so their Yos to the group come as a contact's (spec 4.10).
+        // Its members get this account's profile key, so their Yos to the group come as a contact's (spec 3.3).
         if joined {
             self.profile_key_due(&members);
         }
@@ -549,7 +549,7 @@ impl Client {
     }
 
     /// Yos held for this group: shown if the fetched group has their sender in it, else dropped; never a blocked one's,
-    /// nor with requests off a stranger's in a group not joined (spec 4.10).
+    /// nor with requests off a stranger's in a group not joined (spec 3.3).
     fn release_held(&mut self, id: &str) {
         let (theirs, rest): (Vec<_>, Vec<_>) =
             std::mem::take(&mut self.state.group_held).into_iter().partition(|(g, _)| g == id);
@@ -678,7 +678,7 @@ impl Client {
     }
 
     /// Entries no member can open, removed from each group joined that has them (by their bytes: any member may
-    /// remove any, spec 4.9); tried again after each read while they are there.
+    /// remove any, spec 3.4); tried again after each read while they are there.
     fn purge_groups(&mut self) -> Result<()> {
         let due: Vec<String> = (self.state.groups.iter())
             .filter(|(_, g)| g.accepted && !g.left && g.revision > 0 && !g.unreadable.is_empty())
@@ -735,7 +735,7 @@ impl Client {
             self.note("a Yo to a group from no member".into());
             return;
         }
-        // A receipt only in a group joined, or to a contact: a request gets nothing back (spec 4.10).
+        // A receipt only in a group joined, or to a contact: a request gets nothing back (spec 3.3).
         if let Some(contact) = self.state.contacts.get_mut(from).filter(|c| group.accepted || c.accepted) {
             contact.receipt_due = true;
         }
@@ -855,7 +855,7 @@ impl Client {
         }
     }
 
-    /// A group send token for `user` from a shared group (spec 4.9), base64url: sealed without their profile key.
+    /// A group send token for `user` from a shared group (spec 3.4), base64url: sealed without their profile key.
     pub(crate) fn group_send_token(&self, user: &str) -> Option<String> {
         let now = self.now_s();
         let group = self
@@ -867,7 +867,7 @@ impl Client {
         let endorsement: GroupSendEndorsement = zkgroup::deserialize(&compressed).ok()?;
         let token = endorsement.to_token(secret(&key_of(group).ok()?));
         let full = token.into_full_token(Timestamp::from_epoch_seconds(group.endorsed_until));
-        Some(yo_wire::b64(&zkgroup::serialize(&full)))
+        Some(yoip::b64(&zkgroup::serialize(&full)))
     }
 
     /// The hub refused a delivery's group send token: the endorsements for `user` are fetched anew before the next.
@@ -877,7 +877,7 @@ impl Client {
         }
     }
 
-    /// A session with each other member this device can reach (spec 4.2), without a chat of their own. One gone or
+    /// A session with each other member this device can reach (spec 3.1), without a chat of their own. One gone or
     /// without a device is left out (noted); one unreachable now fails the call.
     fn reach_all(&mut self, members: &[String]) -> Result<Vec<String>> {
         let mut reached = Vec::new();
@@ -888,7 +888,7 @@ impl Client {
             }
             if !self.has_chat(member) {
                 let chat = self.state.contacts.get(member).is_some_and(|c| c.chat);
-                match self.start_chat(&yo_wire::handle::Handle::user(&user_bytes(member)?)) {
+                match self.start_chat(&yoip::net::handle::Handle::user(&user_bytes(member)?)) {
                     Ok(_) => {}
                     Err(error) if not_now(&error) => return Err(error),
                     // A verified member's new key, not confirmed yet: theirs waits in the outbox until it is.
@@ -910,7 +910,7 @@ impl Client {
 
     /// Queues the same content for each recipient.
     pub(crate) fn queue(&mut self, users: &[String], group: Option<GroupTag>, content: Content) -> Result<()> {
-        // Media already sent to some members (a lost answer, sent again) goes only to the rest (spec 4.7, 5).
+        // Media already sent to some members (a lost answer, sent again) goes only to the rest (spec 3.2, 3.2).
         let users: Vec<String> = match &content {
             Content::Photo(media) | Content::Video { media, .. } => {
                 let in_group = group.as_ref().map(|g| &g.key);
@@ -923,21 +923,21 @@ impl Client {
         }
         let sent_at_ms = self.next_sent_at();
         let keep = shown(&content);
-        // A Yo to accepted contacts or joined members carries the profile key (spec 4.10); never to a request.
+        // A Yo to accepted contacts or joined members carries the profile key (spec 3.3); never to a request.
         let accepted = users.iter().all(|user| {
             self.in_joined_group(user) || self.state.contacts.get(user).is_some_and(|c| c.accepted && !c.blocked)
         });
         let key = self.state.profile_key.filter(|_| accepted).map(|key| (key, self.state.profile_key_gen.max(1)));
-        let message = yo_wire::content::Message { sent_at_ms, group, content }.encode_with_key(key)?;
+        let message = yoip::protocol::content::Message { sent_at_ms, group, content }.encode_with_key(key)?;
         for user in &users {
-            self.enqueue(user, encode(&yo_wire::envelope::Plain { to: None, content: message.clone().into() }));
+            self.enqueue(user, encode(&yoip::protocol::envelope::Plain { to: None, content: message.clone().into() }));
             if keep {
                 if let Some(contact) = self.state.contacts.get_mut(user) {
                     contact.sent.push_back(message.clone());
                     contact.sent_devices.insert(sent_at_ms, Vec::new());
                     while contact.sent.len() > crate::KEPT_FOR_RESEND {
                         if let Some(old) =
-                            contact.sent.pop_front().and_then(|m| yo_wire::content::Message::decode(&m).ok())
+                            contact.sent.pop_front().and_then(|m| yoip::protocol::content::Message::decode(&m).ok())
                         {
                             contact.sent_devices.remove(&old.sent_at_ms);
                         }

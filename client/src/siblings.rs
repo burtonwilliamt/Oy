@@ -1,10 +1,10 @@
-//! What one device of an account tells its other devices (spec 5, Signal's sync messages): the threads it showed
+//! What one device of an account tells its other devices (spec 3.2, Signal's sync messages): the threads it showed
 //! and that the storage changed. A device that joined after this one gets nothing from here until it has written
 //! here itself (`siblings_held`): one the hub lists again after it was replaced, its keys gone, never does. (One
 //! whose keys someone has can write: against that, as in Signal, the app is told of every device added.) None of it
 //! is an app event.
 use super::*;
-use yo_wire::content::{Read, SyncMessage, MAX_READ};
+use yoip::protocol::content::{Read, SyncMessage, MAX_READ};
 
 /// The most threads whose newest message is kept (`last_in`).
 const KEPT_THREADS: usize = 1000;

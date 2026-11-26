@@ -17,7 +17,7 @@ impl Client {
         self.last_request_ms = time;
         self.state.signed_until = time;
         let secret = self.state.auth_secret;
-        let mut headers = vec![(HEADER_DEVICE.to_owned(), yo_wire::b64(&self.state.device_id))];
+        let mut headers = vec![(HEADER_DEVICE.to_owned(), yoip::b64(&self.state.device_id))];
         headers.extend(signature_headers(|m| identity::sign_with(&secret, m), method, path, time, body_hash));
         (headers, time)
     }
@@ -37,7 +37,7 @@ impl Client {
     /// The answer to a request signed anew after a `401`: the time refused again though corrected by the hub's, the
     /// phone's clock is off beyond what this can mend (`Error::Clock`).
     pub(super) fn signed_again(&self, response: Response) -> Result<Response> {
-        match response.status == status::UNAUTHORIZED && yo_wire::request::clock_of(&response.body).is_some() {
+        match response.status == status::UNAUTHORIZED && yoip::net::request::clock_of(&response.body).is_some() {
             true => Err(Error::Clock),
             false => Ok(response),
         }
@@ -60,17 +60,19 @@ impl Client {
         Ok(response)
     }
 
-    /// Signs a request to send without the client; the signing clock is saved first (spec 6.2).
+    /// Signs a request to send without the client; the signing clock is saved first (spec 4.1).
     pub(super) fn request(&mut self, method: &'static str, path: &'static str, body: Vec<u8>) -> Result<Request> {
         let (headers, _) = self.sign(method, path, &body);
         self.persist()?;
         Ok(Request { transport: self.transport.clone(), method, path, headers, body })
     }
 
-    /// Whether to attest now (spec 6.11): registered, not attested yet, its wait over.
+    /// Whether to attest now (spec 4.2): registered, not attested yet, its wait over; a device registered with
+    /// attestation in place, or one from before it (`migrations::attest_old_devices`).
     pub fn attest_due(&self, now_ms: u64) -> bool {
         let schedule = &self.state.attestation;
-        !self.state.user_id.is_empty() && !schedule.attested && now_ms >= schedule.next_try_ms
+        let asked = schedule.at_registration || crate::migrations::attest_old_devices::due(&self.state);
+        asked && !self.state.user_id.is_empty() && !schedule.attested && now_ms >= schedule.next_try_ms
     }
 
     /// The signed challenge request, to send without the client.
@@ -119,12 +121,12 @@ impl Client {
 
     pub fn set_push(&mut self, push: Push) -> Result<()> {
         let response = self.signed("PUT", api::PUSH, &encode(&push))?;
-        // Its signing time kept (spec 6.3: one clock for every process of the device).
+        // Its signing time kept (spec 4.1: one clock for every process of the device).
         self.persist()?;
         expect(response, status::NO_CONTENT).map(drop)
     }
 
-    /// A lookup (spec 6.3): who a handle is and its username; with `LOOKUP_PREKEYS`, a bundle unless in `except`.
+    /// A lookup (spec 4.1): who a handle is and its username; with `LOOKUP_PREKEYS`, a bundle unless in `except`.
     pub(super) fn lookup(
         &mut self,
         handle: &Handle,
@@ -154,7 +156,7 @@ impl Client {
         let answer = hub_signed(&self.hub_keys, nonce.as_ref(), api::LOOKUP, &body, &response.body)?;
         let api::LookupBot { named, bot } = api::LookupBot::read(answer)?;
         crate::validate_roster(&named.found.devices)?;
-        if handle.kind == yo_wire::handle::KIND_USER && handle.value.as_slice() != named.found.user_id {
+        if handle.kind == yoip::net::handle::KIND_USER && handle.value.as_slice() != named.found.user_id {
             return Err(Error::Protocol("the hub answered for another user"));
         }
         let user = hex(&named.found.user_id);

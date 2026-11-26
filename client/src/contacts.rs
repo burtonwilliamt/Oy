@@ -4,7 +4,7 @@ use super::*;
 type Side = (Vec<u8>, Key);
 
 impl Client {
-    /// Says yes to a request (spec 4.10): a contact from now on, sent the profile key, the name and a receipt.
+    /// Says yes to a request (spec 3.3): a contact from now on, sent the profile key, the name and a receipt.
     pub fn accept(&mut self, who: &str) -> Result<Vec<Event>> {
         let result = (|| {
             let user = self.user_named(&Handle::parse(who)?)?.0;
@@ -36,7 +36,7 @@ impl Client {
         })
     }
 
-    /// Whether strangers may send requests (spec 4.10); off, the hub refuses them, and only contacts reach this
+    /// Whether strangers may send requests (spec 3.3); off, the hub refuses them, and only contacts reach this
     /// account.
     pub fn set_requests_open(&mut self, open: bool) -> Result<()> {
         self.state.requests_open = open;
@@ -77,7 +77,7 @@ impl Client {
         let result = (|| {
             Message { sent_at_ms: 0, group: None, content: Content::Profile { name: name.to_owned() } }.encode()?;
             self.state.name = Some(name.to_owned());
-            // Not to a request (spec 4.10): it gets the name with a yes.
+            // Not to a request (spec 3.3): it gets the name with a yes.
             for contact in self.state.contacts.values_mut().filter(|c| c.chat && c.accepted) {
                 contact.profile_due = true;
             }
@@ -179,7 +179,7 @@ impl Client {
         })
     }
 
-    /// Takes in what `Whois::send` said before a send by user id (spec 4.2): the contact is known by the name now, and
+    /// Takes in what `Whois::send` said before a send by user id (spec 3.1): the contact is known by the name now, and
     /// no other contact any more.
     pub fn whois_end(&mut self, name: &str, user: &str, username: Option<String>) -> Result<()> {
         let Ok(handle) = Handle::parse(name) else { return Ok(()) };
@@ -214,7 +214,7 @@ impl Client {
         Ok((user, shown))
     }
 
-    /// The safety number with a contact (spec 3.4): this user's id and account key, and theirs as pinned here.
+    /// The safety number with a contact (spec 2.3): this user's id and account key, and theirs as pinned here.
     pub fn safety_number(&self, who: &str) -> Result<String> {
         let ((mine, my_key), (theirs, key)) = self.safety_sides(who)?;
         identity::safety_number((&mine, &my_key), (&theirs, &key))
@@ -228,19 +228,19 @@ impl Client {
         Ok(((mine, self.my_account_key()), (theirs, key)))
     }
 
-    /// The safety number's QR code payload as this user shows it to a contact (spec 3.4).
+    /// The safety number's QR code payload as this user shows it to a contact (spec 2.3).
     pub fn safety_code(&self, who: &str) -> Result<Vec<u8>> {
         let ((mine, my_key), (theirs, key)) = self.safety_sides(who)?;
         identity::safety_code((&mine, &my_key), (&theirs, &key))
     }
 
-    /// Whether the code scanned off the contact's screen matches (spec 3.4, `compare`).
+    /// Whether the code scanned off the contact's screen matches (spec 2.3, `compare`).
     pub fn safety_code_matches(&self, who: &str, scanned: &[u8]) -> Result<bool> {
         let ((mine, my_key), (theirs, key)) = self.safety_sides(who)?;
         identity::safety_code_matches((&mine, &my_key), (&theirs, &key), scanned)
     }
 
-    /// Marks a contact verified (or not) after comparing safety numbers. Any contact can be verified (spec 3.4).
+    /// Marks a contact verified (or not) after comparing safety numbers. Any contact can be verified (spec 2.3).
     pub fn set_verified(&mut self, who: &str, verified: bool) -> Result<()> {
         let user = self.contact_user(who)?;
         // Saved, or not made at all: a change kept only in memory would hold until a restart undid it.
@@ -263,7 +263,7 @@ impl Client {
         })
     }
 
-    /// Blocks or unblocks a user by user id or any handle: nothing from them is shown or sent to them (spec 4.8).
+    /// Blocks or unblocks a user by user id or any handle: nothing from them is shown or sent to them (spec 3.3).
     pub fn set_blocked(&mut self, who: &str, blocked: bool) -> Result<()> {
         let (user, shown) = self.user_named(&Handle::parse(who)?)?;
         // Saved, or not made at all: a block only in memory would be lost on restart with what came meanwhile.
@@ -275,11 +275,11 @@ impl Client {
             if let Some(shown) = shown {
                 note_handle(c.state.contacts.get_mut(&user).expect("blocked"), shown);
             }
-            // Kept in the storage too, so a new phone has it (spec 6.9).
+            // Kept in the storage too, so a new phone has it (spec 4.3).
             c.storage_block(&user, blocked);
             c.persist()
         })?;
-        // The new key out now, so the blocked one's next delivery is a request (spec 4.10).
+        // The new key out now, so the blocked one's next delivery is a request (spec 3.3).
         match self.profile_keys() {
             Err(error) if retryable(&error) => {}
             other => other?,
@@ -292,7 +292,7 @@ impl Client {
     pub(crate) fn apply_block(&mut self, user: &str, blocked: bool) {
         let in_group = self.in_joined_group(user);
         let contact = self.state.contacts.entry(user.to_owned()).or_default();
-        // Unblocked: the key made at the block goes to them, else what they send comes as a request (spec 4.10).
+        // Unblocked: the key made at the block goes to them, else what they send comes as a request (spec 3.3).
         if contact.blocked && !blocked && !contact.key_given && (contact.accepted || in_group) {
             contact.key_due = true;
         }
@@ -308,7 +308,7 @@ impl Client {
         }
     }
 
-    /// Reports a user to the operator (spec 6.4): `api::REPORT_*`, by the install id, not by this account. Nothing
+    /// Reports a user to the operator (spec 4.2): `api::REPORT_*`, by the install id, not by this account. Nothing
     /// they sent goes with it.
     pub fn report(&mut self, who: &str, reason: u8, install: &str) -> Result<()> {
         let (user, _) = self.user_named(&Handle::parse(who)?)?;
@@ -320,7 +320,7 @@ impl Client {
         self.request("GET", api::CERTIFICATE, Vec::new())
     }
 
-    /// Deletes the account at the hub with everything it holds (spec 6.3); the app then forgets its state. `Replaced`:
+    /// Deletes the account at the hub with everything it holds (spec 4.1); the app then forgets its state. `Replaced`:
     /// this device was out already.
     pub fn delete_account(&mut self) -> Result<()> {
         let response = self.signed("DELETE", api::ACCOUNT, &[])?;

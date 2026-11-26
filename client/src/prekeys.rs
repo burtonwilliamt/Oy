@@ -1,7 +1,7 @@
 use super::*;
 
 impl Client {
-    /// Makes `fresh` one-time prekeys of each kind and, with `rotate`, a new signed prekey and last resort (spec 4.1).
+    /// Makes `fresh` one-time prekeys of each kind and, with `rotate`, a new signed prekey and last resort (spec 3.1).
     pub(super) fn make_prekeys(&mut self, fresh: u32, rotate: bool) -> Result<api::Prekeys> {
         let now = (self.clock)();
         let mut next = || {
@@ -22,7 +22,7 @@ impl Client {
         Ok(prekeys)
     }
 
-    /// Keeps the hub's prekeys (spec 4.1): one-time ones refilled, signed and last resort replaced weekly. Saved before
+    /// Keeps the hub's prekeys (spec 3.1): one-time ones refilled, signed and last resort replaced weekly. Saved before
     /// they leave and sent again as they are, so a lost answer costs no private keys.
     pub(super) fn refill(&mut self) -> Result<()> {
         let (body, fresh) = match self.state.prekeys.upload.clone() {
@@ -31,7 +31,7 @@ impl Client {
                 let left = self.state.prekeys.left;
                 let rotate = (self.clock)().saturating_sub(self.state.prekeys.signed_at) >= ROTATE_EVERY_MS;
                 if left >= PREKEY_REFILL_BELOW && !rotate {
-                    // Nothing to upload; retired keys still go when their month is over (spec 4.1).
+                    // Nothing to upload; retired keys still go when their month is over (spec 3.1).
                     if self.forget_retired() {
                         self.persist()?;
                     }

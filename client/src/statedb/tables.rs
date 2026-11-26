@@ -276,7 +276,7 @@ mod tests {
     #[test]
     fn reads_single_device_rows_with_their_sessions_and_queued_ciphertext() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(include_str!("../../migrations/V0001__initial_state.sql")).unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
         let user = crate::state::hex(&[2; 16]);
         let slot = Slot { key: [3; 32], slot: 7 };
         let mut state = State::default();
@@ -327,7 +327,7 @@ mod tests {
 
     fn db() -> Connection {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(include_str!("../../migrations/V0001__initial_state.sql")).unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
         db
     }
 
@@ -361,7 +361,7 @@ mod tests {
         for (field, list) in [("seen", &state.seen), ("received", &state.received)] {
             rows.remove(&(whole(field), String::new(), String::new()));
             for (index, hash) in list.iter().enumerate() {
-                put(&mut rows, field, "", &ordinal(index), json(&Value::String(yo_wire::b64(hash))));
+                put(&mut rows, field, "", &ordinal(index), json(&Value::String(yoip::b64(hash))));
             }
         }
         for ((kind, owner, entry), value) in &rows {

@@ -1,4 +1,5 @@
-//! Remove once every keychain item is v3.
+//! The keychain item v1/v2 and the old state files of an install from before the keys were libsignal's: signed in
+//! once, then gone. Remove once every keychain item is v3.
 use crate::keychain::{Item, ITEM_VERSION};
 use crate::{signal::Entries, state::State, Error, Result};
 use rusqlite::{Connection, OpenFlags};
@@ -41,7 +42,7 @@ pub struct Identity {
     pub secret: [u8; 32],
     /// `secret` is an Ed25519 seed, to convert with `legacy_account_secret`.
     pub ed25519: bool,
-    /// The key the hub's storage is still sealed under (spec 6.9): from the seed, or kept by a converted state.
+    /// The key the hub's storage is still sealed under (spec 4.3): from the seed, or kept by a converted state.
     pub storage_key: Option<[u8; 32]>,
 }
 
@@ -214,7 +215,7 @@ pub fn sign_in(
 }
 
 /// A state file of the build before the database (YoGPT's `state`), in today's form: the same device, its sessions
-/// and what waits, so the bot goes on without registering again (app/cli/README.md).
+/// and what waits, so the bot goes on without registering again (README.md, CLI).
 pub fn read_state(blob: &[u8], key: &[u8; 32]) -> Result<(State, Entries)> {
     let (version, mut json, records) = crate::state::open_legacy(blob, key)?;
     if version == 1 {
@@ -253,6 +254,15 @@ pub fn read_state(blob: &[u8], key: &[u8; 32]) -> Result<(State, Entries)> {
     Ok((serde_json::from_value(json).map_err(|_| Error::State)?, records))
 }
 
+/// A secret of a state from before the keys were libsignal's (an Ed25519 seed, of the account key or the auth key):
+/// the clamped scalar its X25519 form was (SHA-512 of the seed, its lower half clamped), so the account keeps the
+/// identity contacts' sessions know, and the hub's converted keys match.
+pub fn legacy_account_secret(seed: &[u8; 32]) -> [u8; 32] {
+    let hash = <sha2::Sha512 as sha2::Digest>::digest(seed);
+    let lower: [u8; 32] = hash[..32].try_into().expect("32 bytes");
+    libsignal_protocol::PrivateKey::deserialize(&lower).expect("32 bytes").serialize().try_into().expect("32 bytes")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,7 +277,7 @@ mod tests {
 
     fn stored(secret: u8) -> Item {
         let mut item =
-            crate::keychain::decode(include_bytes!("../../../tests/fixtures/keychain-v1/item-v3.json")).unwrap();
+            crate::keychain::decode(include_bytes!("../../../../tests/fixtures/keychain-v1/item-v3.json")).unwrap();
         item.user_id = vec![1; 16];
         item.account_key = vec![secret; 32];
         item

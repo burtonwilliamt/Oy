@@ -1,4 +1,11 @@
-//! The account item in the iCloud Keychain (spec 7): its JSON, as the iOS app has always written it.
+//! The account item in the iCloud Keychain (spec 2.4): its JSON, as the iOS app has always written it.
+//! One item per account and hub (name, user id, account key, recovery key); Android keeps the same item in Google
+//! Block Store under the same rules. A phone without an account registers with it at once (new device, new prekeys),
+//! only when exactly one item exists that is neither marked signed out nor the account this phone left. Signing out
+//! marks the item; account deletion deletes it. Key material leaves the phone only into a cloud end-to-end encrypted
+//! for the person (iCloud Keychain; Block Store only while `isEndToEndEncryptionAvailable()`, checked at each write),
+//! never Android Auto Backup or adb backup (`allowBackup=false`, data extraction rules exclude all), iCloud Drive or
+//! plain Google Drive; without such a cloud the backup stays off.
 
 use serde::{Deserialize, Serialize};
 
@@ -29,7 +36,7 @@ pub struct Item {
     /// None: v1, the Ed25519 seed and the 12 words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<i64>,
-    /// The seed a v1 item had: the hub's storage may still be sealed under its key (spec 6.9).
+    /// The seed a v1 item had: the hub's storage may still be sealed under its key (spec 4.3).
     #[serde(default, skip_serializing_if = "Option::is_none", with = "b64_option")]
     pub legacy_seed: Option<Vec<u8>>,
 }

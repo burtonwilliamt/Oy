@@ -69,7 +69,7 @@ impl Client {
         !dropped.is_empty()
     }
 
-    /// Queues a `PlaintextContent` for one device of a user (a decryption error, spec 4.6): no session needed.
+    /// Queues a `PlaintextContent` for one device of a user (a decryption error, spec 3.2): no session needed.
     pub(super) fn enqueue_plaintext(&mut self, user: &str, device: Key, content: Vec<u8>) {
         self.enqueue(user, content);
         if let Some(item) = self.state.outbox.back_mut() {
@@ -78,7 +78,12 @@ impl Client {
     }
 
     /// Whether this blob went to the user already in the same conversation (1:1 or that group), among the last kept.
-    pub(crate) fn sent_media(&self, user: &str, id: &[u8; 16], group: Option<&yo_wire::content::GroupKey>) -> bool {
+    pub(crate) fn sent_media(
+        &self,
+        user: &str,
+        id: &[u8; 16],
+        group: Option<&yoip::protocol::content::GroupKey>,
+    ) -> bool {
         self.state.contacts.get(user).is_some_and(|c| {
             c.sent.iter().any(|plaintext| {
                 Message::decode(plaintext).is_ok_and(|m| {
@@ -117,7 +122,7 @@ impl Client {
 
     /// Whether a queued message may still go: one of a group only while this account and its user are in the group.
     pub(super) fn still_in_group(&self, item: &Outgoing) -> bool {
-        let tag = decode::<yo_wire::envelope::Plain>(&item.plain)
+        let tag = decode::<yoip::protocol::envelope::Plain>(&item.plain)
             .ok()
             .and_then(|plain| Message::decode(plain.content.as_slice()).ok())
             .and_then(|m| m.group);
@@ -286,10 +291,10 @@ impl Client {
                 continue;
             };
             let Ok(user) = user_bytes(&item.user) else { continue };
-            let hash = yo_wire::devices::hash(&account_key, &item.made_for);
+            let hash = yoip::net::devices::hash(&account_key, &item.made_for);
             let nonce = self.hub_nonce();
             let mut headers = vec![
-                (api::HEADER_DEVICES.to_owned(), yo_wire::b64(&hash)),
+                (api::HEADER_DEVICES.to_owned(), yoip::b64(&hash)),
                 (api::HEADER_COPIES.to_owned(), "1".to_owned()),
                 (
                     api::HEADER_URGENT.to_owned(),
@@ -297,9 +302,9 @@ impl Client {
                 ),
             ];
             if let Some(key) = access {
-                headers.push((api::HEADER_ACCESS.to_owned(), yo_wire::b64(&access_key(&key))));
+                headers.push((api::HEADER_ACCESS.to_owned(), yoip::b64(&access_key(&key))));
             }
-            // Without their key, a fellow member's group send token (spec 4.9): sealed all the same.
+            // Without their key, a fellow member's group send token (spec 3.4): sealed all the same.
             let endorsement = match (access, &certificate) {
                 (None, Some(_)) if !sibling => self.group_send_token(&item.user),
                 _ => None,
@@ -308,7 +313,7 @@ impl Client {
             if let Some(token) = endorsement {
                 headers.push((api::HEADER_GROUP_SEND.to_owned(), token));
             }
-            // Identified for want of a certificate, or as a request (spec 4.10); an envelope per device.
+            // Identified for want of a certificate, or as a request (spec 3.3); an envelope per device.
             let identity = signal::identity_of(&account_key)?;
             let sealed = certificate.as_ref().filter(|_| access.is_some() || endorsed);
             // Held by a `429` for the time it named: not posted again before (6.6), so a limit is never hammered.
@@ -326,7 +331,7 @@ impl Client {
                 .map(|p| {
                     let envelope = match sealed {
                         Some(certificate) => sealed::seal(certificate, &own, &identity, &p.payload)?,
-                        None => yo_wire::envelope::pad(&p.payload, &yo_wire::envelope::BUCKETS)?,
+                        None => yoip::protocol::envelope::pad(&p.payload, &yoip::protocol::envelope::BUCKETS)?,
                     };
                     Ok(api::CopyFor { device: p.device, envelope: envelope.into() })
                 })
@@ -334,7 +339,7 @@ impl Client {
             // Too large for an envelope (or a delivery): dropped, it can never go.
             let body = copies.map(|copies| encode(&api::Copies { copies }));
             let body = match body {
-                Ok(body) if body.len() <= yo_wire::limits::MAX_DELIVERY_BODY => body,
+                Ok(body) if body.len() <= yoip::net::limits::MAX_DELIVERY_BODY => body,
                 _ => {
                     too_large.push(item.seq);
                     continue;
@@ -456,7 +461,7 @@ impl Client {
                         }
                     }
                 }
-                // A `429` holds what shares its limit for the time it names (spec 6.6), then it goes by itself.
+                // A `429` holds what shares its limit for the time it names (spec 4.1), then it goes by itself.
                 Some(Ok(response)) if limit_of(&response).is_some() => {
                     let now = self.monotonic();
                     match limit_of(&response) {
@@ -498,7 +503,7 @@ impl Client {
         result.map(|()| changed)
     }
 
-    /// A key's envelope the hub would not take: due again with the next occasion (spec 4.10).
+    /// A key's envelope the hub would not take: due again with the next occasion (spec 3.3).
     pub(super) fn key_lost(&mut self, seq: u64, user: &str) {
         if self.state.outbox.iter().any(|o| o.seq == seq && is_key(o)) {
             if let Some(contact) = self.state.contacts.get_mut(user) {

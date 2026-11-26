@@ -3,7 +3,7 @@ pub enum Error {
     /// The hub could not be reached; nothing was lost, try again.
     #[error("network: {0}")]
     Network(String),
-    /// The hub refused this device's time though corrected by the hub's (spec 6.2), or the phone cannot reach the
+    /// The hub refused this device's time though corrected by the hub's (spec 4.1), or the phone cannot reach the
     /// hub for its date (TLS): the user should check the phone's date and time. Nothing was lost, try again.
     #[error("the phone's clock is off")]
     Clock,
@@ -18,10 +18,10 @@ pub enum Error {
     /// A Yo to a group with no other member left: nobody to send it to (leave it instead).
     #[error("the group is empty")]
     GroupEmpty,
-    /// The contact's app is too old for sessions: the message waits until it is updated (spec 4.2).
+    /// The contact's app is too old for sessions: the message waits until it is updated (spec 3.1).
     #[error("the contact must update Yo")]
     Outdated,
-    /// The contact was verified and its account key changed: confirm the new key first (spec 3.4).
+    /// The contact was verified and its account key changed: confirm the new key first (spec 2.3).
     #[error("identity not confirmed")]
     Unconfirmed,
     /// This device was replaced by another registration of the account.
@@ -36,7 +36,7 @@ pub enum Error {
     /// The stored state cannot be opened with this key, or is damaged.
     #[error("state")]
     State,
-    /// The state could not be saved (`Store::save`): nothing that needed it left (spec 4.7).
+    /// The state could not be saved (`Store::save`): nothing that needed it left (spec 3.2).
     #[error("save: {0}")]
     Save(String),
     #[error("internal: {0}")]
@@ -45,8 +45,8 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-impl From<yo_wire::Error> for Error {
-    fn from(_: yo_wire::Error) -> Self {
+impl From<yoip::Error> for Error {
+    fn from(_: yoip::Error) -> Self {
         Error::Protocol("format")
     }
 }

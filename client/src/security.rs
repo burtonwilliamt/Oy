@@ -12,7 +12,7 @@ pub struct SecurityStatus {
     pub prekeys_at_hub: u32,
     /// A refill made and not yet taken by the hub (sent again with the next sync).
     pub refill_pending: bool,
-    /// Days since the signed prekey and the Kyber last resort were last replaced (weekly, spec 4.2).
+    /// Days since the signed prekey and the Kyber last resort were last replaced (weekly, spec 3.1).
     pub signed_prekey_days: u64,
     /// Devices of contacts (not blocked, not gone) this device writes to.
     pub devices: u32,
@@ -22,7 +22,7 @@ pub struct SecurityStatus {
     pub contacts: u32,
     /// Of them, those whose safety number was compared (verified).
     pub verified: u32,
-    /// Answers handing out keys are checked against the hub key the app ships (spec 6.10).
+    /// Answers handing out keys are checked against the hub key the app ships (spec 4.1).
     pub hub_signed: bool,
 }
 

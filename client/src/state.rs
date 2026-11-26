@@ -1,4 +1,4 @@
-//! What a device keeps (spec 2): its keys, contacts, the outbox and the session store (written to `statedb`).
+//! What a device keeps (spec 1.3): its keys, contacts, the outbox and the session store (written to `statedb`).
 
 use crate::error::{Error, Result};
 use crate::identity::Key;
@@ -10,13 +10,13 @@ mod compact {
     use std::collections::VecDeque;
 
     fn bytes<'de, D: Deserializer<'de>>(text: String) -> Result<Vec<u8>, D::Error> {
-        yo_wire::unb64(&text).map_err(|_| D::Error::custom("base64"))
+        yoip::unb64(&text).map_err(|_| D::Error::custom("base64"))
     }
 
     pub mod bytes {
         use super::*;
         pub fn serialize<S: Serializer>(value: &[u8], s: S) -> Result<S::Ok, S::Error> {
-            s.serialize_str(&yo_wire::b64(value))
+            s.serialize_str(&yoip::b64(value))
         }
         pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
             super::bytes::<D>(String::deserialize(d)?)
@@ -26,7 +26,7 @@ mod compact {
     pub mod list {
         use super::*;
         pub fn serialize<S: Serializer>(value: &VecDeque<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
-            s.collect_seq(value.iter().map(|v| yo_wire::b64(v)))
+            s.collect_seq(value.iter().map(|v| yoip::b64(v)))
         }
         pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<VecDeque<Vec<u8>>, D::Error> {
             Vec::<String>::deserialize(d)?.into_iter().map(super::bytes::<D>).collect()
@@ -36,7 +36,7 @@ mod compact {
     pub mod hashes {
         use super::*;
         pub fn serialize<S: Serializer>(value: &VecDeque<[u8; 32]>, s: S) -> Result<S::Ok, S::Error> {
-            s.collect_seq(value.iter().map(|v| yo_wire::b64(v)))
+            s.collect_seq(value.iter().map(|v| yoip::b64(v)))
         }
         pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<VecDeque<[u8; 32]>, D::Error> {
             let hash = |text| super::bytes::<D>(text)?.try_into().map_err(|_| D::Error::custom("hash"));
@@ -46,7 +46,7 @@ mod compact {
 }
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use tls_codec::{TlsDeserializeBytes, TlsSerialize, TlsSize, VLBytes};
-use yo_wire::DeviceId;
+use yoip::DeviceId;
 use zeroize::Zeroize;
 
 /// The old blob's versions: 2 holds libsignal's keys, 1 Ed25519 ones.
@@ -106,7 +106,7 @@ where
     })
 }
 
-/// A user's device: its key and its number from the hub, the session's address (spec 4.1).
+/// A user's device: its key and its number from the hub, the session's address (spec 3.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Slot {
     pub key: Key,
@@ -123,32 +123,32 @@ pub struct Contact {
     pub account_key: Key,
     pub name: Option<String>,
     pub verified: bool,
-    /// The key changed after the contact was verified: nothing is sent until the person confirms it (spec 3.4).
+    /// The key changed after the contact was verified: nothing is sent until the person confirms it (spec 2.3).
     pub unconfirmed: bool,
     pub blocked: bool,
     /// Usernames as their owner writes them, one per skeleton.
     pub handles: Vec<String>,
     /// The hub no longer knows the user; its handles are forgotten, so its old name finds the new owner.
     pub gone: bool,
-    /// The user's device as the hub named it last (spec 4.4).
+    /// The user's device as the hub named it last (spec 3.2).
     #[serde(default, alias = "device", deserialize_with = "roster_list")]
     pub devices: Vec<Slot>,
     /// Something was sent to the user or came from them: a chat the app shows.
     pub chat: bool,
     /// The own name is still to be told to the user.
     pub profile_due: bool,
-    /// The last plaintexts sent, resent when a `DecryptionErrorMessage` names their time (spec 4.6).
+    /// The last plaintexts sent, resent when a `DecryptionErrorMessage` names their time (spec 3.2).
     pub sent: SentCache,
     /// Which devices the cached content was encrypted for, by its original timestamp.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sent_devices: BTreeMap<u64, Vec<Key>>,
-    /// Something came from the user since the last receipt (spec 4.5).
+    /// Something came from the user since the last receipt (spec 3.2).
     pub receipt_due: bool,
-    /// `DecryptionErrorMessage`s due to its device (spec 4.6).
+    /// `DecryptionErrorMessage`s due to its device (spec 3.2).
     pub decryption_errors: Vec<DecryptionError>,
-    /// When the hub last named its device without prekeys (ms; 0: not): an app too old for sessions (spec 4.2).
+    /// When the hub last named its device without prekeys (ms; 0: not): an app too old for sessions (spec 3.1).
     pub outdated_at: u64,
-    /// Accepted (spec 4.10): until then what comes from them is a request, with no receipt and no name back.
+    /// Accepted (spec 3.3): until then what comes from them is a request, with no receipt and no name back.
     pub accepted: bool,
     /// Their profile key, whose access key deliveries to them show.
     pub profile_key: Option<[u8; 32]>,
@@ -156,13 +156,13 @@ pub struct Contact {
     pub key_due: bool,
     /// The current profile key was queued for them.
     pub key_given: bool,
-    /// When the key last went back for an identified message of theirs: once an hour at most (spec 4.10).
+    /// When the key last went back for an identified message of theirs: once an hour at most (spec 3.3).
     pub key_resent_at: u64,
     /// The latest generation of their profile key seen: an older carried key is not taken.
     pub key_gen: u32,
 }
 
-/// A `DecryptionErrorMessage` (as libsignal's `PlaintextContent`) due to a contact's device (spec 4.6).
+/// A `DecryptionErrorMessage` (as libsignal's `PlaintextContent`) due to a contact's device (spec 3.2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecryptionError {
     pub device: Key,
@@ -170,7 +170,7 @@ pub struct DecryptionError {
     pub content: Vec<u8>,
 }
 
-/// This device's registration (spec 6.4), saved before it leaves so a crash can finish it.
+/// This device's registration (spec 4.2), saved before it leaves so a crash can finish it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Registering {
     #[serde(with = "compact::bytes")]
@@ -179,7 +179,7 @@ pub struct Registering {
     pub sent: bool,
 }
 
-/// A message for one user, waiting for the hub to take it (spec 4.4).
+/// A message for one user, waiting for the hub to take it (spec 3.2).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Outgoing {
     /// When queued (wall clock, ms).
@@ -191,12 +191,12 @@ pub struct Outgoing {
     /// The session plaintext (`envelope::Plain`); for `device`, a `PlaintextContent` sent as it is.
     #[serde(with = "compact::bytes")]
     pub plain: Vec<u8>,
-    /// Only for this device of the user, outside the session: a `DecryptionErrorMessage` (spec 4.6).
+    /// Only for this device of the user, outside the session: a `DecryptionErrorMessage` (spec 3.2).
     pub device: Option<Key>,
     /// A decryption-error resend: catch up silently even when its content was visible.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub non_urgent: bool,
-    /// Its encrypted payloads, one per device (spec 4.4, 6.1), and the devices they were made for: made again if
+    /// Its encrypted payloads, one per device (spec 3.2, 4.1), and the devices they were made for: made again if
     /// those changed. A save from before keeps one payload for all (`payload`): not read, made again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub payloads: Vec<DevicePayload>,
@@ -206,7 +206,7 @@ pub struct Outgoing {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audience: Vec<Key>,
     /// Refused (`403`) with the recipient's key: their new key may wait in the inbox, so it goes again after the
-    /// next receive (spec 4.10).
+    /// next receive (spec 3.3).
     pub refused: bool,
 }
 
@@ -218,7 +218,7 @@ pub struct DevicePayload {
     pub payload: Vec<u8>,
 }
 
-/// This device's prekeys (spec 4.1).
+/// This device's prekeys (spec 3.1).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Prekeys {
     pub next_id: u32,
@@ -232,7 +232,7 @@ pub struct Prekeys {
     pub retired: Vec<(String, u32, u64)>,
 }
 
-/// A group as fetched from the hub (spec 4.9), kept also once left.
+/// A group as fetched from the hub (spec 3.4), kept also once left.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Group {
     /// Its master key (hex).
@@ -242,24 +242,28 @@ pub struct Group {
     pub members: Vec<String>,
     pub revision: u32,
     pub left: bool,
-    /// Joined; until then a group a stranger added this account to is a request (spec 4.10).
+    /// Joined; until then a group a stranger added this account to is a request (spec 3.3).
     pub accepted: bool,
     /// This account's entry at the hub has its profile key (else it is only invited).
     pub keyed: bool,
-    /// The newest revision a message named (spec 4.9): above `revision`, the group is fetched again.
+    /// The newest revision a message named (spec 3.4): above `revision`, the group is fetched again.
     pub named: u32,
-    /// Group send endorsements (spec 4.9): until when (s), and each member's.
+    /// Group send endorsements (spec 3.4): until when (s), and each member's.
     pub endorsed_until: u64,
     pub endorsements: BTreeMap<String, String>,
-    /// Entries at the hub no member can open (hex of their bytes), to be removed (spec 4.9).
+    /// Entries at the hub no member can open (hex of their bytes), to be removed (spec 3.4).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unreadable: Vec<String>,
 }
 
-/// When to attest the device next (spec 6.11).
+/// When to attest the device next (spec 4.2).
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Attestation {
     pub attested: bool,
+    /// This device registered with attestation in place (asked right away); a device from before has it false and
+    /// is asked once by `migrations::attest_old_devices`.
+    #[serde(default)]
+    pub at_registration: bool,
     pub attempts: u32,
     pub next_try_ms: u64,
 }
@@ -274,7 +278,7 @@ pub struct State {
     pub auth_secret: [u8; 32],
     /// The hub's name for this device's inbox, never given to other users.
     pub device_id: DeviceId,
-    /// What senders encrypt for and the certificate vouches for (spec 3).
+    /// What senders encrypt for and the certificate vouches for (spec 2).
     pub device_key: Key,
     /// Its number from the hub: its sessions' address.
     pub device_number: u8,
@@ -283,7 +287,7 @@ pub struct State {
     pub registration_id: u32,
     pub name: Option<String>,
     pub contacts: BTreeMap<String, Contact>,
-    /// This account's other devices, as the hub lists them (spec 4.7).
+    /// This account's other devices, as the hub lists them (spec 3.2).
     #[serde(default)]
     pub siblings: Vec<Slot>,
     /// Siblings that joined after this device and have not written to it yet: no sync goes while one is (a device
@@ -296,7 +300,7 @@ pub struct State {
     pub own_roster_at: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub own_roster_known: bool,
-    /// The newest message received per direct or group thread (sent at, ms): what a read names (spec 5).
+    /// The newest message received per direct or group thread (sent at, ms): what a read names (spec 3.2).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub last_in: BTreeMap<String, u64>,
     /// Read through (sent at, ms) per thread, here or on a sibling.
@@ -315,9 +319,9 @@ pub struct State {
     #[serde(with = "compact::hashes")]
     pub seen: VecDeque<[u8; 32]>,
     pub prekeys: Prekeys,
-    /// The time of the last signed request: the next is later, whichever process signs it (spec 6.2).
+    /// The time of the last signed request: the next is later, whichever process signs it (spec 4.1).
     pub signed_until: u64,
-    /// The account's storage (spec 6.9), merged with the hub's.
+    /// The account's storage (spec 4.3), merged with the hub's.
     pub storage: crate::storage::Storage,
     pub storage_version: u64,
     pub storage_dirty: bool,
@@ -325,7 +329,7 @@ pub struct State {
     pub storage_saved_at: u64,
     /// Fetched once, before the first message is received.
     pub storage_fetched: bool,
-    /// The storage key from a migrated Ed25519 seed (spec 6.9): opens the old storage until it is written anew.
+    /// The storage key from a migrated Ed25519 seed (spec 4.3): opens the old storage until it is written anew.
     pub legacy_storage_key: Option<[u8; 32]>,
     /// The hub's storage did not open here: kept as it is at the hub, never written over.
     #[serde(default)]
@@ -335,14 +339,14 @@ pub struct State {
     /// Hashes of the last messages received (sender and plaintext): a copy sent again (4.6) is skipped.
     #[serde(with = "compact::hashes")]
     pub received: VecDeque<[u8; 32]>,
-    /// This account's profile key (spec 4.10); none before the first sync.
+    /// This account's profile key (spec 3.3); none before the first sync.
     pub profile_key: Option<[u8; 32]>,
-    /// The key's generation (1 the first), so a contact knows which of two is later (spec 4.10).
+    /// The key's generation (1 the first), so a contact knows which of two is later (spec 3.3).
     pub profile_key_gen: u32,
     pub requests_open: bool,
     /// The hub has the current access key check and `requests_open`.
     pub access_key_told: bool,
-    /// The sender certificate and when it came by this clock (spec 6.1).
+    /// The sender certificate and when it came by this clock (spec 4.1).
     pub sender_certificate: Option<(Vec<u8>, u64)>,
     /// The latest this clock showed: a clock set back fetches a new certificate instead of stretching the day.
     pub certificate_clock: u64,
@@ -351,7 +355,7 @@ pub struct State {
     #[serde(default, rename = "hub_groups")]
     pub groups: BTreeMap<String, Group>,
     /// When a payload last made this device look a user up, and the day's recovery lookups (day, count): saved, so
-    /// a restart or an extension does not reset the limits (spec 4.6).
+    /// a restart or an extension does not reset the limits (spec 3.2).
     pub roster_asked: BTreeMap<String, u64>,
     pub recovery_lookups: (u64, u32),
     /// Group Yos waiting for their group to be fetched with their sender in it (at most `groups::MAX_HELD`).
@@ -394,7 +398,7 @@ struct Plain {
 
 fn open_plain(blob: &[u8], key: &[u8; 32]) -> Result<Plain> {
     let mut bytes = crate::aead::open(key, AAD, blob).ok_or(Error::State)?;
-    let decoded: std::result::Result<Plain, _> = yo_wire::decode(&bytes);
+    let decoded: std::result::Result<Plain, _> = yoip::decode(&bytes);
     bytes.zeroize();
     decoded.map_err(|_| Error::State)
 }
@@ -413,7 +417,7 @@ pub(crate) fn open_legacy(blob: &[u8], key: &[u8; 32]) -> Result<(u8, serde_json
     Ok((plain.version, value, records))
 }
 
-pub(crate) fn legacy_identity(blob: &[u8], key: &[u8; 32]) -> Result<crate::legacy::Identity> {
+pub(crate) fn legacy_identity(blob: &[u8], key: &[u8; 32]) -> Result<crate::migrations::keychain_v1::Identity> {
     #[derive(Deserialize)]
     struct Secret {
         account_secret: [u8; 32],
@@ -426,15 +430,15 @@ pub(crate) fn legacy_identity(blob: &[u8], key: &[u8; 32]) -> Result<crate::lega
     // A state of the seed: the storage is sealed under the seed's key; a converted one kept that key.
     let storage_key =
         if ed25519 { Some(crate::storage::key(&secret.account_secret)) } else { secret.legacy_storage_key };
-    Ok(crate::legacy::Identity { secret: secret.account_secret, ed25519, storage_key })
+    Ok(crate::migrations::keychain_v1::Identity { secret: secret.account_secret, ed25519, storage_key })
 }
 
-/// A state blob as the build before the database sealed it (`legacy::read_state`).
+/// A state blob as the build before the database sealed it (`migrations::keychain_v1::read_state`).
 #[cfg(any(test, feature = "test-support"))]
 pub fn seal_legacy(json: &[u8], records: &crate::signal::Entries, key: &[u8; 32]) -> Vec<u8> {
     let records = records.iter().map(|(k, v)| Entry { key: k.as_bytes().into(), value: v.as_slice().into() });
     let plain = Plain { version: STATE_VERSION, state: json.into(), records: records.collect() };
-    crate::aead::seal(key, AAD, &yo_wire::encode(&plain))
+    crate::aead::seal(key, AAD, &yoip::encode(&plain))
 }
 
 pub fn hex(bytes: &[u8]) -> String {

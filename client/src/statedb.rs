@@ -259,7 +259,7 @@ pub(crate) fn round_trip(
     records: &crate::signal::Entries,
 ) -> Result<(crate::state::State, crate::signal::Entries)> {
     let mut conn = Connection::open_in_memory().map_err(cipher::sqlite_error)?;
-    conn.execute_batch(include_str!("../migrations/V0001__initial_state.sql")).map_err(cipher::sqlite_error)?;
+    conn.execute_batch(include_str!("statedb/schema.sql")).map_err(cipher::sqlite_error)?;
     let tx = conn.transaction().map_err(cipher::sqlite_error)?;
     tables::write(&tx, &[0; 32], state, records, None)?;
     tables::read(&tx, &[0; 32]).map(|(state, records, _)| (state, records))
@@ -367,7 +367,7 @@ mod tests {
     }
 
     fn initial() -> crate::state::State {
-        let push = yo_wire::api::Push::none();
+        let push = yoip::net::api::Push::none();
         crate::Client::registering(Arc::new(Offline), "JO", None, None, None, push).unwrap().saved().state
     }
 
