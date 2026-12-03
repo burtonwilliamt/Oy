@@ -64,6 +64,8 @@ async fn imports_schema_11_without_modifying_the_source() {
     db.execute("INSERT INTO account_prekey VALUES(?,2,14,x'01',x'')", [device]).unwrap();
     db.execute("INSERT INTO message(id,device_id,envelope,received_at) VALUES(42,?,x'01ff',1234)", [device]).unwrap();
     db.execute("INSERT INTO stat_minute VALUES('yo-in',1,2)", []).unwrap();
+    db.execute("INSERT INTO support(id,install,from_team,text,created_at) VALUES(31,x'09',0,'help',5)", []).unwrap();
+    db.execute("INSERT INTO support(id,install,from_team,text,created_at) VALUES(32,x'09',1,'here',6)", []).unwrap();
     db.execute("ALTER TABLE account_device ADD COLUMN old_mesh_hint TEXT", []).unwrap();
     db.execute("INSERT INTO support_report VALUES(?,?,1,123)", params![device, user]).unwrap();
     let blob = [7u8; 16];
@@ -107,6 +109,8 @@ async fn imports_schema_11_without_modifying_the_source() {
     assert_eq!(text("SELECT group_concat(DISTINCT app) FROM account"), "yo");
     assert_eq!(text("SELECT app || ':' || spelling FROM account_name"), "yo:Leo");
     assert_eq!(text("SELECT app || ':' || spelling FROM name_reserved"), "yo:Boss");
+    // Help threads are synced: every node has them, ids kept (the operator's done marks name them).
+    assert_eq!(text("SELECT group_concat(id || ':' || text || ':' || app, ',') FROM support"), "31:help:yo,32:here:yo");
     cfg["node"]["data_dir"] = dst.to_str().unwrap().into();
     let config = murmur::Config::from_toml(&toml::to_string(&cfg).unwrap()).unwrap();
     let node = murmur::Node::start(config).await.unwrap();

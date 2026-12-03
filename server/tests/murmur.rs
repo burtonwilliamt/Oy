@@ -163,7 +163,8 @@ impl MurmCluster {
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", r#"exec "$0" 3<&0 </dev/null"#, bin]).stdin(std::process::Stdio::from(fd));
         let hub_config = config_dir.join("hub.toml");
-        fs::write(&hub_config, format!("listen = \"{addr}\"\n[mail]\nenabled = true\n")).unwrap();
+        fs::write(&hub_config, format!("listen = \"{addr}\"\n[mail]\nenabled = true\n[support]\nenabled = true\n"))
+            .unwrap();
         cmd.env_clear()
             .env("LISTEN_PID", std::process::id().to_string())
             .env("LISTEN_FDS", "1")
@@ -1021,6 +1022,27 @@ async fn download_with_recipient_home_and_hash_node_down() {
         cluster.db(0, "stray").query_row("SELECT NOT EXISTS(SELECT 1 FROM message_blob)", [], |r| r.get(0)).unwrap()
     })
     .await;
+}
+
+/// Help threads are synced: a message posted through one node is in the thread read through another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_help_thread_is_the_same_through_every_node() {
+    let cluster = MurmCluster::start(false).await;
+    let install = "0123456789abcdef0123456789abcdef";
+    let client = reqwest::Client::new();
+    for (i, text) in [(0, "first"), (1, "second")] {
+        let message =
+            oyip::encode(&api::Feedback { text: text.as_bytes().to_vec().into(), app_version: b"1".to_vec().into() });
+        let post = client
+            .post(format!("{}{}", cluster.urls[i], api::HELP_MESSAGES))
+            .header(api::HEADER_INSTALL, install)
+            .body(message);
+        assert_eq!(post.send().await.unwrap().status(), 204, "posted through node {i}");
+    }
+    let thread = client.get(format!("{}{}", cluster.urls[2], api::HELP_MESSAGES)).header(api::HEADER_INSTALL, install);
+    let thread = oyip::decode::<api::SupportThread>(&thread.send().await.unwrap().bytes().await.unwrap()).unwrap();
+    let texts: Vec<_> = thread.messages.iter().map(|m| m.text.as_slice().to_vec()).collect();
+    assert_eq!(texts, [b"first".to_vec(), b"second".to_vec()], "both, read through node 2");
 }
 
 /// A node down (no leave): new photos still go up on the others, whichever node their id hashes to, and come down

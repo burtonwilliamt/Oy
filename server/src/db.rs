@@ -1609,8 +1609,26 @@ impl Db {
         Ok(stored == 1)
     }
 
+    /// A write to the help threads, one statement: synced in a mesh (every node has every thread, whichever node the
+    /// install or the operator reaches), the store's own otherwise. The rows it changed.
+    fn support_write(
+        &self,
+        sql: &str,
+        args: &[&dyn rusqlite::ToSql],
+    ) -> impl std::future::Future<Output = rusqlite::Result<u64>> + Send + '_ {
+        // Owned at once: the borrowed parameters are not Send, and the future holds none of them.
+        let statement = crate::murmur::statement(sql, args);
+        async move {
+            let (sql, args) = statement?;
+            if let Some(m) = &self.murm {
+                return Ok(m.execute((sql, args)).await?.changes);
+            }
+            Ok(self.conn().prepare_cached(&sql)?.execute(rusqlite::params_from_iter(args))? as u64)
+        }
+    }
+
     /// Stores an install's message to the operator of `app`, up to 1000 messages a thread.
-    pub fn support_message(
+    pub async fn support_message(
         &self,
         app: &str,
         install: &Install,
@@ -1618,22 +1636,14 @@ impl Db {
         app_version: &str,
         now: u64,
     ) -> rusqlite::Result<Write<()>> {
-        self.local_write(|tx| {
-            // A full thread is retained, never silently trimmed.
-            let count: i64 = tx.query_row(
-                "SELECT count(*) FROM support WHERE install = ?1 AND app = ?2",
-                params![install, app],
-                |r| r.get(0),
-            )?;
-            if count >= 1000 {
-                return Ok(Write::Refused(Conflict::SupportFull));
-            }
-            tx.execute(
-                "INSERT INTO support(install,from_team,text,created_at,app_version,app) VALUES (?1,0,?2,?3,?4,?5)",
-                params![install, text, now, app_version, app],
-            )?;
-            Ok(Write::Done(()))
-        })
+        // A full thread is retained, never silently trimmed.
+        const SQL: &str = "INSERT INTO support(install,from_team,text,created_at,app_version,app)
+            SELECT ?1,0,?2,?3,?4,?5 WHERE (SELECT count(*) FROM support WHERE install=?1 AND app=?5)<1000";
+        let write = self.support_write(SQL, params![install, text, now, app_version, app]);
+        match write.await? {
+            0 => Ok(Write::Refused(Conflict::SupportFull)),
+            _ => Ok(Write::Done(())),
+        }
     }
 
     /// An install's thread with the operator of `app`.
@@ -1656,7 +1666,7 @@ impl Db {
     }
 
     /// The team's answers read by the install (`from_team`), or the install's messages handled by the operator.
-    pub fn support_read(
+    pub async fn support_read(
         &self,
         app: Option<&str>,
         install: &Install,
@@ -1666,19 +1676,20 @@ impl Db {
     ) -> rusqlite::Result<()> {
         const SQL: &str = "UPDATE support SET read_at=CASE WHEN ?3 THEN coalesce(read_at,?1) ELSE read_at END, done_at=CASE WHEN ?3 THEN done_at ELSE ?1 END WHERE install=?2 AND from_team=?3 AND id<=?4 AND (?5 IS NULL OR app=?5)";
 
-        self.conn().execute(SQL, params![now, install, from_team, through, app])?;
+        let write = self.support_write(SQL, params![now, install, from_team, through, app]);
+        write.await?;
         Ok(())
     }
 
     /// The operator's answer, to a thread the install began; false for none, or a full one.
-    pub fn support_reply(&self, install: &Install, text: &str, now: u64) -> rusqlite::Result<bool> {
+    pub async fn support_reply(&self, install: &Install, text: &str, now: u64) -> rusqlite::Result<bool> {
         const SQL: &str = "INSERT INTO support(install,from_team,text,created_at,app)
             SELECT ?1,1,?2,?3,(SELECT app FROM support WHERE install=?1 LIMIT 1)
             WHERE EXISTS (SELECT 1 FROM support WHERE install=?1)
             AND (SELECT count(*) FROM support WHERE install=?1)<1000";
 
-        let conn = self.conn();
-        Ok(conn.execute(SQL, params![install, text, now])? == 1)
+        let write = self.support_write(SQL, params![install, text, now]);
+        Ok(write.await? == 1)
     }
 
     /// Every thread, by install id (lowercase hex), open ones first.
@@ -1936,8 +1947,9 @@ impl Db {
     }
 
     /// A support message done (`Some(at)`) or open again.
-    pub fn message_done(&self, id: i64, done: Option<u64>) -> rusqlite::Result<bool> {
-        self.one_changed("UPDATE support SET done_at=?1 WHERE id=?2", params![done, id])
+    pub async fn message_done(&self, id: i64, done: Option<u64>) -> rusqlite::Result<bool> {
+        let write = self.support_write("UPDATE support SET done_at=?1 WHERE id=?2", params![done, id]);
+        Ok(write.await? == 1)
     }
 
     // ---- storage (spec 4.3) ----
@@ -2913,22 +2925,22 @@ mod tests {
     fn support_cap_and_read_direction() {
         let db = Db::open(":memory:").unwrap();
         let phone = [7; 16];
-        assert!(!db.support_reply(&phone, "nobody wrote", 1).unwrap(), "no thread, no answer");
-        db.support_message("yo", &phone, "hi", "1", 1).unwrap();
-        assert!(db.support_reply(&phone, "reply", 2).unwrap());
-        db.support_read(Some("yo"), &phone, false, 100, 3).unwrap();
+        assert!(!db.support_reply(&phone, "nobody wrote", 1).wait().unwrap(), "no thread, no answer");
+        db.support_message("yo", &phone, "hi", "1", 1).wait().unwrap();
+        assert!(db.support_reply(&phone, "reply", 2).wait().unwrap());
+        db.support_read(Some("yo"), &phone, false, 100, 3).wait().unwrap();
         assert_eq!(db.support_thread("yo", &phone).unwrap().unread, 1);
         assert!(db.support_thread("yo", &[8; 16]).unwrap().messages.is_empty(), "another install sees nothing of it");
-        db.support_read(Some("yo"), &phone, true, 2, 4).unwrap();
+        db.support_read(Some("yo"), &phone, true, 2, 4).wait().unwrap();
         assert_eq!(db.support_thread("yo", &phone).unwrap().unread, 0);
         for _ in 2..1000 {
-            db.support_message("yo", &phone, "hi", "1", 5).unwrap();
+            db.support_message("yo", &phone, "hi", "1", 5).wait().unwrap();
         }
         assert!(matches!(
-            db.support_message("yo", &phone, "full", "1", 6).unwrap(),
+            db.support_message("yo", &phone, "full", "1", 6).wait().unwrap(),
             Write::Refused(Conflict::SupportFull)
         ));
-        assert!(!db.support_reply(&phone, "full", 6).unwrap());
+        assert!(!db.support_reply(&phone, "full", 6).wait().unwrap());
         assert_eq!(db.support_thread("yo", &phone).unwrap().messages.len(), 1000);
         let threads = db.support_threads().unwrap();
         assert_eq!(threads[0]["install"], "07".repeat(16));
@@ -4339,7 +4351,7 @@ mod tests {
             };
             db.deliver(&[incoming], 0, 10).wait().unwrap();
             db.report(&[5; 16], &leo, 1, 0).wait().unwrap();
-            db.support_message("yo", &[5; 16], "hi", "1", 0).unwrap();
+            db.support_message("yo", &[5; 16], "hi", "1", 0).wait().unwrap();
             db.diagnostic("crash", &legacy_crash("trace", "1"), Some(&[5; 16]), 7).unwrap();
             reserve(&db, &["Admin"]);
             db.count_events(crate::now_ms(), &[("yo-in", 1)]).unwrap();
@@ -4448,7 +4460,7 @@ mod tests {
             let reported = |install: &Install, whom: &UserId| db.report(install, whom, 1, 0).wait().unwrap();
             assert_eq!((reported(&[5; 16], &mia), reported(&[6; 16], &leo)), (true, true));
             assert!(matches!(
-                db.support_message("yo", &[5; 16], "more colors", "1.0 (1)", 0).unwrap(),
+                db.support_message("yo", &[5; 16], "more colors", "1.0 (1)", 0).wait().unwrap(),
                 Write::Done(())
             ));
             if admin {
@@ -4483,10 +4495,10 @@ mod tests {
         let db = Db::open(":memory:").unwrap();
         let phone = [3; 16];
         assert!(matches!(
-            db.support_message("yo", &phone, "Mehr Farben, bitte 🎨", "1.2 (34)", 5).unwrap(),
+            db.support_message("yo", &phone, "Mehr Farben, bitte 🎨", "1.2 (34)", 5).wait().unwrap(),
             Write::Done(())
         ));
-        assert!(matches!(db.support_message("yo", &phone, "again", "1.2 (35)", 6).unwrap(), Write::Done(())));
+        assert!(matches!(db.support_message("yo", &phone, "again", "1.2 (35)", 6).wait().unwrap(), Write::Done(())));
         let rows: Vec<(i64, Vec<u8>, String, String, i64)> = db
             .conn()
             .prepare("SELECT id, install, text, app_version, created_at FROM support ORDER BY id")

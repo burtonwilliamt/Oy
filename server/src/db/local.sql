@@ -26,19 +26,6 @@ CREATE TABLE IF NOT EXISTS local.stat_minute (
     n INTEGER NOT NULL,
     PRIMARY KEY (kind, minute)
 ) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS local.support (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    install BLOB NOT NULL,
-    from_team INTEGER NOT NULL CHECK(from_team IN (0,1)),
-    text TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    read_at INTEGER,
-    app_version TEXT NOT NULL DEFAULT '',
-    done_at INTEGER,
-    -- The app whose help thread it is ([apps.NAME]): an install id is an app's, threads never mix.
-    app TEXT NOT NULL DEFAULT 'yo'
-);
-CREATE INDEX IF NOT EXISTS local.support_by_install ON support(install, created_at, id);
 CREATE TABLE IF NOT EXISTS local.diag (
     id INTEGER PRIMARY KEY,
     kind TEXT NOT NULL CHECK(kind IN ('crash','error')),

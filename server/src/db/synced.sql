@@ -134,6 +134,20 @@ CREATE TABLE IF NOT EXISTS account_contact_key (
     current BLOB NOT NULL,
     requests_open INTEGER NOT NULL DEFAULT 1
 ) WITHOUT ROWID;
+-- Help threads: synced, so an install and the operator see the whole thread through whichever node they reach.
+CREATE TABLE IF NOT EXISTS support (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    install BLOB NOT NULL,
+    from_team INTEGER NOT NULL CHECK(from_team IN (0,1)),
+    text TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    read_at INTEGER,
+    app_version TEXT NOT NULL DEFAULT '',
+    done_at INTEGER,
+    -- The app whose help thread it is ([apps.NAME]): an install id is an app's, threads never mix.
+    app TEXT NOT NULL DEFAULT 'yo'
+);
+CREATE INDEX IF NOT EXISTS support_by_install ON support(install, created_at, id);
 CREATE TRIGGER IF NOT EXISTS reserved_username BEFORE INSERT ON account_name
 WHEN NEW.kind=2 AND EXISTS (SELECT 1 FROM name_reserved WHERE app=NEW.app AND skeleton=CAST(NEW.value AS TEXT))
 BEGIN SELECT RAISE(ABORT,'reserved username'); END;

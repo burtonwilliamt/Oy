@@ -92,13 +92,16 @@ async fn delete_user(State(hub): Hubs, Path(user): Path<String>) -> Res<StatusCo
 
 // ---- support threads ----
 
+/// Every node has every thread (synced in a mesh): the read waits until this one has what the mesh confirmed.
 async fn get_threads(State(hub): Hubs) -> Res<Json<Value>> {
+    hub.db.fresh().await?;
     Ok(Json(hub.db.support_threads()?))
 }
 
 /// One install's thread.
 async fn get_thread(State(hub): Hubs, Path(id): Path<String>) -> Res<Json<Value>> {
     let id = install(&id)?;
+    hub.db.fresh().await?;
     Ok(Json(hub.db.admin_support_thread(&id)?))
 }
 
@@ -108,7 +111,7 @@ async fn post_reply(State(hub): Hubs, Path(id): Path<String>, body: Bytes) -> Re
     if text.trim().is_empty() || body.len() > limits::MAX_FEEDBACK_LEN {
         return Err(bad());
     }
-    if !hub.db.support_reply(&id, text, now_ms())? {
+    if !hub.db.support_reply(&id, text, now_ms()).await? {
         return Err(refuse(StatusCode::CONFLICT));
     }
     Ok(StatusCode::NO_CONTENT)
@@ -121,7 +124,7 @@ async fn post_handled(State(hub): Hubs, Path(id): Path<String>, body: Bytes) -> 
         return Err(bad());
     }
     let id = install(&id)?;
-    hub.db.support_read(None, &id, false, through, now_ms())?;
+    hub.db.support_read(None, &id, false, through, now_ms()).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -143,7 +146,7 @@ fn found(changed: bool) -> Res<StatusCode> {
 
 /// A support message done ("1") or open again ("0").
 async fn post_message_done(State(hub): Hubs, Path(id): Path<i64>, body: Bytes) -> Res<StatusCode> {
-    found(hub.db.message_done(id, done_body(&body)?)?)
+    found(hub.db.message_done(id, done_body(&body)?).await?)
 }
 
 // ---- the live strip ----

@@ -55,13 +55,15 @@ pub(crate) async fn post_message(State(hub): Hubs, peer: Peer, headers: HeaderMa
     let request: api::Feedback = decode(&body)?;
     let (text, app_version) = request.check().map_err(|_| bad())?;
     let (install, app) = limited(&hub, peer, &headers)?;
-    hub.db.support_message(app.name(), &install, text, app_version, now_ms())?.done()?;
+    hub.db.support_message(app.name(), &install, text, app_version, now_ms()).await?.done()?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// `GET /v1/help/messages`: the install's thread with the operator, empty before its first message.
 pub(crate) async fn get_messages(State(hub): Hubs, peer: Peer, headers: HeaderMap) -> Res<Vec<u8>> {
     let (install, app) = limited(&hub, peer, &headers)?;
+    // What it or the operator wrote through another node is here too.
+    hub.db.fresh().await?;
     Ok(encode(&hub.db.support_thread(app.name(), &install)?))
 }
 
@@ -73,7 +75,7 @@ pub(crate) async fn post_read(State(hub): Hubs, peer: Peer, headers: HeaderMap, 
         return Err(bad());
     }
     let app = hub.limit_anonymous(peer.0, &headers)?;
-    hub.db.support_read(Some(app.name()), &install, true, request.through, now_ms())?;
+    hub.db.support_read(Some(app.name()), &install, true, request.through, now_ms()).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

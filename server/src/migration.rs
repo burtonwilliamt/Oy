@@ -50,20 +50,13 @@ pub fn migrate(source: &Path, node_config: &Path, blob_dir: &Path) -> Result<()>
         "account_profile",
         "grp",
         "grp_gone",
+        "support",
     ] {
         copy(&source, &store, table, true)?;
     }
-    for table in [
-        "message_blob_quota",
-        "stat_request",
-        "stat",
-        "stat_minute",
-        "support",
-        "diag",
-        "diag_build",
-        "diag_seen",
-        "diag_install",
-    ] {
+    for table in
+        ["message_blob_quota", "stat_request", "stat", "stat_minute", "diag", "diag_build", "diag_seen", "diag_install"]
+    {
         copy(&source, &store, table, false)?;
     }
     let mut reports = source.prepare("SELECT reporter,reported_id,reason,created_at FROM support_report")?;

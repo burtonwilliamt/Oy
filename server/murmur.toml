@@ -66,6 +66,9 @@ type = "synced"
 [tables.account_contact_key]
 type = "synced"
 
+[tables.support]
+type = "synced"
+
 # Stray — two holders in distinct zones.
 [tables.support_report]
 type = "stray"
@@ -150,9 +153,6 @@ type = "local"
 type = "local"
 
 [tables.stat_minute]
-type = "local"
-
-[tables.support]
 type = "local"
 
 [tables.diag]
