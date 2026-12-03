@@ -220,6 +220,216 @@ pub struct HubConfigFile {
     pub support: Switch,
     pub diag: Switch,
     pub killswitch: Switch,
+    /// The apps this network serves, by name (`[apps.yo]`, `[apps.todo]`): each with accounts of its own, told apart
+    /// by this alone. None: one app, `yo`, from the sections above and the environment, as before apps.
+    pub apps: std::collections::BTreeMap<String, AppSection>,
+}
+
+/// `[apps.NAME]`: what sets one app apart. Files are named relative to the configuration file.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AppSection {
+    /// Its requests are answered `410` (its data stays): an app that goes is disabled, never removed with accounts.
+    pub disabled: bool,
+    /// Its server key and certificate by the network's trust root (`oy trust-root server`), default `NAME/server.cert`.
+    pub server_certificate: Option<PathBuf>,
+    /// Its zkgroup `ServerSecretParams` (`oy zk new`), default `NAME/zk.params`.
+    pub zk_params: Option<PathBuf>,
+    /// The oldest build per platform, `PLATFORM/BUILD` each ("ios/202611140619"): older gets `426`.
+    pub min_build: Vec<String>,
+    /// Devices are added to an account (linking, spec 2.5) instead of replacing its one.
+    pub link: bool,
+    pub names: NamesSection,
+    pub limits: AppLimits,
+    pub totals: TotalsSection,
+    pub retention: RetentionSection,
+    pub push: PushSection,
+    pub attestation: AttestationSection,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NamesSection {
+    /// The fewest characters of a new username (default `NAME_MIN`).
+    pub min: Option<usize>,
+    /// The fewest depend on attestation: `NAME_MIN_ATTESTED` with, `NAME_MIN_UNATTESTED` without.
+    pub attest: bool,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TotalsSection {
+    /// Accounts the app may have at most: registrations beyond are `507`.
+    pub accounts: Option<u64>,
+    /// Bytes of the app's blobs waiting for their fetches, at most: uploads beyond are `507`. One app cannot fill the
+    /// disk the others share.
+    pub blob_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RetentionSection {
+    /// Envelopes not fetched are deleted after this many days (default 30).
+    pub envelope_days: Option<u64>,
+    /// Blobs not fetched by all their devices are deleted after this many days (default 30).
+    pub blob_days: Option<u64>,
+}
+
+macro_rules! app_limits {
+    ($($field:ident: $ty:ty),* $(,)?) => {
+        /// `[apps.NAME.limits]`: any of `Limits`' rates and quotas for this app; the rest as the server's.
+        #[derive(Debug, Clone, Default, serde::Deserialize)]
+        #[serde(default, deny_unknown_fields)]
+        pub struct AppLimits {
+            $(pub $field: Option<$ty>,)*
+            /// The most members of one of its groups (at most the protocol's, `MAX_GROUP`).
+            pub group_size: Option<usize>,
+        }
+
+        impl AppLimits {
+            /// These limits over `limits`.
+            pub fn apply(&self, limits: &mut Limits) {
+                $(if let Some(value) = self.$field { limits.$field = value; })*
+            }
+        }
+    };
+}
+
+app_limits! {
+    expensive_per_ip_hour: u32,
+    accounts_per_ip_per_day: u32,
+    anonymous_per_ip_minute: u32,
+    signed_per_device_minute: u32,
+    lookup_per_device_day: u32,
+    max_pending_per_device: u32,
+    recipient_bytes_burst: u64,
+    recipient_bytes_per_hour: u64,
+    push_window_contact_ms: u64,
+    push_window_request_ms: u64,
+    push_backlog: u32,
+    push_backlog_interval_s: u64,
+    requests_per_pair: u64,
+    request_recipients_per_sender: u64,
+    requests_per_recipient: u64,
+    blobs_per_user_day: u32,
+    blob_bytes_per_user_day: u64,
+    blob_bytes_stored_per_user: u64,
+}
+
+/// What an urgent push shows, and the marker of an FCM data message: an app's own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushText {
+    /// The APNs alert's body, shown as it is when the notification extension cannot read what came.
+    pub alert: String,
+    /// The APNs sound file in the app's bundle.
+    pub sound: String,
+    /// The APNs category (its notification actions).
+    pub category: String,
+    /// The key of an FCM data message (`{KEY: "1", "urgent": …}`).
+    pub data_key: String,
+}
+
+impl PushText {
+    /// Yo's, as before apps: what the Yo apps expect.
+    pub fn yo() -> Self {
+        PushText {
+            alert: "You may have received a Yo".into(),
+            sound: "yo.caf".into(),
+            category: "yo".into(),
+            data_key: "yo".into(),
+        }
+    }
+
+    /// An app's that names none: the alert says no more than that something came.
+    pub fn plain() -> Self {
+        PushText {
+            alert: "New message".into(),
+            sound: "default".into(),
+            category: String::new(),
+            data_key: "oy".into(),
+        }
+    }
+}
+
+/// One app the network serves ([apps.NAME], spec "Apps"): everything that sets it apart. Apps differ by this only,
+/// never by code: what their messages mean lives on their devices.
+#[derive(Debug, Clone)]
+pub struct AppConfig {
+    /// `^[a-z][a-z0-9-]{1,15}$`: in the database (`account.app`), in `Yo-App` (`APP/PLATFORM/BUILD`) and in logs.
+    pub name: String,
+    pub disabled: bool,
+    /// Its rates and quotas (the server-wide ones of `Config::limits` are not read from here).
+    pub limits: Limits,
+    pub group_size: usize,
+    pub total_accounts: Option<u64>,
+    pub total_blob_bytes: Option<u64>,
+    /// The oldest build per platform: older gets `426` (spec 4.1).
+    pub min_app: Vec<(String, u64)>,
+    pub name_min: usize,
+    pub name_attest: bool,
+    /// Devices are added to an account (linking, spec 2.5) instead of replacing its one.
+    pub add_devices: bool,
+    pub attest: bool,
+    pub play_keys: Option<PlayKeys>,
+    pub play_package: String,
+    /// Its iOS app ids (`TEAMID.bundle.id`): passkeys for this domain, App Attest.
+    pub apple_app_ids: Vec<String>,
+    pub apns: Option<ApnsConfig>,
+    pub fcm: Option<FcmConfig>,
+    pub push_text: PushText,
+    /// Its server key and certificate by the network's trust root (spec 4.1): its sender certificates. The key id
+    /// is its own, so its devices accept no other app's certificate.
+    pub server_certificate: Vec<u8>,
+    /// Its zkgroup `ServerSecretParams` (spec 3.4): another app's credentials do not hold in its groups.
+    pub zk_params: Vec<u8>,
+}
+
+/// An app's name: lower case letters, digits and dashes, 2 to 16, a letter first.
+pub fn valid_app_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (2..=16).contains(&bytes.len())
+        && bytes[0].is_ascii_lowercase()
+        && bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+impl AppConfig {
+    /// An app of the test hubs: no limits, the test trust root's certificate (key id 1) and the test zk params for
+    /// `yo`; another name gets a certificate of its own key id and params of its own.
+    pub fn for_tests(name: &str) -> Self {
+        let (server_certificate, zk_params) = match name {
+            DEFAULT_APP => (crate::certificate::test_file(), {
+                static PARAMS: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+                PARAMS.get_or_init(crate::groups::test_params).clone()
+            }),
+            _ => {
+                let key_id = 2 + name.bytes().map(u32::from).sum::<u32>() % 1000;
+                let file = crate::certificate::server_file(&oyip::seal::envelope::TEST_TRUST_ROOT, key_id)
+                    .expect("the test trust root");
+                (file, crate::groups::new_params().0)
+            }
+        };
+        AppConfig {
+            name: name.into(),
+            disabled: false,
+            limits: Limits::unlimited(),
+            group_size: oyip::seal::content::MAX_GROUP,
+            total_accounts: None,
+            total_blob_bytes: None,
+            min_app: Vec::new(),
+            name_min: NAME_MIN,
+            name_attest: false,
+            add_devices: false,
+            attest: false,
+            play_keys: None,
+            play_package: "app.justyo.android".into(),
+            apple_app_ids: Vec::new(),
+            apns: None,
+            fcm: None,
+            push_text: if name == DEFAULT_APP { PushText::yo() } else { PushText::plain() },
+            server_certificate,
+            zk_params,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -231,6 +441,12 @@ pub struct PushSection {
     pub apns_team_id: Option<String>,
     pub apns_topic: Option<String>,
     pub fcm_service_account_file: Option<PathBuf>,
+    /// The urgent push's alert, sound and category, the FCM data key (`PushText`); an app's own, else Yo's for
+    /// the app `yo` and a plain one for others.
+    pub alert: Option<String>,
+    pub sound: Option<String>,
+    pub category: Option<String>,
+    pub data_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -240,6 +456,8 @@ pub struct AttestationSection {
     pub play_decrypt_key_file: Option<PathBuf>,
     pub play_verify_key_file: Option<PathBuf>,
     pub play_package: Option<String>,
+    /// In `[apps.NAME.attestation]`: the app's iOS ids (`TEAMID.bundle.id`); outside apps `YO_APPLE_APP_IDS`.
+    pub apple_app_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -263,8 +481,6 @@ pub struct Config {
     pub diag_enabled: bool,
     pub push_enabled: bool,
     pub killswitch_enabled: bool,
-    /// Test hub registration adds devices up to the roster limit.
-    pub add_devices: bool,
     /// Shared admin credential; absent disables the admin route.
     pub admin_token: Option<String>,
     /// The SQLite file; ":memory:" for tests.
@@ -277,29 +493,16 @@ pub struct Config {
     /// Addresses of test robots (`YO_ROBOT_RANGES`, default `ROBOT_RANGES`): their support messages, reports and
     /// diagnostics are answered `204` and dropped.
     pub robot_ranges: Vec<(std::net::IpAddr, u8)>,
-    /// Apps allowed passkeys for this domain (`TEAMID.bundle.id`), for `/.well-known/apple-app-site-association`.
-    pub apple_app_ids: Vec<String>,
-    pub attest: bool,
-    pub play_keys: Option<PlayKeys>,
-    pub play_package: String,
     /// Digital Asset Links statements served at /.well-known/assetlinks.json.
     pub asset_links: Option<Vec<serde_json::Value>>,
+    /// The server's own limits: what is counted before a request's app is known (`reading_per_ip`,
+    /// `ohttp_per_ip_minute`), the disk's floor, the requests' hour. An app's are its `AppConfig::limits`.
     pub limits: Limits,
-    pub apns: Option<ApnsConfig>,
-    pub fcm: Option<FcmConfig>,
     pub blobs: BlobConfig,
-    /// The oldest build per platform (`YO_MIN_APP` "ios/202611140619,android/12"): older gets `426` (spec 4.1).
-    pub min_app: Vec<(String, u64)>,
-    /// The fewest grapheme clusters of a username (`YO_NAME_MIN`, default `NAME_MIN`, spec 2.2): new names only.
-    pub name_min: usize,
-    /// `YO_NAME_ATTEST=on`: the name minimum depends on attestation (4 with, 12 without); off by default.
-    pub name_attest: bool,
+    /// The apps this network serves (at least one; `yo` as before apps when the file names none).
+    pub apps: Vec<AppConfig>,
     /// The hub's Curve25519 private key (`YO_HUB_KEY_FILE`): it signs answers handing out keys (spec 4.1).
     pub hub_key: [u8; 32],
-    /// The server key and its certificate by the trust root (`YO_SERVER_CERT_FILE`, spec 4.1).
-    pub server_certificate: Vec<u8>,
-    /// The hub's zkgroup `ServerSecretParams` (`YO_ZK_PARAMS_FILE`, spec 3.4).
-    pub zk_params: Vec<u8>,
     /// The OHTTP keys (spec 4.1), current first, then the spare: key id and 32 bytes of key material
     /// (`YO_OHTTP_KEY_FILE` with `YO_OHTTP_KEY_ID`, default 1; `YO_OHTTP_SPARE_FILE` with `YO_OHTTP_SPARE_KEY_ID`,
     /// default 2). None: `/v1/ohttp` and `/.well-known/yo-ohttp` answer `404`.
@@ -394,17 +597,25 @@ pub fn app(text: &str) -> Option<(String, u64)> {
     Some((platform.to_owned(), build.parse().ok()?))
 }
 
-/// A `Yo-App` header (spec 4.1): `PLATFORM/BUILD`, then optionally a space and the app's version ("ios/202611241344
-/// 1.0.0-RC36"): the app and the version, if it is one (1 to 32 of `0-9A-Za-z.+-`; another is left out).
-pub fn app_header(text: &str) -> Option<(&str, Option<&str>)> {
+/// A `Yo-App` header (spec 4.1): `APP/PLATFORM/BUILD`, or `PLATFORM/BUILD` for the app `yo` (apps from before
+/// apps), then optionally a space and the app's version ("yo/ios/202611241344 1.0.0-RC36"): the app's name if it names
+/// one, its `PLATFORM/BUILD` and the version, if it is one (1 to 32 of `0-9A-Za-z.+-`; another is left out).
+pub fn app_header(text: &str) -> Option<(Option<&str>, &str, Option<&str>)> {
     let (named, version) = match text.split_once(' ') {
         Some((named, version)) => (named, Some(version)),
         None => (text, None),
     };
-    app(named)?;
+    let (name, build) = match named.split_once('/') {
+        Some((name, rest)) if rest.contains('/') => (Some(name), rest),
+        _ => (None, named),
+    };
+    if name.is_some_and(|name| !valid_app_name(name)) {
+        return None;
+    }
+    app(build)?;
     let version = version
         .filter(|v| (1..=32).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b)));
-    Some((named, version))
+    Some((name, build, version))
 }
 
 /// The OHTTP key material of `Config::for_tests` and its key id: tests pin its config (`ohttp::key_config`).
@@ -434,6 +645,16 @@ pub fn read_hub_key(path: &str) -> Result<[u8; 32], String> {
 }
 
 impl Config {
+    /// The app of that name, for tests and tools to change.
+    pub fn app_mut(&mut self, name: &str) -> &mut AppConfig {
+        self.apps.iter_mut().find(|app| app.name == name).expect("an app of that name")
+    }
+
+    /// The app `yo`, for tests and tools to change.
+    pub fn yo_mut(&mut self) -> &mut AppConfig {
+        self.app_mut(DEFAULT_APP)
+    }
+
     /// A hub for tests: in memory, no rate limits, no push services.
     pub fn for_tests() -> Self {
         Config {
@@ -442,33 +663,19 @@ impl Config {
             diag_enabled: true,
             push_enabled: true,
             killswitch_enabled: false,
-            add_devices: false,
             db_path: ":memory:".into(),
             murmur: None,
             reserved: Vec::new(),
             admin_token: None,
             trust_cloudflare: false,
             robot_ranges: parse_ranges(ROBOT_RANGES).expect("the robot ranges"),
-            apple_app_ids: Vec::new(),
-            attest: false,
-            play_keys: None,
-            play_package: "app.justyo.android".into(),
             asset_links: None,
             limits: Limits::unlimited(),
-            apns: None,
-            fcm: None,
             blobs: BlobConfig::for_tests(),
-            min_app: Vec::new(),
-            name_min: NAME_MIN,
-            name_attest: false,
+            apps: vec![AppConfig::for_tests(DEFAULT_APP)],
             hub_key: TEST_HUB_KEY,
-            server_certificate: crate::certificate::test_file(),
             ohttp_keys: vec![(TEST_OHTTP_KEY_ID, TEST_OHTTP_KEY)],
             direct_gone: false,
-            zk_params: {
-                static PARAMS: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-                PARAMS.get_or_init(crate::groups::test_params).clone()
-            },
             bots: Vec::new(),
         }
     }
@@ -504,15 +711,25 @@ mod tests {
 
     #[test]
     fn a_header_may_name_the_version() {
-        assert_eq!(app_header("ios/202611241344"), Some(("ios/202611241344", None)));
-        assert_eq!(app_header("ios/202611241344 1.0.0-RC36"), Some(("ios/202611241344", Some("1.0.0-RC36"))));
-        assert_eq!(app_header("android/7 1.0.0"), Some(("android/7", Some("1.0.0"))));
+        assert_eq!(app_header("ios/202611241344"), Some((None, "ios/202611241344", None)));
+        assert_eq!(app_header("ios/202611241344 1.0.0-RC36"), Some((None, "ios/202611241344", Some("1.0.0-RC36"))));
+        assert_eq!(app_header("android/7 1.0.0"), Some((None, "android/7", Some("1.0.0"))));
         // A version that is not one is left out; the app still counts.
         for odd in ["ios/7 ", "ios/7 a b", "ios/7 <b>", &format!("ios/7 {}", "1".repeat(33))] {
-            assert_eq!(app_header(odd), Some(("ios/7", None)), "{odd:?}");
+            assert_eq!(app_header(odd), Some((None, "ios/7", None)), "{odd:?}");
         }
         assert_eq!(app_header("ios/7a 1.0.0"), None);
         assert_eq!(app_header(" 1.0.0"), None);
+    }
+
+    #[test]
+    fn a_header_may_name_the_app() {
+        assert_eq!(app_header("todo/ios/12"), Some((Some("todo"), "ios/12", None)));
+        assert_eq!(app_header("yo/android/7 1.0.0"), Some((Some("yo"), "android/7", Some("1.0.0"))));
+        for bad in ["Todo/ios/12", "t/ios/12", "9x/ios/12", "todo/ios/1a", "todo//12", "a_b/ios/1"] {
+            assert_eq!(app_header(bad), None, "{bad:?}");
+        }
+        assert!(valid_app_name("yo") && valid_app_name("to-do2") && !valid_app_name("y") && !valid_app_name("Yo"));
     }
 
     #[test]

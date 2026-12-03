@@ -1,4 +1,5 @@
-//! The Yo hub (spec 4): it holds no content key, and the route that carries messages never learns a sender.
+//! The Oy server (spec 4): it holds no content key, and the route that carries messages never learns a sender. One
+//! network serves several apps, each with accounts of its own, told apart by configuration only (`apps`).
 //!
 //! `router` is the map of every route; each module serves one part of the spec: `account` (4.1, 4.2, 4.3, 2.4),
 //! `mail` (3.2, 4.2), `groups` (3.4), `blobs` (4.3), `support` and `admin` (the operator). `request` holds what all
@@ -6,6 +7,7 @@
 
 mod account;
 mod admin;
+pub mod apps;
 mod attest;
 pub mod blobs;
 pub mod certificate;
@@ -36,7 +38,7 @@ use axum::routing::{delete, get, post, put};
 use axum::Router;
 use config::Config;
 use db::Db;
-use limiter::{Limiter, Places, ReplayCache, Requests};
+use limiter::{Limiter, Places, ReplayCache};
 use mail::Delivery;
 use oyip::{net::api, net::hubsig, net::limits, DeviceId, UserId};
 use request::{admit, off_workers, too_old, Hubs, DAY, DAY_MS, MINUTE};
@@ -203,17 +205,21 @@ impl Event {
     }
 }
 
+/// Reads the apps' configuration again (`Hub::set_reloader`).
+type Reloader = Box<dyn Fn() -> Result<Vec<config::AppConfig>, String> + Send + Sync>;
+
 pub struct Hub {
     config: Config,
     /// Oblivious HTTP (spec 4.1), with its keys configured.
     ohttp: Option<ohttp::Gateway>,
     db: Arc<Db>,
     blobs: Arc<blobs::Blobs>,
-    pusher: push::Pusher,
-    /// Signs the devices' sender certificates (spec 4.1).
-    signer: certificate::Signer,
-    /// The zkgroup keys of its groups (spec 3.4).
-    zk: groups::Zk,
+    /// The apps it serves (`apps`): swapped whole by a reload, never changed in place.
+    apps: std::sync::RwLock<Arc<apps::Apps>>,
+    /// Their push requests go through this (tests record them).
+    push_transport: Arc<dyn push::Transport>,
+    /// Reads the apps' configuration again (`oy reload`): set by whoever started the hub from a file.
+    reloader: std::sync::OnceLock<Reloader>,
     /// To the writer, which stores deliveries in group commits (`mail::writer`).
     deliveries: Vec<std::sync::mpsc::SyncSender<Delivery>>,
     /// The bytes of the deliveries waiting for the writer (`mail::QUEUED_BYTES` at most).
@@ -241,8 +247,6 @@ pub struct Hub {
     fetching: Arc<Places>,
     challenges: Mutex<attest::Challenges>,
     limiter: Limiter,
-    /// Requests' buckets (spec 4.1), by the hub's clock as tests move it.
-    requests: Requests,
     replay: ReplayCache,
     /// The database disk's last answer (`db_room`): when (ms), and whether it was too full.
     disk_asked: AtomicU64,
@@ -312,48 +316,40 @@ impl Hub {
 
     /// `new`, telling a refusal for good apart (`StartFailure::for_good`).
     pub fn open(config: Config, push_transport: Arc<dyn push::Transport>) -> Result<Arc<Self>, StartFailure> {
-        let mut db = Db::configured(&config).map_err(|e| StartFailure {
+        let db = Db::configured(&config).map_err(|e| StartFailure {
             for_good: murmur::is_refused_for_good(&e),
             message: format!("database: {e}"),
         })?;
-        db.add_devices = config.add_devices;
         let db = Arc::new(db);
         if !config.reserved.is_empty() {
-            let reserve = db.add_reserved(crate::config::DEFAULT_APP, &config.reserved, now_ms());
-            match &db.murm {
-                Some(store) => store.wait(reserve),
-                None => futures_executor::block_on(reserve),
+            for app in &config.apps {
+                let reserve = db.add_reserved(&app.name, &config.reserved, now_ms());
+                match &db.murm {
+                    Some(store) => store.wait(reserve),
+                    None => futures_executor::block_on(reserve),
+                }
+                .map_err(|e| format!("database: {e}"))?;
             }
-            .map_err(|e| format!("database: {e}"))?;
         }
-        let pusher = push::Pusher::new(push_transport, config.apns.as_ref(), config.fcm.as_ref())?;
+        let apps = apps::Apps::build(&config.apps, push_transport.clone(), None, config.limits.request_hour_ms)?;
+        db.set_linking(config.apps.iter().filter(|app| app.add_devices).map(|app| app.name.clone()));
         let blobs = blobs::Blobs::open(&config.blobs).map_err(|e| format!("{}: {e}", config.blobs.dir.display()))?;
         // What a crash left under way: fetches (given back) and blobs whose file was being moved into place.
         for blob in db.recover_blobs().map_err(|e| format!("database: {e}"))? {
             blobs.remove(&blob);
         }
-        let signer = certificate::Signer::from_bytes(&config.server_certificate)
-            .map_err(|e| format!("server certificate: {e}"))?;
-        let zk = groups::Zk::from_bytes(&config.zk_params).map_err(|e| format!("zk params: {e}"))?;
         // Each Murmur recipient stays on one FIFO writer, including its pending-limit checks.
         let writers = if db.murm.is_some() { 4 } else { 1 };
         let (deliveries, queues): (Vec<_>, Vec<_>) =
             (0..writers).map(|_| std::sync::mpsc::sync_channel(mail::QUEUED / writers)).unzip();
-        let limits = &config.limits;
-        let requests = Requests::new(
-            limits.requests_per_pair,
-            limits.request_recipients_per_sender,
-            limits.requests_per_recipient,
-            limits.request_hour_ms,
-        );
         let gateway = ohttp::Gateway::new(&config.ohttp_keys)?;
         let hub = Arc::new(Hub {
             ohttp: gateway,
             db,
             blobs: Arc::new(blobs),
-            pusher,
-            signer,
-            zk,
+            apps: std::sync::RwLock::new(Arc::new(apps)),
+            push_transport,
+            reloader: std::sync::OnceLock::new(),
             deliveries,
             queued_bytes: Arc::default(),
             events: Default::default(),
@@ -368,7 +364,6 @@ impl Hub {
             fetching: Arc::default(),
             challenges: Mutex::default(),
             limiter: Limiter::default(),
-            requests,
             replay: ReplayCache::default(),
             disk_asked: AtomicU64::new(0),
             disk_full: AtomicBool::new(false),
@@ -410,11 +405,11 @@ impl Hub {
         }
         // The writer ends with the hub: when the last sender of its queue goes.
         for queue in queues.into_iter().filter(|_| hub.config.mail_enabled) {
-            let (db, most, woken) = (hub.db.clone(), hub.config.limits.max_pending_per_device, Arc::downgrade(&hub));
+            let (db, woken) = (hub.db.clone(), Arc::downgrade(&hub));
             let queued = hub.queued_bytes.clone();
             std::thread::Builder::new()
                 .name("oy-writer".into())
-                .spawn(move || mail::writer(db, queue, most, woken, queued))
+                .spawn(move || mail::writer(db, queue, woken, queued))
                 .map_err(|e| format!("writer: {e}"))?;
         }
         Ok(hub)
@@ -477,12 +472,8 @@ impl Hub {
         if self.config.mail_enabled {
             router = router.merge(delivering).route(api::INBOX, get(mail::get_inbox));
         }
-        if !self.config.apple_app_ids.is_empty() {
-            // Which apps may make passkeys for this domain (spec 2.4).
-            let file = serde_json::json!({ "webcredentials": { "apps": self.config.apple_app_ids } }).to_string();
-            let answer = move || async move { ([(CONTENT_TYPE, "application/json")], file.clone()) };
-            router = router.route("/.well-known/apple-app-site-association", get(answer));
-        }
+        // Which apps may make passkeys for this domain (spec 2.4): every app's iOS ids, as configured now.
+        router = router.route("/.well-known/apple-app-site-association", get(apple_app_site_association));
         if let Some(statements) = self.config.asset_links.clone() {
             router = router.route("/.well-known/assetlinks.json", get(move || async move { axum::Json(statements) }));
         }
@@ -638,7 +629,9 @@ impl Hub {
             }
             if minutes.is_multiple_of(60) {
                 self.limiter.forget_idle(DAY);
-                self.requests.forget_full(self.clock_ms());
+                for app in self.apps().iter() {
+                    app.requests.forget_full(self.clock_ms());
+                }
                 // Off the request threads: the sweep lists every blob file.
                 let hub = self.clone();
                 match tokio::task::spawn_blocking(move || hub.prune(now_ms())).await {
@@ -688,6 +681,76 @@ impl Hub {
         self.count(Event::MediaInBytes, size);
     }
 
+    /// The apps it serves now.
+    pub fn apps(&self) -> Arc<apps::Apps> {
+        self.apps.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The app of that name: `404` none such, `410` one disabled.
+    pub(crate) fn app(&self, name: &str) -> error::Res<Arc<apps::App>> {
+        use axum::http::StatusCode;
+        let apps = self.apps();
+        let Some(app) = apps.get(name) else {
+            // One another node of the mesh serves (its [apps.*] newer than ours, a reload under way): "later".
+            if self.db.murm.is_some() && self.db.app_known_in_mesh(name).unwrap_or(false) {
+                return Err(error::refuse(StatusCode::SERVICE_UNAVAILABLE));
+            }
+            return Err(error::refuse(StatusCode::NOT_FOUND));
+        };
+        match app.config.disabled {
+            true => Err(error::refuse(StatusCode::GONE)),
+            false => Ok(app.clone()),
+        }
+    }
+
+    /// The app a request names (`Yo-App: APP/PLATFORM/BUILD`); `yo` for one that names none (apps from before).
+    pub(crate) fn request_app(&self, headers: &HeaderMap) -> error::Res<Arc<apps::App>> {
+        let name = request::named_app(headers).and_then(|(name, _, _)| name).unwrap_or(config::DEFAULT_APP);
+        self.app(name)
+    }
+
+    /// Reads the apps' configuration again and serves it from the next request on (`oy reload`). Refused, the old one
+    /// stays: a configuration that does not check, or one without an app that has accounts.
+    pub fn reload_apps(&self) -> Result<String, String> {
+        let reload = self.reloader.get().ok_or("this hub was not started from a configuration file")?;
+        let configs = reload()?;
+        self.set_apps(configs)
+    }
+
+    /// Serves `configs` from the next request on (`reload_apps`, tests).
+    pub fn set_apps(&self, configs: Vec<config::AppConfig>) -> Result<String, String> {
+        let before = self.apps();
+        let apps = apps::Apps::build(
+            &configs,
+            self.push_transport.clone(),
+            Some(&before),
+            self.config.limits.request_hour_ms,
+        )?;
+        for gone in before.names().into_iter().filter(|name| apps.get(name).is_none()) {
+            if self.db.accounts_of(gone).map_err(|e| e.to_string())? > 0 {
+                return Err(format!("app {gone} has accounts: disable it (disabled = true), never remove it"));
+            }
+        }
+        let digest = apps.digest().to_owned();
+        self.db.set_linking(configs.iter().filter(|app| app.add_devices).map(|app| app.name.clone()));
+        *self.apps.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(apps);
+        if let Err(error) = self.db.note_apps(&self.apps().names(), &digest) {
+            eprintln!("oy: noting the apps in the mesh: {error}");
+        }
+        Ok(digest)
+    }
+
+    /// Notes the apps this node serves in the mesh (`Db::note_apps`): at start, and by every reload.
+    pub fn note_apps(&self) -> rusqlite::Result<()> {
+        let apps = self.apps();
+        self.db.note_apps(&apps.names(), apps.digest())
+    }
+
+    /// How `reload_apps` reads the configuration again.
+    pub fn set_reloader(&self, reload: impl Fn() -> Result<Vec<config::AppConfig>, String> + Send + Sync + 'static) {
+        let _ = self.reloader.set(Box::new(reload));
+    }
+
     /// Which of the operator's bot accounts `user` is (`Config::bots`): no limits per device or user, counted apart.
     pub(crate) fn bot(&self, user: &UserId) -> Option<usize> {
         self.config.bots.iter().position(|(_, id)| id == user)
@@ -722,11 +785,16 @@ impl Hub {
         Ok(())
     }
 
-    /// The hourly cleanup at `now`: envelopes past their time (4.1), blobs past theirs and files no blob owns (4.3).
+    /// The hourly cleanup at `now`: envelopes past their time (4.1), blobs past theirs and files no blob owns (4.3);
+    /// each app's by its own retention.
     pub fn prune(&self, now: u64) -> rusqlite::Result<()> {
-        let limits = &self.config.limits;
-        self.db.prune(now, limits.envelope_ttl_days * DAY_MS)?;
-        for blob in self.db.prune_blobs(now, limits.blob_ttl_days * DAY_MS)? {
+        let apps = self.apps();
+        let envelope_days = |app: &apps::App| app.config.limits.envelope_ttl_days * DAY_MS;
+        let blob_days = |app: &apps::App| app.config.limits.blob_ttl_days * DAY_MS;
+        let envelopes: Vec<(&str, u64)> = apps.iter().map(|app| (app.name(), envelope_days(app))).collect();
+        let blobs: Vec<(&str, u64)> = apps.iter().map(|app| (app.name(), blob_days(app))).collect();
+        self.db.prune(now, &envelopes)?;
+        for blob in self.db.prune_blobs(now, &blobs)? {
             self.blobs.remove(&blob);
         }
         match self.blobs.sweep(&self.db) {
@@ -760,8 +828,8 @@ impl Hub {
         (waiting, self.fetching.lock().unwrap_or_else(PoisonError::into_inner).len())
     }
 
-    /// How many devices name each app (`Yo-App`; "" for none): for tests and the operator.
-    pub fn apps(&self) -> rusqlite::Result<Vec<(String, i64)>> {
+    /// How many devices name each build (`Yo-App`'s `PLATFORM/BUILD`; "" for none): for tests and the operator.
+    pub fn builds(&self) -> rusqlite::Result<Vec<(String, i64)>> {
         self.db.apps()
     }
 
@@ -799,19 +867,34 @@ async fn hub_key(State(hub): Hubs) -> Vec<u8> {
     config::hub_public_key(&hub.config.hub_key).to_vec()
 }
 
-/// `GET /.well-known/yo-trust-root` (spec 4.1).
+/// `GET /.well-known/yo-trust-root` (spec 4.1): the network's, one for every app.
 async fn trust_root(State(hub): Hubs) -> Vec<u8> {
-    hub.signer.root().to_vec()
+    let apps = hub.apps();
+    let root = apps.iter().next().map(|app| app.signer.root().to_vec());
+    root.unwrap_or_default()
 }
 
-/// `GET /.well-known/yo-hub`: what this hub offers, so the apps show linking only where it works (spec 2.5).
-async fn features(State(hub): Hubs) -> axum::Json<serde_json::Value> {
-    axum::Json(serde_json::json!({ "link": hub.config.add_devices }))
+/// `GET /.well-known/yo-hub`: what this hub offers the app the request names, so its apps show linking only where it
+/// works (spec 2.5); and the apps it serves.
+async fn features(State(hub): Hubs, headers: HeaderMap) -> error::Res<axum::Json<serde_json::Value>> {
+    let app = hub.request_app(&headers)?;
+    let apps = hub.apps();
+    Ok(axum::Json(serde_json::json!({ "link": app.config.add_devices, "apps": apps.names() })))
 }
 
-/// `GET` the zkgroup public params (spec 3.4).
-async fn zk_params(State(hub): Hubs) -> Vec<u8> {
-    hub.zk.public().to_vec()
+/// `GET` the zkgroup public params (spec 3.4) of the app the request names.
+async fn zk_params(State(hub): Hubs, headers: HeaderMap) -> error::Res<Vec<u8>> {
+    Ok(hub.request_app(&headers)?.zk.public().to_vec())
+}
+
+/// `GET /.well-known/apple-app-site-association`: every app's iOS ids may make passkeys for this domain.
+async fn apple_app_site_association(State(hub): Hubs) -> axum::response::Response {
+    let ids: Vec<String> = hub.apps().iter().flat_map(|app| app.config.apple_app_ids.clone()).collect();
+    if ids.is_empty() {
+        return axum::http::StatusCode::NOT_FOUND.into_response();
+    }
+    let file = serde_json::json!({ "webcredentials": { "apps": ids } }).to_string();
+    ([(CONTENT_TYPE, "application/json")], file).into_response()
 }
 
 #[cfg(test)]
@@ -832,14 +915,17 @@ mod tests {
     async fn core_routes_work_with_all_modules_disabled() {
         use axum::{body::Body, http::Request};
         use tower::ServiceExt;
-        let config = Config {
-            mail_enabled: false,
-            push_enabled: false,
-            attest: false,
-            support_enabled: false,
-            diag_enabled: false,
-            killswitch_enabled: false,
-            ..Config::for_tests()
+        let config = {
+            let mut c = Config {
+                mail_enabled: false,
+                push_enabled: false,
+                support_enabled: false,
+                diag_enabled: false,
+                killswitch_enabled: false,
+                ..Config::for_tests()
+            };
+            c.yo_mut().attest = false;
+            c
         };
         let hub = Hub::new(config, Arc::new(push::Recorder::default())).unwrap();
         for (path, status) in [
@@ -977,7 +1063,7 @@ mod tests {
         for enabled in [false, true] {
             let mut config = Config::for_tests();
             config.admin_token = enabled.then(|| "test-token".into());
-            config.name_min = 3;
+            config.yo_mut().name_min = 3;
             let hub = Hub::new(config, Arc::new(push::Recorder::default())).unwrap();
             for (method, path, body, expected) in [
                 ("GET", "/v1/admin/reserved", "", StatusCode::OK),
@@ -1299,8 +1385,17 @@ mod tests {
             topic: "co.justyo.app".into(),
         };
         let recorder = Arc::new(push::Recorder::default());
-        let hub = Hub::new(Config { apns: Some(apns), ..Config::for_tests() }, recorder.clone()).unwrap();
+        let hub = Hub::new(
+            {
+                let mut c = Config { ..Config::for_tests() };
+                c.yo_mut().apns = Some(apns);
+                c
+            },
+            recorder.clone(),
+        )
+        .unwrap();
         let wake = || db::Wake {
+            app: "yo".into(),
             device_id: [1; 16],
             push_platform: api::PUSH_APNS,
             push_token: b"a1b2c3".to_vec(),
@@ -1423,7 +1518,15 @@ mod tests {
             topic: "co.justyo.app".into(),
         };
         let recorder = Arc::new(push::Recorder::default());
-        let hub = Hub::new(Config { apns: Some(apns), ..Config::for_tests() }, recorder.clone()).unwrap();
+        let hub = Hub::new(
+            {
+                let mut c = Config { ..Config::for_tests() };
+                c.yo_mut().apns = Some(apns);
+                c
+            },
+            recorder.clone(),
+        )
+        .unwrap();
         let device = NewDevice {
             device_id: [1; 16],
             device_key: [1; 32],
@@ -1449,6 +1552,7 @@ mod tests {
         let runtime = tokio::runtime::Handle::current();
         hub.delivery_queue(&[1; 16])
             .send(Delivery {
+                most: 5000,
                 user: [1; 16],
                 devices_hash,
                 from: None,
@@ -1478,6 +1582,7 @@ mod tests {
         let (envelope, runtime) = (Bytes::from(sealed), tokio::runtime::Handle::current());
         hub.delivery_queue(&[1; 16])
             .send(Delivery {
+                most: 5000,
                 user: [1; 16],
                 devices_hash,
                 from: None,
@@ -1501,8 +1606,10 @@ mod tests {
     fn bot_accounts_are_not_limited_and_counted_apart() {
         let config = Config { bots: vec![("YoGPT".into(), [5; 16]), ("PING".into(), [6; 16])], ..Config::for_tests() };
         let hub = Hub::new(config, Arc::new(push::Recorder::default())).unwrap();
-        let (bot, person) =
-            (Signed { device_id: [1; 16], user_id: [5; 16] }, Signed { device_id: [2; 16], user_id: [7; 16] });
+        let (bot, person) = (
+            Signed { device_id: [1; 16], user_id: [5; 16], app: crate::apps::test_app() },
+            Signed { device_id: [2; 16], user_id: [7; 16], app: crate::apps::test_app() },
+        );
         for _ in 0..3 {
             assert!(hub.limit_signed(&bot, "lookup", &bot.device_id, 1, DAY).is_ok());
         }
@@ -1536,7 +1643,16 @@ mod tests {
             topic: "co.justyo.app".into(),
         };
         let recorder = Arc::new(push::Recorder::default());
-        let hub = Hub::new(Config { apns: Some(apns), limits, ..Config::for_tests() }, recorder.clone()).unwrap();
+        let hub = Hub::new(
+            {
+                let mut c = Config { limits: limits.clone(), ..Config::for_tests() };
+                c.yo_mut().apns = Some(apns);
+                c.yo_mut().limits = limits;
+                c
+            },
+            recorder.clone(),
+        )
+        .unwrap();
         (hub, recorder)
     }
 
@@ -1567,6 +1683,7 @@ mod tests {
     async fn pushes_to_a_device_are_paced_per_window() {
         let (hub, recorder) = apns_hub(config::Limits::unlimited());
         let wake = || db::Wake {
+            app: "yo".into(),
             device_id: [1; 16],
             push_platform: api::PUSH_APNS,
             push_token: b"a1b2c3".to_vec(),
@@ -1614,6 +1731,7 @@ mod tests {
         let limits = config::Limits { push_backlog: 50, push_backlog_interval_s: 600, ..config::Limits::default() };
         let (hub, recorder) = apns_hub(limits);
         let wake = || db::Wake {
+            app: "yo".into(),
             device_id: [1; 16],
             push_platform: api::PUSH_APNS,
             push_token: b"a1b2c3".to_vec(),
@@ -1621,7 +1739,7 @@ mod tests {
             waiting: 51,
         };
         let runtime = tokio::runtime::Handle::current();
-        let window = hub.push_window(false, 51);
+        let window = hub.push_window("yo", false, 51);
         hub.push_paced(wake(), false, window, &runtime);
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert_eq!(pushes(&recorder), 1);
@@ -1644,10 +1762,10 @@ mod tests {
     fn a_device_with_a_backlog_is_pushed_slowly() {
         let limits = config::Limits { push_backlog: 50, push_backlog_interval_s: 600, ..config::Limits::default() };
         let (hub, _) = apns_hub(limits);
-        assert_eq!(hub.push_window(false, 50), Duration::from_millis(1000));
-        assert_eq!(hub.push_window(true, 50), Duration::from_millis(10_000));
-        assert_eq!(hub.push_window(false, 51), Duration::from_secs(600));
-        assert_eq!(hub.push_window(true, 51), Duration::from_secs(600));
+        assert_eq!(hub.push_window("yo", false, 50), Duration::from_millis(1000));
+        assert_eq!(hub.push_window("yo", true, 50), Duration::from_millis(10_000));
+        assert_eq!(hub.push_window("yo", false, 51), Duration::from_secs(600));
+        assert_eq!(hub.push_window("yo", true, 51), Duration::from_secs(600));
         let hash = leo(&hub, None);
         let item = |hash: &[u8; 32]| db::Incoming {
             user: [1; 16],
@@ -1677,8 +1795,15 @@ mod tests {
                 ..config::Limits::unlimited()
             };
             let bots = if bot { vec![("YoGPT".to_owned(), [1; 16])] } else { Vec::new() };
-            let hub =
-                Hub::new(Config { bots, limits, ..Config::for_tests() }, Arc::new(push::Recorder::default())).unwrap();
+            let hub = Hub::new(
+                {
+                    let mut c = Config { bots, limits: limits.clone(), ..Config::for_tests() };
+                    c.yo_mut().limits = limits;
+                    c
+                },
+                Arc::new(push::Recorder::default()),
+            )
+            .unwrap();
             let hash = leo(&hub, None);
             let deliver = |i: u8, size: usize| {
                 let mut sealed = vec![i; size];

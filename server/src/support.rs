@@ -17,11 +17,12 @@ fn install(headers: &HeaderMap) -> Res<Install> {
     header(headers, api::HEADER_INSTALL).filter(|text| api::install_valid(text)).and_then(blobs::unhex).ok_or_else(bad)
 }
 
-/// The install id of a request limited by its address, as every unsigned one (spec 4.1).
-pub(crate) fn limited(hub: &Hub, peer: Peer, headers: &HeaderMap) -> Res<Install> {
+/// The install id of a request limited by its address, as every unsigned one (spec 4.1), and its app: an install
+/// is one app's, its thread that app's operator's.
+pub(crate) fn limited(hub: &Hub, peer: Peer, headers: &HeaderMap) -> Res<(Install, std::sync::Arc<crate::apps::App>)> {
     let install = install(headers)?;
-    hub.limit_anonymous(peer.0, headers)?;
-    Ok(install)
+    let app = hub.limit_anonymous(peer.0, headers)?;
+    Ok((install, app))
 }
 
 /// `POST /v1/help/report`: a user reported, for the operator to review; the reporter is the install id.
@@ -33,10 +34,13 @@ pub(crate) async fn post_report(State(hub): Hubs, peer: Peer, headers: HeaderMap
     if !(api::REPORT_SPAM..=api::REPORT_OTHER).contains(&request.reason) {
         return Err(bad());
     }
-    let install = limited(&hub, peer, &headers)?;
+    let (install, app) = limited(&hub, peer, &headers)?;
     // Whether the reported user exists, as the mesh has it now: not "no such user" for a new one, and no report kept
-    // for an account deleted meanwhile (its cleanup has run).
+    // for an account deleted meanwhile (its cleanup has run). Another app's account is none.
     hub.db.fresh().await?;
+    if hub.db.app_of_user(&request.user_id)?.as_deref() != Some(app.name()) {
+        return Err(refuse(StatusCode::NOT_FOUND));
+    }
     if !hub.db.report(&install, &request.user_id, request.reason, now_ms()).await? {
         return Err(refuse(StatusCode::NOT_FOUND));
     }
@@ -50,15 +54,15 @@ pub(crate) async fn post_message(State(hub): Hubs, peer: Peer, headers: HeaderMa
     }
     let request: api::Feedback = decode(&body)?;
     let (text, app_version) = request.check().map_err(|_| bad())?;
-    let install = limited(&hub, peer, &headers)?;
-    hub.db.support_message(crate::config::DEFAULT_APP, &install, text, app_version, now_ms())?.done()?;
+    let (install, app) = limited(&hub, peer, &headers)?;
+    hub.db.support_message(app.name(), &install, text, app_version, now_ms())?.done()?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// `GET /v1/help/messages`: the install's thread with the operator, empty before its first message.
 pub(crate) async fn get_messages(State(hub): Hubs, peer: Peer, headers: HeaderMap) -> Res<Vec<u8>> {
-    let install = limited(&hub, peer, &headers)?;
-    Ok(encode(&hub.db.support_thread(crate::config::DEFAULT_APP, &install)?))
+    let (install, app) = limited(&hub, peer, &headers)?;
+    Ok(encode(&hub.db.support_thread(app.name(), &install)?))
 }
 
 /// `POST /v1/help/read`: the operator's answers read, up to an id.
@@ -68,8 +72,8 @@ pub(crate) async fn post_read(State(hub): Hubs, peer: Peer, headers: HeaderMap, 
     if request.through > i64::MAX as u64 {
         return Err(bad());
     }
-    hub.limit_anonymous(peer.0, &headers)?;
-    hub.db.support_read(Some(crate::config::DEFAULT_APP), &install, true, request.through, now_ms())?;
+    let app = hub.limit_anonymous(peer.0, &headers)?;
+    hub.db.support_read(Some(app.name()), &install, true, request.through, now_ms())?;
     Ok(StatusCode::NO_CONTENT)
 }
 

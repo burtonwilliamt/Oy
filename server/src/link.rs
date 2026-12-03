@@ -37,8 +37,9 @@ impl Links {
     }
 }
 
-fn enabled(hub: &crate::Hub) -> Res<()> {
-    match hub.config.add_devices {
+/// Linking is on for the app this request names (`[apps.NAME] link`): else no such route (`404`).
+fn enabled(hub: &crate::Hub, headers: &HeaderMap) -> Res<()> {
+    match hub.request_app(headers)?.config.add_devices {
         true => Ok(()),
         false => Err(refuse(StatusCode::NOT_FOUND)),
     }
@@ -50,7 +51,7 @@ pub(crate) async fn post_link(
     axum::extract::ConnectInfo(peer): Peer,
     headers: HeaderMap,
 ) -> Res<Response> {
-    enabled(&hub)?;
+    enabled(&hub, &headers)?;
     hub.limit_expensive(peer, &headers)?;
     let mut id = [0u8; 16];
     getrandom::fill(&mut id).map_err(|_| refuse(StatusCode::INTERNAL_SERVER_ERROR))?;
@@ -68,9 +69,11 @@ pub(crate) async fn post_link(
 pub(crate) async fn put_link(
     axum::extract::State(hub): Hubs,
     Path(id): Path<String>,
-    Auth(_, body): Auth,
+    Auth(device, body): Auth,
 ) -> Res<StatusCode> {
-    enabled(&hub)?;
+    if !device.app.config.add_devices {
+        return Err(refuse(StatusCode::NOT_FOUND));
+    }
     let id: [u8; 16] = path_id(&id)?;
     if body.is_empty() || body.len() > api::MAX_LINK_BUNDLE {
         return Err(refuse(StatusCode::BAD_REQUEST));
@@ -94,7 +97,7 @@ pub(crate) async fn get_link(
     uri: Uri,
     headers: HeaderMap,
 ) -> Res<Response> {
-    enabled(&hub)?;
+    enabled(&hub, &headers)?;
     hub.limit_anonymous(peer, &headers)?;
     let id: [u8; 16] = path_id(&id)?;
     let wait_s = query::<u64>(&uri, "wait").unwrap_or(0).min(limits::MAX_WAIT_S);

@@ -14,13 +14,13 @@ use oyip::net::limits::{self, MAX_DEVICES, MAX_PREKEYS_PER_UPLOAD, PREKEY_TARGET
 use oyip::{decode, encode, net::api, sha256, UserId};
 
 impl Hub {
-    /// The fewest characters of a new name (spec 2.2): `YO_NAME_MIN` while `YO_NAME_ATTEST` is off; with it on,
-    /// `NAME_MIN_ATTESTED` for a client with a valid attestation, `NAME_MIN_UNATTESTED` for everyone else (old
+    /// The fewest characters of a new name in `app` (spec 2.2): its `names.min` while `names.attest` is off; with it
+    /// on, `NAME_MIN_ATTESTED` for a client with a valid attestation, `NAME_MIN_UNATTESTED` for everyone else (old
     /// apps, F-Droid, CLI, bots; old apps just see `400` as for any name too short).
-    pub(crate) fn name_min(&self, attested: bool) -> usize {
+    pub(crate) fn name_min(app: &crate::apps::App, attested: bool) -> usize {
         use crate::config::{NAME_MIN_ATTESTED, NAME_MIN_UNATTESTED};
-        match (self.config.name_attest, attested) {
-            (false, _) => self.config.name_min,
+        match (app.config.name_attest, attested) {
+            (false, _) => app.config.name_min,
             (true, true) => NAME_MIN_ATTESTED,
             (true, false) => NAME_MIN_UNATTESTED,
         }
@@ -80,7 +80,8 @@ pub(crate) async fn post_register(
     headers: HeaderMap,
     body: Bytes,
 ) -> Res<Vec<u8>> {
-    hub.limit_expensive(peer, &headers)?;
+    // The app it registers with: the one its `Yo-App` names (`yo` for none).
+    let app = hub.limit_expensive(peer, &headers)?;
     let (request, replace) = api::Register::decode_replacing(&body).map_err(|_| bad())?;
     let handle = Handle { kind: KIND_USERNAME, value: request.username.clone() };
     handle.check()?;
@@ -101,7 +102,7 @@ pub(crate) async fn post_register(
     let now = now_ms();
     let mut taken = None;
     let checked = match &request.attest {
-        Some(att) if hub.config.attest => {
+        Some(att) if app.config.attest => {
             let by = (account_key, device.device_id);
             taken = crate::attest::named_challenge(&headers).and_then(|c| {
                 hub.challenges.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take_open(
@@ -110,11 +111,11 @@ pub(crate) async fn post_register(
                     by,
                 )
             });
-            crate::attest::check(&hub, att, taken.map(|(c, _)| c), hub.clock_ms())?
+            crate::attest::check(&hub, &app, att, taken.map(|(c, _)| c), hub.clock_ms())?
         }
         _ => None,
     };
-    let registered = register(&hub, peer, &headers, &request, replace, &account_key, &checked, now).await;
+    let registered = register(&hub, &app, peer, &headers, &request, replace, &account_key, &checked, now).await;
     // "Later": the app sends the same registration, with the same challenge, again. It may have been committed after
     // all (an unknown outcome), so the challenge goes back bound to this registration, never free for another.
     if let (Some((challenge, expiry)), Err(Refusal(StatusCode::SERVICE_UNAVAILABLE, _))) = (taken, &registered) {
@@ -128,6 +129,7 @@ pub(crate) async fn post_register(
 #[allow(clippy::too_many_arguments)]
 async fn register(
     hub: &Hub,
+    app: &crate::apps::App,
     peer: std::net::SocketAddr,
     headers: &HeaderMap,
     request: &api::Register,
@@ -144,8 +146,12 @@ async fn register(
     // barrier first, which also makes the devices of a `409 device_limit` below the current ones.
     hub.db.fresh().await?;
     if hub.db.user_of_account_key(account_key)?.is_none() {
-        hub.limit_account_creation(peer, headers)?;
-        Hub::long_enough(request.username.as_slice(), hub.name_min(attested))?;
+        hub.limit_account_creation(app, peer, headers)?;
+        Hub::long_enough(request.username.as_slice(), Hub::name_min(app, attested))?;
+        // An app at its `totals.accounts`: no new account, whoever asks.
+        if app.config.total_accounts.is_some_and(|most| hub.db.accounts_of(app.name()).is_ok_and(|n| n >= most)) {
+            return Err(refuse(StatusCode::INSUFFICIENT_STORAGE));
+        }
     }
     Hub::check_prekeys(&device.prekeys, true)?;
 
@@ -156,8 +162,8 @@ async fn register(
         registration_id: device.registration_id,
         push_platform: device.push.platform,
         push_token: device.push.token.as_slice().to_vec(),
-        app: named_app(headers).map(|(app, _)| app.to_owned()),
-        version: named_app(headers).and_then(|(_, version)| version).map(str::to_owned),
+        app: named_app(headers).map(|(_, build, _)| build.to_owned()),
+        version: named_app(headers).and_then(|(_, _, version)| version).map(str::to_owned),
     };
     let mut fresh: UserId = [0; 16];
     getrandom::fill(&mut fresh).map_err(|_| refuse(StatusCode::INTERNAL_SERVER_ERROR))?;
@@ -166,18 +172,7 @@ async fn register(
     let most = PREKEY_TARGET * 2;
     let registered = hub
         .db
-        .register(
-            crate::config::DEFAULT_APP,
-            &skeleton,
-            spelling,
-            &fresh,
-            account_key,
-            &new,
-            &device.prekeys,
-            most,
-            replace,
-            now,
-        )
+        .register(app.name(), &skeleton, spelling, &fresh, account_key, &new, &device.prekeys, most, replace, now)
         .await?;
     // Past the account's devices (a hub that adds them): `409 device_limit` with the devices, for the owner to
     // choose the one that goes (`RegisterReplacing`). Only the account key's holder gets here (its proof above).
@@ -210,12 +205,13 @@ pub(crate) async fn get_username(
     let open = crate::attest::named_challenge(&headers).is_some_and(|c| {
         hub.challenges.lock().unwrap_or_else(std::sync::PoisonError::into_inner).open(&c, hub.clock_ms())
     });
-    let least = hub.name_min(open);
+    let app = hub.request_app(&headers);
+    let least = app.as_ref().map_or(crate::config::NAME_MIN, |app| Hub::name_min(app, open));
     let answer = (|| {
-        hub.limit_anonymous(peer, &headers)?;
+        let app = hub.limit_anonymous(peer, &headers)?;
         oyip::net::handle::check_username_form(&name)?;
         // Taken before too short: a name someone has from before a higher least is found, not refused.
-        if hub.db.username_taken(crate::config::DEFAULT_APP, oyip::net::handle::skeleton(&name).as_bytes())? {
+        if hub.db.username_taken(app.name(), oyip::net::handle::skeleton(&name).as_bytes())? {
             return Err(refuse(StatusCode::CONFLICT));
         }
         Hub::long_enough(name.as_bytes(), least)?;
@@ -249,17 +245,11 @@ pub(crate) async fn post_lookup(
     let take = request.flags & api::LOOKUP_PREKEYS != 0;
     // One without prekeys counts as any signed request.
     if take {
-        hub.limit_signed(&device, "lookup", &device.device_id, hub.config.limits.lookup_per_device_day, DAY)?;
+        hub.limit_signed(&device, "lookup", &device.device_id, device.app.config.limits.lookup_per_device_day, DAY)?;
     }
     let found = hub
         .db
-        .lookup(
-            crate::config::DEFAULT_APP,
-            request.handle.kind,
-            &hub.stored_handle(&request.handle),
-            take,
-            &request.except,
-        )
+        .lookup(device.app.name(), request.handle.kind, &hub.stored_handle(&request.handle), take, &request.except)
         .await?
         .ok_or_else(|| refuse(StatusCode::NOT_FOUND))?;
     let result = api::LookupResult {
@@ -287,7 +277,7 @@ pub(crate) async fn get_certificate(State(hub): Hubs, Auth(device, _): Auth) -> 
     hub.db.fresh().await?;
     let number = hub.db.device_number(&device.device_id)?.ok_or_else(|| refuse(StatusCode::UNAUTHORIZED))?;
     let account_key = hub.db.account_key(&device.user_id)?.ok_or_else(|| refuse(StatusCode::UNAUTHORIZED))?;
-    hub.signer.issue(&device.user_id, number, &account_key, hub.clock_ms()).map_err(|error| {
+    device.app.signer.issue(&device.user_id, number, &account_key, hub.clock_ms()).map_err(|error| {
         eprintln!("oy: sender certificate: {error}");
         refuse(StatusCode::INTERNAL_SERVER_ERROR)
     })
@@ -430,7 +420,7 @@ pub(crate) async fn get_backup(
 ) -> Res<Vec<u8>> {
     // Only failures spend the address's limit.
     let not_found = || match hub.limit_expensive(peer, &headers) {
-        Ok(()) => refuse(StatusCode::NOT_FOUND),
+        Ok(_) => refuse(StatusCode::NOT_FOUND),
         Err(limited) => limited,
     };
     let id: [u8; api::LOCATOR_LEN] = path_id(&id).map_err(|_| not_found())?;

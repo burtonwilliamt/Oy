@@ -54,6 +54,8 @@ type = "synced"
 
 [tables.account_attestation]
 type = "synced"
+[tables.node_app]
+type = "synced"
 
 [tables.account_profile]
 type = "synced"

@@ -111,6 +111,14 @@ CREATE TABLE IF NOT EXISTS grp_change (
     revision INTEGER NOT NULL,
     digest BLOB NOT NULL
 ) WITHOUT ROWID;
+-- Each node's apps ([apps.*] of its oy.toml) and their digest, written at its start and at every reload: a node that
+-- does not know an app another serves answers its requests "later", and `oy status` shows nodes that differ.
+CREATE TABLE IF NOT EXISTS node_app (
+    node TEXT PRIMARY KEY,
+    names TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    at INTEGER NOT NULL
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS account_attestation (
     user_id BLOB PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
     state TEXT NOT NULL CHECK(state IN ('attested','failed')),

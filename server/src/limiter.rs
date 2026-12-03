@@ -120,9 +120,10 @@ pub struct Reserved(Vec<(u8, Vec<u8>)>);
 
 const SCOPES: [&str; 3] = ["pair", "new", "recipient"];
 
-/// Refund a refused delivery to its local request bucket.
+/// Refund a refused delivery to its local request bucket (its app's).
 pub(crate) struct RequestReservation {
     hub: std::sync::Weak<crate::Hub>,
+    requests: Arc<Requests>,
     local: Reserved,
     stored: bool,
 }
@@ -139,23 +140,25 @@ impl Drop for RequestReservation {
             return;
         }
         if let Some(hub) = self.hub.upgrade() {
-            hub.requests.give_back(Reserved(std::mem::take(&mut self.local.0)), hub.clock_ms());
+            self.requests.give_back(Reserved(std::mem::take(&mut self.local.0)), hub.clock_ms());
         }
     }
 }
 
 impl crate::Hub {
+    /// A request's tokens from its app's buckets (spec 4.1), given back unless it is stored.
     pub(crate) fn reserve_request(
         self: &Arc<Self>,
+        app: &crate::apps::App,
         sender: &[u8],
         recipient: &[u8],
     ) -> crate::error::Res<RequestReservation> {
         let at = self.clock_ms();
-        let local = self
+        let local = app
             .requests
             .reserve(sender, recipient, at)
             .map_err(|(scope, ms)| crate::error::limited(scope, Some(ms)))?;
-        Ok(RequestReservation { hub: Arc::downgrade(self), stored: false, local })
+        Ok(RequestReservation { hub: Arc::downgrade(self), requests: app.requests.clone(), stored: false, local })
     }
 }
 

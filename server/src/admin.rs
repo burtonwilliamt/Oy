@@ -203,7 +203,7 @@ async fn put_diagnostics(State(hub): Hubs, body: Bytes) -> Res<Json<Value>> {
 /// The names and the rules they are compared by.
 async fn get_reserved(State(hub): Hubs) -> Res<Json<Value>> {
     let mut state = hub.db.reserved_state(crate::config::DEFAULT_APP)?;
-    state["name_min"] = json!(hub.config.name_min);
+    state["name_min"] = json!(hub.apps().default_app().map_or(crate::config::NAME_MIN, |app| app.config.name_min));
     state["name_max"] = json!(oyip::net::handle::USERNAME_MAX);
     state["name_comparison"] = json!("skeleton");
     state["name_form"] =

@@ -51,7 +51,8 @@
 //!   oy ohttp public FILE KEY_ID                     prints it again
 
 use oy_hub::config::{
-    parse_min_app, parse_ranges, read_hub_key, ApnsConfig, BlobConfig, Config, FcmConfig, Limits, ROBOT_RANGES,
+    parse_min_app, parse_ranges, read_hub_key, ApnsConfig, AppConfig, BlobConfig, Config, FcmConfig, Limits, PushText,
+    ROBOT_RANGES,
 };
 use oy_hub::{push, Hub};
 use oyip::b64;
@@ -87,23 +88,211 @@ fn node_config_path(hub: Option<&std::path::Path>) -> Option<std::path::PathBuf>
     hub.map(|p| p.with_file_name("murmur.toml")).or_else(|| var("MURMUR_CONFIG").map(Into::into))
 }
 
-fn config(config_arg: Option<&str>) -> Result<(Config, String), String> {
+fn config(config_arg: Option<&str>) -> Result<(Config, String, Option<std::path::PathBuf>), String> {
     let path = hub_config_path(config_arg);
-    let file_config = path
-        .as_ref()
-        .map(|path| {
-            let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            toml::from_str::<oy_hub::config::HubConfigFile>(&raw).map_err(|e| format!("{}: {e}", path.display()))
-        })
-        .transpose()?;
-    let base = path.as_deref().and_then(|p| p.parent()).unwrap_or(std::path::Path::new("."));
+    let file_config = path.as_ref().map(|path| read_file_config(path)).transpose()?;
+    let base = path.as_deref().and_then(|p| p.parent()).unwrap_or(std::path::Path::new(".")).to_path_buf();
     let node_config = node_config_path(path.as_deref()).map(|config| oy_hub::config::MurmurConfig {
         config,
         join: var("YO_MURMUR_JOIN"),
         new_mesh: var("YO_MURMUR_NEW_MESH").as_deref() == Some("1"),
     });
     let credential = |env: &str, name: &str| var(env).map(std::path::PathBuf::from).unwrap_or_else(|| base.join(name));
-    let push = file_config.as_ref().map(|c| c.push.clone()).unwrap_or_default();
+    let push_enabled = file_config.as_ref().is_none_or(|c| c.push.enabled || !c.apps.is_empty());
+    let db_path = var("YO_DB").unwrap_or_else(|| "yo-hub.sqlite".into());
+    let blobs = BlobConfig {
+        dir: var("YO_BLOB_DIR").map(Into::into).unwrap_or_else(|| {
+            let db = std::path::Path::new(&db_path);
+            db.parent().unwrap_or(std::path::Path::new(".")).join("blobs")
+        }),
+        budget_bytes: megabytes("YO_BLOB_BUDGET_MB", BlobConfig::DEFAULT_BUDGET_BYTES)?,
+        min_free_bytes: megabytes("YO_BLOB_MIN_FREE_MB", BlobConfig::DEFAULT_MIN_FREE_BYTES)?,
+    };
+    if var("YO_RESERVED_FILE").is_some() {
+        eprintln!("oy: YO_RESERVED_FILE is deprecated and ignored; manage reserved names through admin");
+    }
+    let apps = load_apps(file_config.as_ref(), &base)?;
+    let config = Config {
+        mail_enabled: file_config.as_ref().is_none_or(|c| c.mail.enabled),
+        diag_enabled: file_config.as_ref().is_none_or(|c| c.diag.enabled),
+        support_enabled: file_config.as_ref().is_none_or(|c| c.support.enabled),
+        push_enabled,
+        killswitch_enabled: file_config.as_ref().is_some_and(|c| c.killswitch.enabled),
+        admin_token: var("YO_ADMIN_TOKEN"),
+        db_path,
+        murmur: node_config,
+        reserved: Vec::new(), // the names live in the database, added through the admin page
+        trust_cloudflare: var("YO_TRUST_CLOUDFLARE").as_deref() == Some("1"),
+        robot_ranges: parse_ranges(&var("YO_ROBOT_RANGES").unwrap_or_else(|| ROBOT_RANGES.to_owned()))?,
+        asset_links: file("YO_ASSET_LINKS_FILE")?
+            .map(|file| serde_json::from_str(&file).map_err(|error| format!("YO_ASSET_LINKS_FILE: {error}")))
+            .transpose()?,
+        limits: server_limits(file_config.as_ref()),
+        blobs,
+        apps,
+        hub_key: read_hub_key(credential("YO_HUB_KEY_FILE", "hub.key").to_str().ok_or("invalid key path")?)?,
+        ohttp_keys: ohttp_keys()?,
+        direct_gone: var("YO_DIRECT_GONE").is_some_and(|v| v.trim() == "1"),
+        bots: var("YO_BOT_ACCOUNTS").map(|text| oy_hub::config::parse_bots(&text)).transpose()?.unwrap_or_default(),
+    };
+    let listen =
+        file_config.and_then(|c| c.listen).or_else(|| var("YO_LISTEN")).unwrap_or_else(|| "127.0.0.1:8080".into());
+    Ok((config, listen, path))
+}
+
+fn read_file_config(path: &std::path::Path) -> Result<oy_hub::config::HubConfigFile, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    toml::from_str::<oy_hub::config::HubConfigFile>(&raw).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The apps of the configuration file again (`oy reload`, SIGHUP): only `[apps.*]` changes without a restart.
+fn reload_apps(path: &std::path::Path) -> Result<Vec<AppConfig>, String> {
+    let file = read_file_config(path)?;
+    load_apps(Some(&file), path.parent().unwrap_or(std::path::Path::new(".")))
+}
+
+/// The server's own limits and every app's defaults: `YO_LIMITS=unlimited` (load tests) or the defaults, under the
+/// file's `[limits]`.
+fn server_limits(file_config: Option<&oy_hub::config::HubConfigFile>) -> Limits {
+    let mut limits =
+        if var("YO_LIMITS").as_deref() == Some("unlimited") { Limits::unlimited() } else { Limits::default() };
+    if let Some(c) = file_config {
+        if let Some(n) = c.limits.accounts_per_ip_per_day {
+            limits.accounts_per_ip_per_day = n;
+        }
+        if let Some(n) = c.limits.new_contacts_per_day {
+            limits.request_recipients_per_sender = n.into();
+        }
+        if let Some(n) = c.limits.storage_per_user {
+            limits.blob_bytes_stored_per_user = n;
+        }
+    }
+    limits
+}
+
+/// The apps: each `[apps.NAME]` of the file; a file without any (or none at all) serves one app, `yo`, from its
+/// `[push]` and `[attestation]` and the `YO_*` environment, as before apps.
+fn load_apps(
+    file_config: Option<&oy_hub::config::HubConfigFile>,
+    base: &std::path::Path,
+) -> Result<Vec<AppConfig>, String> {
+    let defaults = server_limits(file_config);
+    let read = |path: &std::path::Path| {
+        std::fs::read_to_string(base.join(path)).map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let read_bytes =
+        |path: &std::path::Path| std::fs::read(base.join(path)).map_err(|e| format!("{}: {e}", path.display()));
+    let Some(sections) = file_config.map(|c| &c.apps).filter(|apps| !apps.is_empty()) else {
+        return legacy_app(file_config, base, defaults).map(|app| vec![app]);
+    };
+    if file_config.is_some_and(|c| c.push.enabled || c.attestation.enabled) {
+        return Err(
+            "with [apps.NAME], push and attestation are each app's: [apps.NAME.push], [apps.NAME.attestation]".into()
+        );
+    }
+    let mut apps = Vec::new();
+    for (name, section) in sections {
+        let what = |e: String| format!("[apps.{name}] {e}");
+        let mut limits = defaults.clone();
+        section.limits.apply(&mut limits);
+        if let Some(days) = section.retention.envelope_days {
+            limits.envelope_ttl_days = days;
+        }
+        if let Some(days) = section.retention.blob_days {
+            limits.blob_ttl_days = days;
+        }
+        let push = &section.push;
+        let apns = match (push.enabled, &push.apns_key_file) {
+            (true, Some(file)) => {
+                let setting =
+                    |value: &Option<String>, key: &str| value.clone().ok_or(format!("[apps.{name}.push] {key}"));
+                Some(ApnsConfig {
+                    key_pem: read(file).map_err(what)?,
+                    key_id: setting(&push.apns_key_id, "apns_key_id")?,
+                    team_id: setting(&push.apns_team_id, "apns_team_id")?,
+                    topic: setting(&push.apns_topic, "apns_topic")?,
+                })
+            }
+            _ => None,
+        };
+        let fcm = match (push.enabled, &push.fcm_service_account_file) {
+            (true, Some(file)) => Some(FcmConfig { service_account_json: read(file).map_err(what)? }),
+            _ => None,
+        };
+        let plain = if name == oy_hub::config::DEFAULT_APP { PushText::yo() } else { PushText::plain() };
+        let push_text = PushText {
+            alert: push.alert.clone().unwrap_or(plain.alert),
+            sound: push.sound.clone().unwrap_or(plain.sound),
+            category: push.category.clone().unwrap_or(plain.category),
+            data_key: push.data_key.clone().unwrap_or(plain.data_key),
+        };
+        let attestation = &section.attestation;
+        let play_keys = match attestation.enabled {
+            true => play_keys(
+                attestation.play_decrypt_key_file.as_deref().map(read).transpose().map_err(what)?,
+                attestation.play_verify_key_file.as_deref().map(read).transpose().map_err(what)?,
+            )
+            .map_err(what)?,
+            false => None,
+        };
+        let min_app = section.min_build.join(",");
+        let default_file = |file: &str| std::path::PathBuf::from(name).join(file);
+        apps.push(AppConfig {
+            name: name.clone(),
+            disabled: section.disabled,
+            limits,
+            group_size: section.limits.group_size.unwrap_or(oyip::seal::content::MAX_GROUP),
+            total_accounts: section.totals.accounts,
+            total_blob_bytes: section.totals.blob_bytes,
+            min_app: parse_min_app(&min_app).map_err(what)?,
+            name_min: section.names.min.unwrap_or(oy_hub::config::NAME_MIN),
+            name_attest: section.names.attest,
+            add_devices: section.link,
+            attest: attestation.enabled,
+            play_keys,
+            play_package: attestation.play_package.clone().unwrap_or_default(),
+            apple_app_ids: attestation.apple_app_ids.clone(),
+            apns,
+            fcm,
+            push_text,
+            server_certificate: read_bytes(
+                &section.server_certificate.clone().unwrap_or_else(|| default_file("server.cert")),
+            )
+            .map_err(|e| what(format!("server certificate: {e}")))?,
+            zk_params: read_bytes(&section.zk_params.clone().unwrap_or_else(|| default_file("zk.params")))
+                .map_err(|e| what(format!("zk params: {e}")))?,
+        });
+    }
+    Ok(apps)
+}
+
+/// The Play Integrity keys, base64: the decryption key (32 bytes) and the verification key (DER SPKI, P-256).
+fn play_keys(decrypt: Option<String>, verify: Option<String>) -> Result<Option<oy_hub::config::PlayKeys>, String> {
+    let (Some(decrypt), Some(verify)) = (decrypt, verify) else { return Ok(None) };
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let decrypt = STANDARD
+        .decode(decrypt.trim())
+        .ok()
+        .and_then(|v| v.try_into().ok())
+        .ok_or("invalid Play Integrity decryption key")?;
+    let verify = STANDARD.decode(verify.trim()).map_err(|_| "invalid Play Integrity verification key")?;
+    use aws_lc_rs::signature::{ParsedPublicKey, ECDSA_P256_SHA256_FIXED};
+    if verify.first() != Some(&0x30) {
+        return Err("Play Integrity verification key: expected DER SubjectPublicKeyInfo".into());
+    }
+    ParsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &verify).map_err(|_| "invalid Play Integrity verification key")?;
+    Ok(Some(oy_hub::config::PlayKeys { decrypt, verify }))
+}
+
+/// The one app `yo` of a server from before apps: hub.toml's `[push]`, `[attestation]` and `[limits]` and the `YO_*`
+/// environment, as they were read before.
+fn legacy_app(
+    file_config: Option<&oy_hub::config::HubConfigFile>,
+    base: &std::path::Path,
+    limits: Limits,
+) -> Result<AppConfig, String> {
+    let credential = |env: &str, name: &str| var(env).map(std::path::PathBuf::from).unwrap_or_else(|| base.join(name));
+    let push = file_config.map(|c| c.push.clone()).unwrap_or_default();
     let push_enabled = file_config.is_none() || push.enabled;
     let read_setting = |path: &std::path::Path| {
         std::fs::read_to_string(base.join(path)).map_err(|e| format!("{}: {e}", path.display()))
@@ -121,30 +310,17 @@ fn config(config_arg: Option<&str>) -> Result<(Config, String), String> {
     let apns = match push_file(push.apns_key_file.as_deref(), "YO_APNS_KEY_FILE")? {
         Some(key_pem) => Some(ApnsConfig {
             key_pem,
-            key_id: setting(push.apns_key_id, "YO_APNS_KEY_ID")?,
-            team_id: setting(push.apns_team_id, "YO_APNS_TEAM_ID")?,
-            topic: setting(push.apns_topic, "YO_APNS_TOPIC")?,
+            key_id: setting(push.apns_key_id.clone(), "YO_APNS_KEY_ID")?,
+            team_id: setting(push.apns_team_id.clone(), "YO_APNS_TEAM_ID")?,
+            topic: setting(push.apns_topic.clone(), "YO_APNS_TOPIC")?,
         }),
         None => None,
     };
     let fcm = push_file(push.fcm_service_account_file.as_deref(), "YO_FCM_SERVICE_ACCOUNT_FILE")?
         .map(|service_account_json| FcmConfig { service_account_json });
-    let db_path = var("YO_DB").unwrap_or_else(|| "yo-hub.sqlite".into());
-    let blobs = BlobConfig {
-        dir: var("YO_BLOB_DIR").map(Into::into).unwrap_or_else(|| {
-            let db = std::path::Path::new(&db_path);
-            db.parent().unwrap_or(std::path::Path::new(".")).join("blobs")
-        }),
-        budget_bytes: megabytes("YO_BLOB_BUDGET_MB", BlobConfig::DEFAULT_BUDGET_BYTES)?,
-        min_free_bytes: megabytes("YO_BLOB_MIN_FREE_MB", BlobConfig::DEFAULT_MIN_FREE_BYTES)?,
-    };
-    if var("YO_RESERVED_FILE").is_some() {
-        eprintln!("oy: YO_RESERVED_FILE is deprecated and ignored; manage reserved names through admin");
-    }
-    let attest =
-        file_config.as_ref().map_or_else(|| var("YO_ATTEST").as_deref() == Some("1"), |c| c.attestation.enabled);
-    let attestation = file_config.as_ref().map(|c| c.attestation.clone()).unwrap_or_default();
-    let play_key = |path, env| {
+    let attest = file_config.map_or_else(|| var("YO_ATTEST").as_deref() == Some("1"), |c| c.attestation.enabled);
+    let attestation = file_config.map(|c| c.attestation.clone()).unwrap_or_default();
+    let play_key = |path: Option<&std::path::Path>, env| {
         if !attest {
             return Ok(None);
         }
@@ -153,57 +329,25 @@ fn config(config_arg: Option<&str>) -> Result<(Config, String), String> {
             None => Ok(var(env)),
         }
     };
-    let play_keys = match (
+    let play_keys = play_keys(
         play_key(attestation.play_decrypt_key_file.as_deref(), "YO_PLAY_INTEGRITY_DECRYPT_KEY")?,
         play_key(attestation.play_verify_key_file.as_deref(), "YO_PLAY_INTEGRITY_VERIFY_KEY")?,
-    ) {
-        (Some(decrypt), Some(verify)) if attest => {
-            use base64::{engine::general_purpose::STANDARD, Engine};
-            let decrypt = STANDARD
-                .decode(decrypt)
-                .ok()
-                .and_then(|v| v.try_into().ok())
-                .ok_or("invalid YO_PLAY_INTEGRITY_DECRYPT_KEY")?;
-            let verify = STANDARD.decode(verify).map_err(|_| "invalid YO_PLAY_INTEGRITY_VERIFY_KEY")?;
-            use aws_lc_rs::signature::{ParsedPublicKey, ECDSA_P256_SHA256_FIXED};
-            if verify.first() != Some(&0x30) {
-                return Err("YO_PLAY_INTEGRITY_VERIFY_KEY: expected DER SubjectPublicKeyInfo".into());
-            }
-            ParsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &verify)
-                .map_err(|_| "invalid YO_PLAY_INTEGRITY_VERIFY_KEY")?;
-            Some(oy_hub::config::PlayKeys { decrypt, verify })
-        }
-        _ => None,
-    };
+    )?;
     if attest && play_keys.is_none() {
         eprintln!("oy: Play Integrity keys not configured; Android attestation unjudged");
     }
-    let mut defaults =
-        if var("YO_LIMITS").as_deref() == Some("unlimited") { Limits::unlimited() } else { Limits::default() };
-    if let Some(c) = &file_config {
-        if let Some(n) = c.limits.accounts_per_ip_per_day {
-            defaults.accounts_per_ip_per_day = n;
-        }
-        if let Some(n) = c.limits.new_contacts_per_day {
-            defaults.request_recipients_per_sender = n.into();
-        }
-        if let Some(n) = c.limits.storage_per_user {
-            defaults.blob_bytes_stored_per_user = n;
-        }
-    }
-    let config = Config {
-        mail_enabled: file_config.as_ref().is_none_or(|c| c.mail.enabled),
-        diag_enabled: file_config.as_ref().is_none_or(|c| c.diag.enabled),
-        support_enabled: file_config.as_ref().is_none_or(|c| c.support.enabled),
-        push_enabled,
-        killswitch_enabled: file_config.as_ref().is_some_and(|c| c.killswitch.enabled),
+    let text = PushText::yo();
+    Ok(AppConfig {
+        name: oy_hub::config::DEFAULT_APP.into(),
+        disabled: false,
+        limits,
+        group_size: oyip::seal::content::MAX_GROUP,
+        total_accounts: None,
+        total_blob_bytes: None,
+        min_app: var("YO_MIN_APP").map(|text| parse_min_app(&text)).transpose()?.unwrap_or_default(),
+        name_min: parsed("YO_NAME_MIN", oy_hub::config::NAME_MIN, |n| (1..=16).contains(n), "1 to 16")?,
+        name_attest: var("YO_NAME_ATTEST").as_deref() == Some("on"),
         add_devices: var("YO_ADD_DEVICES").as_deref() == Some("1"),
-        admin_token: var("YO_ADMIN_TOKEN"),
-        db_path,
-        murmur: node_config,
-        reserved: Vec::new(), // the names live in the database, added through the admin page
-        trust_cloudflare: var("YO_TRUST_CLOUDFLARE").as_deref() == Some("1"),
-        robot_ranges: parse_ranges(&var("YO_ROBOT_RANGES").unwrap_or_else(|| ROBOT_RANGES.to_owned()))?,
         attest,
         play_keys,
         play_package: attestation
@@ -213,32 +357,16 @@ fn config(config_arg: Option<&str>) -> Result<(Config, String), String> {
         apple_app_ids: var("YO_APPLE_APP_IDS")
             .map(|ids| ids.split(',').map(|id| id.trim().to_string()).filter(|id| !id.is_empty()).collect())
             .unwrap_or_default(),
-        asset_links: file("YO_ASSET_LINKS_FILE")?
-            .map(|file| serde_json::from_str(&file).map_err(|error| format!("YO_ASSET_LINKS_FILE: {error}")))
-            .transpose()?,
-        limits: defaults,
         apns,
         fcm,
-        blobs,
-        min_app: var("YO_MIN_APP").map(|text| parse_min_app(&text)).transpose()?.unwrap_or_default(),
-        name_attest: var("YO_NAME_ATTEST").as_deref() == Some("on"),
-        name_min: parsed("YO_NAME_MIN", oy_hub::config::NAME_MIN, |n| (1..=16).contains(n), "1 to 16")?,
-        hub_key: read_hub_key(credential("YO_HUB_KEY_FILE", "hub.key").to_str().ok_or("invalid key path")?)?,
+        push_text: text,
         server_certificate: std::fs::read(credential("YO_SERVER_CERT_FILE", "server.cert"))
             .map_err(|e| format!("server certificate: {e}"))?,
         zk_params: std::fs::read(credential("YO_ZK_PARAMS_FILE", "zk.params"))
             .map_err(|e| format!("zk params: {e}"))?,
-        ohttp_keys: ohttp_keys()?,
-        direct_gone: var("YO_DIRECT_GONE").is_some_and(|v| v.trim() == "1"),
-        bots: var("YO_BOT_ACCOUNTS").map(|text| oy_hub::config::parse_bots(&text)).transpose()?.unwrap_or_default(),
-    };
-    Ok((
-        config,
-        file_config.and_then(|c| c.listen).or_else(|| var("YO_LISTEN")).unwrap_or_else(|| "127.0.0.1:8080".into()),
-    ))
+    })
 }
 
-/// The OHTTP keys (`Config::ohttp_keys`): current, then spare; each optional.
 fn ohttp_keys() -> Result<Vec<(u8, [u8; 32])>, String> {
     let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
     let mut keys = Vec::new();
@@ -427,11 +555,12 @@ async fn main() {
     {
         return or_exit(tool(&args));
     }
-    if let Some((command, args)) =
-        args.split_first().filter(|(cmd, _)| matches!(cmd.as_str(), "invite" | "leave" | "remove" | "status"))
+    if let Some((command, args)) = args
+        .split_first()
+        .filter(|(cmd, _)| matches!(cmd.as_str(), "invite" | "leave" | "remove" | "status" | "reload"))
     {
         const USAGE: &str =
-            "usage: oy {invite|leave|remove NODE|remove --id ID --generation G|status --json} [--config DIR]";
+            "usage: oy {invite|leave|remove NODE|remove --id ID --generation G|status --json|reload} [--config DIR]";
         // The command as the running hub takes it, and what is left for `--config`.
         let (sent, args): (Vec<&str>, Option<&[String]>) = match (command.as_str(), args) {
             ("status", [flag, rest @ ..]) if flag == "--json" => (vec!["status"], Some(rest)),
@@ -460,7 +589,7 @@ async fn main() {
         [] => None,
         _ => return or_exit(Err("usage: oy [--config hub.toml]".into())),
     };
-    let (config, listen) = or_exit(config(config_arg));
+    let (config, listen, config_path) = or_exit(config(config_arg));
     let admin = match &config.murmur {
         Some(cfg) => Some(or_exit(oy_hub::ops::Admin::bind(&cfg.config).await.map_err(|e| e.to_string()))),
         None => None,
@@ -478,6 +607,23 @@ async fn main() {
     });
     if let Some(admin) = &admin {
         admin.serving();
+    }
+    // `oy reload` and SIGHUP read the apps of the configuration file again; only [apps.*] changes without a restart.
+    if let Some(path) = config_path {
+        hub.set_reloader(move || reload_apps(&path));
+        let reloading = hub.clone();
+        tokio::spawn(async move {
+            let Ok(mut hup) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) else { return };
+            while hup.recv().await.is_some() {
+                match reloading.reload_apps() {
+                    Ok(digest) => eprintln!("oy: apps reloaded ({digest})"),
+                    Err(error) => eprintln!("oy: reload refused, the apps stay as they were: {error}"),
+                }
+            }
+        });
+    }
+    if let Err(error) = hub.note_apps() {
+        eprintln!("oy: noting the apps in the mesh: {error}");
     }
     // Once per data dir: the file stays, and the variable often stays in the unit. Asking again on every start
     // would fail at `write_new` (exit 2, restarted every two seconds for good).

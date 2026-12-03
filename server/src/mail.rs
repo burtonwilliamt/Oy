@@ -41,6 +41,8 @@ pub(crate) struct Delivery {
     pub envelope: Bytes,
     /// Its bytes in `Hub::queued_bytes`, given back once stored.
     pub size: usize,
+    /// Envelopes its devices may hold (`max_pending_per_device` of its recipient's app).
+    pub most: u32,
     pub urgent: bool,
     /// From the operator's bots (the server's own services, or a bot account's request): `bot-yo`, not `yo-in`.
     pub from_bot: bool,
@@ -65,13 +67,25 @@ pub(crate) type Pushes = HashMap<DeviceId, Pushed>;
 pub(crate) fn writer(
     db: Arc<Db>,
     queue: std::sync::mpsc::Receiver<Delivery>,
-    most: u32,
     hub: Weak<Hub>,
     queued: Arc<std::sync::atomic::AtomicUsize>,
 ) {
     while let Ok(first) = queue.recv() {
-        let mut batch = vec![first];
-        batch.extend(queue.try_iter().take(BATCH - 1));
+        let mut rest = vec![first];
+        rest.extend(queue.try_iter().take(BATCH - 1));
+        // In order, each run of deliveries with one inbox limit (one app's, mostly the whole batch) written together.
+        while !rest.is_empty() {
+            let most = rest[0].most;
+            let n = rest.iter().take_while(|d| d.most == most).count();
+            let batch: Vec<Delivery> = rest.drain(..n).collect();
+            write(&db, batch, most, &hub, &queued);
+        }
+    }
+}
+
+/// One run of deliveries with one inbox limit: stored together, then each answered and its devices woken.
+fn write(db: &Arc<Db>, batch: Vec<Delivery>, most: u32, hub: &Weak<Hub>, queued: &Arc<std::sync::atomic::AtomicUsize>) {
+    {
         // Given back once written: what is being written still counts.
         let bytes: usize = batch.iter().map(|d| d.size).sum();
         let items: Vec<Incoming<'_>> = batch
@@ -166,12 +180,13 @@ impl Hub {
     /// What follows a stored delivery: its devices' long polls answer, and each is pushed (spec 4.2), paced.
     fn woken(self: &Arc<Self>, devices: Vec<db::Wake>, urgent: bool, request: bool, runtime: &tokio::runtime::Handle) {
         for wake in devices {
-            let window = self.push_window(request, wake.waiting);
+            let window = self.push_window(&wake.app, request, wake.waiting);
             if let Some(notify) = self.waiting.lock().unwrap_or_else(PoisonError::into_inner).get(&wake.device_id) {
                 notify.notify_waiters();
             }
             if !wake.push_token.is_empty() {
-                let backlog = wake.waiting > self.config.limits.push_backlog;
+                let backlog =
+                    self.apps().get(&wake.app).is_some_and(|app| wake.waiting > app.config.limits.push_backlog);
                 if self.push_paced(wake, urgent, window, runtime) {
                     self.count(if backlog { crate::Event::PushPaced } else { crate::Event::PushFolded }, 1);
                 }
@@ -179,10 +194,13 @@ impl Hub {
         }
     }
 
-    /// The window between a device's pushes: a contact's or a request's; past `push_backlog` waiting envelopes the
-    /// device is evidently offline or flooded, and it gets one push per `push_backlog_interval_s` instead.
-    pub(crate) fn push_window(&self, request: bool, waiting: u32) -> Duration {
-        let limits = &self.config.limits;
+    /// The window between a device's pushes, by its app's limits: a contact's or a request's; past `push_backlog`
+    /// waiting envelopes the device is evidently offline or flooded, and it gets one push per
+    /// `push_backlog_interval_s` instead.
+    pub(crate) fn push_window(&self, app: &str, request: bool, waiting: u32) -> Duration {
+        let apps = self.apps();
+        let Some(app) = apps.get(app) else { return Duration::ZERO };
+        let limits = &app.config.limits;
         if waiting > limits.push_backlog {
             return Duration::from_secs(limits.push_backlog_interval_s);
         }
@@ -261,9 +279,16 @@ impl Hub {
     /// Devices pushed longer ago than the longest window (`push_window`) with nothing held: a push to them goes at
     /// once anyway. One forgotten sooner would lose a backlog device's pacing.
     pub(crate) fn forget_pushes(&self, now: Instant) {
-        let limits = &self.config.limits;
-        let longest = Duration::from_secs(limits.push_backlog_interval_s)
-            .max(Duration::from_millis(limits.push_window_request_ms.max(limits.push_window_contact_ms)))
+        let longest = self
+            .apps()
+            .iter()
+            .map(|app| {
+                let limits = &app.config.limits;
+                Duration::from_secs(limits.push_backlog_interval_s)
+                    .max(Duration::from_millis(limits.push_window_request_ms.max(limits.push_window_contact_ms)))
+            })
+            .max()
+            .unwrap_or_default()
             .max(Duration::from_secs(60));
         self.pushes
             .lock()
@@ -275,7 +300,9 @@ impl Hub {
         if !self.config.push_enabled {
             return;
         }
-        let outcome = self.pusher.wake(wake.push_platform, &wake.push_token, urgent).await;
+        // By its app's credentials and text; an app gone since (a reload) gets none.
+        let Some(app) = self.apps().get(&wake.app).cloned() else { return };
+        let outcome = app.pusher.wake(wake.push_platform, &wake.push_token, urgent).await;
         match outcome {
             push::Outcome::TokenInvalid | push::Outcome::TokenRejected(_) => {
                 if let Err(error) = self.db.clear_push(&wake.device_id, &wake.push_token).await {
@@ -414,7 +441,8 @@ pub(crate) async fn post_envelope(
         None
     };
     // Limited by its address only (4.1), and by its recipient's inbox below. An `Authorization` header is ignored.
-    hub.limit_anonymous(peer, &headers)?;
+    // The app it names is its recipient's, or there is no such recipient (`404` below).
+    let app = hub.limit_anonymous(peer, &headers)?;
 
     // Whose it is (spec 3.3): a contact's (the profile key shown, or a group send token, 3.4), else a request,
     // which its sending device signs; unsigned it is `403`.
@@ -424,6 +452,10 @@ pub(crate) async fn post_envelope(
     } else {
         None
     };
+    // A request's sender is an account of the same app: apps never write to each other's.
+    if signer.as_ref().is_some_and(|s| s.app.name() != app.name()) {
+        return Err(refuse(StatusCode::NOT_FOUND));
+    }
     let sender = signer.as_ref().map(|s| s.user_id);
     // To its own user (Signal's sync): never a request, never back to the sending device.
     let sending_device = signer.as_ref().map(|s| s.device_id);
@@ -435,13 +467,18 @@ pub(crate) async fn post_envelope(
         }
     }
     let shown = header(&headers, api::HEADER_ACCESS).and_then(b64_array).map(|key| api::access_check(&key));
-    let endorsed = header(&headers, api::HEADER_GROUP_SEND).is_some_and(|token| hub.endorsed(&user, token));
+    let endorsed = header(&headers, api::HEADER_GROUP_SEND).is_some_and(|token| hub.endorsed(&app, &user, token));
     // What follows reads this hub's copy of the directory: whether the recipient exists, its contact key, the roster
     // its devices hash is checked against (`Db::deliver`). A copy behind the others (a follower lagging, a leader cut
     // off, a hub back from a split) would answer "not on Yo" for a new account, or store an envelope for a device
     // replaced meanwhile, which then never arrives. A read barrier first, else "later": the envelope stays with its
     // sender.
     hub.db.fresh().await?;
+    // Another app's account is none to this one: `404`, as for an id nobody has.
+    let recipient_app = hub.blocking(move |hub| hub.db.app_of_user(&user)).await??;
+    if recipient_app.as_deref().is_some_and(|name| name != app.name()) {
+        return Err(refuse(StatusCode::NOT_FOUND));
+    }
     let request = if endorsed || from.is_some() {
         None
     } else {
@@ -459,7 +496,7 @@ pub(crate) async fn post_envelope(
     // message bytes), not what waits; a bot's inbox and the server's own services pass. `429` naming the recipient,
     // `Retry-After` in whole minutes: the answer of every limit, telling nothing of the inbox.
     if request.is_none() && !from_bot && hub.bot(&user).is_none() {
-        let limits = &hub.config.limits;
+        let limits = &app.config.limits;
         let key = format!("inbound:{}", oyip::b64(&user));
         let (size, per) = (limits.recipient_bytes_burst, limits.recipient_bytes_per_hour);
         let cost = body.len() as u64;
@@ -468,7 +505,7 @@ pub(crate) async fn post_envelope(
     }
     // Taken now, before the writer stores it (requests sent together must not pass one token), given back unless stored.
     let reserved = match request {
-        Some(sender) => Some(hub.reserve_request(&sender, &user)?),
+        Some(sender) => Some(hub.reserve_request(&app, &sender, &user)?),
         None => None,
     };
     hub.db_room()?;
@@ -490,6 +527,7 @@ pub(crate) async fn post_envelope(
             from: if hub.db.murm.is_some() { sending_device } else { from },
             copies,
             size,
+            most: app.config.limits.max_pending_per_device,
             envelope,
             urgent,
             from_bot,

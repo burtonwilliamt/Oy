@@ -587,7 +587,7 @@ mod tests {
     #[tokio::test]
     async fn the_outer_yo_app_counts_inside_unless_the_inner_names_one() {
         let mut config = Config::for_tests();
-        config.min_app = vec![("ios".into(), 10)];
+        config.yo_mut().min_app = vec![("ios".into(), 10)];
         let hub = hub(config);
         let now = std::time::SystemTime::now();
         let (wrapped, opener) = wrap("GET", "/v1/username/Somebody", &[], now);

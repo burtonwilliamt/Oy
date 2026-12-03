@@ -1,6 +1,6 @@
 //! Waking a device (spec 4.2): a push says only "there is mail"; requests go through `Transport` for tests.
 
-use crate::config::{ApnsConfig, FcmConfig};
+use crate::config::{ApnsConfig, FcmConfig, PushText};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde_json::json;
 use std::future::Future;
@@ -8,8 +8,6 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// An urgent APNs push's text, shown as it is when the notification extension cannot read what came.
-pub const ALERT: &str = "You may have received a Yo";
 use oyip::net::api::{PUSH_APNS, PUSH_APNS_SANDBOX, PUSH_FCM};
 
 pub type Fut<T> = Pin<Box<dyn Future<Output = T> + Send>>;
@@ -121,6 +119,8 @@ pub struct Pusher {
     transport: Arc<dyn Transport>,
     apns: Option<Apns>,
     fcm: Option<Fcm>,
+    /// Its app's alert, sound, category and FCM data key.
+    text: PushText,
 }
 
 struct Cached {
@@ -202,6 +202,7 @@ impl Pusher {
         transport: Arc<dyn Transport>,
         apns: Option<&ApnsConfig>,
         fcm: Option<&FcmConfig>,
+        text: PushText,
     ) -> Result<Self, String> {
         let apns = apns
             .map(|config| {
@@ -229,12 +230,13 @@ impl Pusher {
                 })
             })
             .transpose()?;
-        Ok(Pusher { transport, apns, fcm })
+        Ok(Pusher { transport, apns, fcm, text })
     }
 
     /// One wake per call. APNs urgent: constant alert, sound and mutable-content, push type alert, priority 10;
     /// non-urgent: only `aps: {"content-available":1}`, type background, priority 5 (no alert, sound or NSE).
-    /// FCM: data-only (`yo: "1"`, `urgent: "true"/"false"`), Android priority HIGH or NORMAL.
+    /// FCM: data-only (the app's data key `"1"`, Yo's `yo`; `urgent: "true"/"false"`), Android priority HIGH or
+    /// NORMAL. The alert, sound and category are the app's (`PushText`).
     /// Pacing (one push per device per window, backlog interval) is the caller's: `config.rs`, `push_window_*`.
     pub async fn wake(&self, platform: u8, token: &[u8], urgent: bool) -> Outcome {
         let Ok(token) = std::str::from_utf8(token) else { return Outcome::TokenInvalid };
@@ -275,7 +277,12 @@ impl Pusher {
         };
         let host = if sandbox { "api.sandbox.push.apple.com" } else { "api.push.apple.com" };
         let body = if urgent {
-            json!({ "aps": { "alert": { "body": ALERT }, "sound": "yo.caf", "category": "yo", "mutable-content": 1 } })
+            let mut aps =
+                json!({ "alert": { "body": self.text.alert }, "sound": self.text.sound, "mutable-content": 1 });
+            if !self.text.category.is_empty() {
+                aps["category"] = json!(self.text.category);
+            }
+            json!({ "aps": aps })
         } else {
             json!({ "aps": { "content-available": 1 } })
         };
@@ -347,7 +354,10 @@ impl Pusher {
             Ok(access) => access,
             Err(error) => return Outcome::Failed(error),
         };
-        let body = json!({ "message": { "token": token, "data": { "yo": "1", "urgent": urgent.to_string() }, "android": { "priority": if urgent { "HIGH" } else { "NORMAL" } } } });
+        let mut data = serde_json::Map::new();
+        data.insert(self.text.data_key.clone(), json!("1"));
+        data.insert("urgent".into(), json!(urgent.to_string()));
+        let body = json!({ "message": { "token": token, "data": data, "android": { "priority": if urgent { "HIGH" } else { "NORMAL" } } } });
         let request = Request {
             url: format!("https://fcm.googleapis.com/v1/projects/{}/messages:send", fcm.project_id),
             headers: vec![
@@ -395,7 +405,7 @@ mod tests {
             .to_string(),
         };
         let recorder = Arc::new(Recorder::default());
-        let pusher = Pusher::new(recorder.clone(), None, Some(&config)).unwrap();
+        let pusher = Pusher::new(recorder.clone(), None, Some(&config), PushText::yo()).unwrap();
         for urgent in [true, false] {
             assert!(matches!(pusher.wake(PUSH_FCM, b"test-token", urgent).await, Outcome::Sent));
             let sent = recorder.sent.lock().unwrap();
@@ -415,7 +425,7 @@ mod tests {
             topic: "app.example".into(),
         };
         let recorder = Arc::new(Recorder::default());
-        let pusher = Pusher::new(recorder.clone(), Some(&config), None).unwrap();
+        let pusher = Pusher::new(recorder.clone(), Some(&config), None, PushText::yo()).unwrap();
         let token = "ab".repeat(32);
         for urgent in [true, false] {
             assert!(matches!(pusher.wake(PUSH_APNS, token.as_bytes(), urgent).await, Outcome::Sent));

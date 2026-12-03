@@ -133,7 +133,9 @@ impl Admin {
                         format!("not a member id and generation: {id} {generation}"),
                     )),
                 },
-                ["status"] => self.status(store).await.map(|v| v.to_string()),
+                ["status"] => self.status(hub, store).await.map(|v| v.to_string()),
+                // The apps of the configuration file again (`oy reload`): the digest of what it serves now.
+                ["reload"] => hub.reload_apps().map_err(io::Error::other),
                 _ => Err(io::Error::other("invalid admin command")),
             };
             let quit = cmd == ["leave"] && result.is_ok();
@@ -150,7 +152,7 @@ impl Admin {
         }
     }
 
-    async fn status(&self, store: &crate::murmur::Store) -> io::Result<Value> {
+    async fn status(&self, hub: &Hub, store: &crate::murmur::Store) -> io::Result<Value> {
         let node = &store.handle;
         let members = node.members();
         // A node removed from the mesh is in no member list of its own any more: its own name, while it hands over.
@@ -226,9 +228,25 @@ impl Admin {
             "leader_heard_ms": sync.leader_heard.map(|d| d.as_millis() as u64),
             "read_barrier_failed": barrier, "upgrade": upgrade,
             "pending_parity_copies": pending,
-            "media": {"starts_in": 0, "done": media - distributing, "total": media}
+            "media": {"starts_in": 0, "done": media - distributing, "total": media},
+            "apps": apps_status(hub)
         }))
     }
+}
+
+/// The apps this node serves and their digest, and every node's as the mesh has them: digests that differ are nodes
+/// whose `[apps.*]` differ (a reload under way, or one forgotten).
+fn apps_status(hub: &Hub) -> Value {
+    let apps = hub.apps();
+    let nodes: Vec<Value> = hub
+        .db
+        .nodes_apps()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(node, names, digest)| json!({"node": node, "apps": names.split(',').collect::<Vec<_>>(), "digest": digest}))
+        .collect();
+    let same = nodes.iter().all(|n| n["digest"] == apps.digest());
+    json!({"names": apps.names(), "digest": apps.digest(), "nodes": nodes, "same_everywhere": same})
 }
 
 /// `oy remove NAME`: the member this node knows by that name, removed by its id and generation (`remove_id`): a

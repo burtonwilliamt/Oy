@@ -39,6 +39,11 @@ impl Signer {
         self.root
     }
 
+    /// Its server certificate's key id: each app's own, the one its devices accept in a sender certificate.
+    pub fn key_id(&self) -> u32 {
+        self.certificate.key_id().unwrap_or_default()
+    }
+
     /// A sender certificate for a user's device (spec 4.1), good until a day from `now_ms`.
     pub fn issue(
         &self,

@@ -30,7 +30,7 @@ fn diagnostic(hub: &Hub, kind: &str, peer: Peer, headers: &HeaderMap, body: &[u8
     if hub.robot(peer.0, headers) {
         return Ok(StatusCode::NO_CONTENT);
     }
-    let install = limited(hub, peer, headers)?;
+    let (install, _) = limited(hub, peer, headers)?;
     if body.len() > MAX_DIAGNOSTIC {
         return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE));
     }
@@ -69,7 +69,7 @@ fn diagnostic(hub: &Hub, kind: &str, peer: Peer, headers: &HeaderMap, body: &[u8
     if !valid {
         return Err(bad());
     }
-    let sender = header(headers, api::HEADER_APP).and_then(crate::config::app_header).map(|(app, _)| app);
+    let sender = header(headers, api::HEADER_APP).and_then(crate::config::app_header).map(|(_, build, _)| build);
     if !worth_keeping(kind, &payload, sender) {
         return Ok(StatusCode::NO_CONTENT); // taken: the phone forgets it
     }

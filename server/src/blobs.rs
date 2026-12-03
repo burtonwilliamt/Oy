@@ -322,7 +322,9 @@ pub(crate) async fn put_blob(
         return Err(bad());
     }
     // As many as the devices it can go to: while each account has one device, a group's and room (spec 4.3).
-    let most = if hub.config.add_devices { limits::MAX_BLOB_FETCHES } else { limits::MAX_BLOB_FETCHES_ONE_DEVICE };
+    // The app it names here; the signature below must be an account's of it.
+    let named = hub.request_app(&headers)?;
+    let most = if named.config.add_devices { limits::MAX_BLOB_FETCHES } else { limits::MAX_BLOB_FETCHES_ONE_DEVICE };
     let fetches = query(&uri, "fetches").filter(|n| (1..=most).contains(n)).ok_or_else(bad)?;
     let body_hash: [u8; 32] = header(&headers, HEADER_BODY_HASH).and_then(b64_array).ok_or_else(bad)?;
     let (device, _claim, quota) = hub
@@ -333,8 +335,14 @@ pub(crate) async fn put_blob(
             // The operator's bot accounts upload without a quota of their own (only the disk's room holds them).
             let quota = match hub.bot(&device.user_id) {
                 Some(_) => crate::config::Limits::unlimited().blob_quota(),
-                None => hub.config.limits.blob_quota(),
+                None => device.app.config.limits.blob_quota(),
             };
+            // One app's blobs at its `totals.blob_bytes`: no more of its uploads, whatever the others leave free.
+            if let Some(most) = device.app.config.total_blob_bytes {
+                if hub.db.blob_bytes_of(device.app.name())?.saturating_add(size) > most {
+                    return Err(refuse(StatusCode::INSUFFICIENT_STORAGE));
+                }
+            }
             Ok::<_, Refusal>((device, claim, quota))
         })
         .await??;
@@ -463,9 +471,9 @@ pub(crate) async fn get_blob(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Res<Response> {
-    hub.limit_anonymous(peer, &headers)?;
+    let app = hub.limit_anonymous(peer, &headers)?;
     let id: BlobId = path_id(&id)?;
-    let ttl = hub.config.limits.blob_ttl_days * DAY_MS;
+    let ttl = app.config.limits.blob_ttl_days * DAY_MS;
     if let Some(store) = &hub.db.murm {
         let key = hex(&id);
         let meta = store
@@ -515,9 +523,9 @@ pub(crate) async fn delete_blob(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Res<StatusCode> {
-    hub.limit_anonymous(peer, &headers)?;
+    let app = hub.limit_anonymous(peer, &headers)?;
     let id: BlobId = path_id(&id)?;
-    let ttl = hub.config.limits.blob_ttl_days * DAY_MS;
+    let ttl = app.config.limits.blob_ttl_days * DAY_MS;
 
     if let Some(store) = &hub.db.murm {
         if headers.contains_key(oyip::net::request::HEADER_DEVICE) {
@@ -703,17 +711,33 @@ impl crate::murmur::Store {
 
     /// Releases this holder's expired copies. One Murmur holds back for now ("handover pending" while this node hands
     /// over its rows, a delivery still owed: `WouldBlock`) stays for the next prune; the rest go on past it.
-    pub(crate) fn prune_files(&self, cutoff: u64) -> rusqlite::Result<()> {
+    /// Blobs, and their fetches' marks, past their app's time (`cutoffs`: an app's name and its cutoff, ms; an
+    /// uploader gone, or an app not named: `earliest`).
+    pub(crate) fn prune_files(&self, cutoffs: &[(&str, u64)], earliest: u64) -> rusqlite::Result<()> {
         let db = self.read()?;
+        let latest = cutoffs.iter().map(|(_, at)| *at).max().unwrap_or(earliest);
+        let cutoff_of = |app: Option<&str>| {
+            app.and_then(|app| cutoffs.iter().find(|(name, _)| *name == app)).map_or(earliest, |(_, at)| *at)
+        };
         for table in ["message_blob", "blob_done"] {
-            let mut expired = db
-                .prepare(&format!("SELECT id FROM stray.{table} WHERE created_at<? AND id>? ORDER BY id LIMIT 1024"))?;
+            // A fetch's mark by its blob's app; a blob's by its uploader's.
+            let owner = match table {
+                "message_blob" => "t.user_id",
+                _ => "(SELECT b.user_id FROM stray.message_blob b WHERE b.id = t.blob_id)",
+            };
+            let mut expired = db.prepare(&format!(
+                "SELECT t.id, t.created_at, a.app FROM stray.{table} t LEFT JOIN account a ON a.id = unhex({owner})
+                 WHERE t.created_at<? AND t.id>? ORDER BY t.id LIMIT 1024"
+            ))?;
             let (mut after, mut held) = (String::new(), 0usize);
             loop {
-                let ids = expired
-                    .query_map(rusqlite::params![cutoff, after], |r| r.get::<_, String>(0))?
+                let rows = expired
+                    .query_map(rusqlite::params![latest, after], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?, r.get::<_, Option<String>>(2)?))
+                    })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                let Some(last) = ids.last().cloned() else { break };
+                let Some(last) = rows.last().map(|(id, _, _)| id.clone()) else { break };
+                let ids = rows.into_iter().filter(|(_, at, app)| *at < cutoff_of(app.as_deref())).map(|(id, _, _)| id);
                 for id in ids {
                     match self.handle.forget_local(table, &id) {
                         Ok(()) => {}

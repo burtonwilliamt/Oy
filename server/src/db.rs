@@ -44,7 +44,10 @@ pub type Sealed = (u64, Vec<u8>);
 
 pub struct Db {
     pub(crate) murm: Option<crate::murmur::Store>,
+    /// Registration adds devices for every app (tests); else for the apps in `linking`.
     pub(crate) add_devices: bool,
+    /// The apps whose registrations add devices up to the roster limit (`[apps.NAME] link`), as the hub set them.
+    linking: std::sync::RwLock<std::collections::BTreeSet<String>>,
     conn: Mutex<Connection>,
 }
 
@@ -121,6 +124,8 @@ pub struct Wake {
     pub bot: bool,
     /// Envelopes waiting for the device (unfetched) after this delivery: past `push_backlog` its pushes slow down.
     pub waiting: u32,
+    /// Its account's app: whose push credentials, texts and pacing wake it.
+    pub app: String,
 }
 
 /// A bot's app as its device names it (`Yo-App`): YoGPT, or the CLI the bots (STATUS, PING, …) run on. The operator's
@@ -258,7 +263,10 @@ fn delivery_targets(tx: &Connection, item: &Incoming<'_>) -> rusqlite::Result<Ta
         return Ok(Targets::Skip(Delivered::Unknown));
     }
     let mut devices: Vec<(u8, Wake)> = tx
-        .prepare_cached("SELECT id, number, push_platform, push_token, app FROM account_device WHERE user_id = ?1")?
+        .prepare_cached(
+            "SELECT d.id, d.number, d.push_platform, d.push_token, d.app, coalesce(a.app, 'yo')
+             FROM account_device d LEFT JOIN account a ON a.id = d.user_id WHERE d.user_id = ?1",
+        )?
         .query_map([user], |row| {
             Ok((
                 row.get(1)?,
@@ -268,6 +276,7 @@ fn delivery_targets(tx: &Connection, item: &Incoming<'_>) -> rusqlite::Result<Ta
                     push_token: row.get(3)?,
                     bot: is_bot_app(row.get::<_, Option<String>>(4)?.as_deref()),
                     waiting: 0,
+                    app: row.get(5)?,
                 },
             ))
         })?
@@ -732,7 +741,7 @@ impl Db {
             "UPDATE diag SET done = 1 WHERE done = 0 AND json_extract(payload, '$.severity') = 'expected'",
             [],
         )?;
-        Ok(Db { murm: None, conn: Mutex::new(conn), add_devices: false })
+        Ok(Db { murm: None, conn: Mutex::new(conn), add_devices: false, linking: Default::default() })
     }
 
     pub(crate) fn configured(config: &crate::config::Config) -> rusqlite::Result<Self> {
@@ -762,9 +771,24 @@ impl Db {
                 coalesce(a.app,d.app) AS app,d.registration_id,d.number,d.prekey_max,
                 CASE WHEN a.app IS NULL THEN d.version ELSE a.version END AS version,
                 coalesce(a.ohttp_at,d.ohttp_at) AS ohttp_at FROM synchronized.account_device d LEFT JOIN local.device_activity a ON a.id=d.id")?;
-            return Ok(Db { murm: Some(store), conn: Mutex::new(conn), add_devices: false });
+            return Ok(Db {
+                murm: Some(store),
+                conn: Mutex::new(conn),
+                add_devices: false,
+                linking: Default::default(),
+            });
         }
         Self::open(&config.db_path)
+    }
+
+    /// The apps whose registrations add devices (`[apps.NAME] link`): set at start and by a reload.
+    pub fn set_linking(&self, apps: impl IntoIterator<Item = String>) {
+        *self.linking.write().unwrap_or_else(PoisonError::into_inner) = apps.into_iter().collect();
+    }
+
+    /// Whether a registration of `app` adds a device instead of replacing the account's one.
+    fn adds_devices(&self, app: &str) -> bool {
+        self.add_devices || self.linking.read().unwrap_or_else(PoisonError::into_inner).contains(app)
     }
 
     pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
@@ -1049,7 +1073,7 @@ impl Db {
                     device,
                     prekeys,
                     most,
-                    self.add_devices,
+                    self.adds_devices(app),
                     replace,
                     now,
                 )
@@ -1095,7 +1119,7 @@ impl Db {
                     *fresh
                 }
             };
-            if !self.add_devices {
+            if !self.adds_devices(app) {
                 retire_devices(tx, &user, now)?;
             } else {
                 // The one the owner chose to go for this one (`RegisterReplacing`), if it is there.
@@ -1220,6 +1244,11 @@ impl Db {
             return;
         }
         self.write(|tx| {
+            // An account for it, as through the mesh: a credential is only for an account of the asking app.
+            tx.execute(
+                "INSERT OR IGNORE INTO account(id,account_key,created_at) VALUES(?1,?2,0)",
+                params![user, [&user[..], &user[..]].concat()],
+            )?;
             tx.execute(
                 "INSERT OR REPLACE INTO account_profile (user_id, commitment) VALUES (?1, ?2)",
                 params![user, commitment],
@@ -2136,22 +2165,34 @@ impl Db {
     }
 
     /// Deletes blobs past their time, or not ready for an hour, and returns them (their files go too).
-    pub fn prune_blobs(&self, now: u64, ttl_ms: u64) -> rusqlite::Result<Vec<(BlobId, u64)>> {
+    /// Blobs past their app's time (`ttls` as `prune`'s; an uploader gone: the longest), and day quotas of before.
+    pub fn prune_blobs(&self, now: u64, ttls: &[(&str, u64)]) -> rusqlite::Result<Vec<(BlobId, u64)>> {
+        let cutoffs: Vec<(&str, u64)> = ttls.iter().map(|(app, ttl)| (*app, now.saturating_sub(*ttl))).collect();
+        let earliest = cutoffs.iter().map(|(_, at)| *at).min().unwrap_or(0);
         if let Some(m) = &self.murm {
-            m.prune_files(now.saturating_sub(ttl_ms))?;
+            m.prune_files(&cutoffs, earliest)?;
             self.run("DELETE FROM stray.blob_day WHERE day < ?", [(now / DAY_MS) as i64 - 1])?;
             return Ok(Vec::new());
         }
         self.write(|tx| {
-            let ids = tx
+            let mut ids: Vec<(BlobId, u64)> = Vec::new();
+            for (app, cutoff) in &cutoffs {
+                let gone = tx
+                    .prepare_cached(
+                        "DELETE FROM message_blob WHERE created_at < ?1 AND user_id IN (SELECT id FROM account WHERE app=?2)
+                         RETURNING id, created_at",
+                    )?
+                    .query_map(params![*cutoff as i64, app], blob_row)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                ids.extend(gone);
+            }
+            let gone = tx
                 .prepare_cached(
                     "DELETE FROM message_blob WHERE created_at < ?1 OR (ready = 0 AND created_at < ?2) RETURNING id, created_at",
                 )?
-                .query_map(
-                    params![now.saturating_sub(ttl_ms) as i64, now.saturating_sub(NOT_READY_KEPT_MS) as i64],
-                    blob_row,
-                )?
-                .collect::<Result<_, _>>()?;
+                .query_map(params![earliest as i64, now.saturating_sub(NOT_READY_KEPT_MS) as i64], blob_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            ids.extend(gone);
             tx.execute("DELETE FROM message_blob_quota WHERE day < ?1", [(now / DAY_MS) as i64 - 1])?;
             Ok(ids)
         })
@@ -2480,12 +2521,15 @@ impl Db {
 
     /// Deletes envelopes older than the TTL. Replaced devices stay in `gone` for good (about 40 bytes each): a
     /// registration carries no time, so its body played back after any while must still find its device id taken.
-    pub fn prune(&self, now: u64, ttl_ms: u64) -> rusqlite::Result<usize> {
-        let before = now.saturating_sub(ttl_ms) as i64;
+    /// Envelopes past their app's time (`ttls`: each app's name and ms; one of an app not named, or of a device gone,
+    /// by the longest), and the operator's old diagnostics.
+    pub fn prune(&self, now: u64, ttls: &[(&str, u64)]) -> rusqlite::Result<usize> {
+        let cutoffs: Vec<(&str, u64)> = ttls.iter().map(|(app, ttl)| (*app, now.saturating_sub(*ttl))).collect();
+        let earliest = cutoffs.iter().map(|(_, at)| *at).min().unwrap_or(0);
         if let Some(murm) = &self.murm {
             // Expired envelopes go through the mesh; a holder out of reach fails that part ("later", the next prune
             // goes on), never the local part below.
-            let messages = murm.wait(murm.prune_local_messages(before.max(0) as u64));
+            let messages = murm.wait(murm.prune_local_messages(&cutoffs, earliest));
             let kept = now.saturating_sub(DIAGNOSTICS_KEPT_DAYS * DAY_MS);
             self.local_write(|tx| {
                 tx.execute("DELETE FROM local.device_activity WHERE id IN (SELECT id FROM account_device_gone)", [])?;
@@ -2501,12 +2545,72 @@ impl Db {
             return messages;
         }
         let conn = self.conn();
-        let messages = conn.execute("DELETE FROM message WHERE received_at<?", [before])?;
+        let mut messages = 0;
+        for (app, cutoff) in &cutoffs {
+            messages += conn.execute(
+                "DELETE FROM message WHERE received_at<?1 AND device_id IN
+                 (SELECT d.id FROM account_device d JOIN account a ON a.id=d.user_id WHERE a.app=?2)",
+                params![*cutoff as i64, app],
+            )?;
+        }
+        messages += conn.execute("DELETE FROM message WHERE received_at<?", [earliest as i64])?;
         // Crash and error groups not seen for 90 days go, with their uuids and installs (spec 4).
         let kept = now.saturating_sub(DIAGNOSTICS_KEPT_DAYS * DAY_MS);
         conn.execute("DELETE FROM diag WHERE last_seen < ?1", [kept as i64])?;
         conn.execute("DELETE FROM diag_install WHERE day < ?1", [(kept / DAY_MS) as i64])?;
         Ok(messages)
+    }
+
+    /// How many accounts an app has.
+    pub fn accounts_of(&self, app: &str) -> rusqlite::Result<u64> {
+        self.conn().query_row("SELECT count(*) FROM account WHERE app = ?1", [app], |r| r.get(0))
+    }
+
+    /// The bytes of an app's blobs waiting for their fetches (`[apps.NAME.totals] blob_bytes`).
+    pub fn blob_bytes_of(&self, app: &str) -> rusqlite::Result<u64> {
+        let sql = match self.murm {
+            Some(_) => "SELECT coalesce(sum(b.size), 0) FROM stray.message_blob b JOIN account a ON a.id = unhex(b.user_id)
+                        WHERE a.app = ?1",
+            None => "SELECT coalesce(sum(b.size), 0) FROM message_blob b JOIN account a ON a.id = b.user_id WHERE a.app = ?1",
+        };
+        self.conn().query_row(sql, [app], |r| r.get(0))
+    }
+
+    /// The app an account belongs to, if it is one.
+    pub fn app_of_user(&self, user: &UserId) -> rusqlite::Result<Option<String>> {
+        row(&self.conn(), "SELECT app FROM account WHERE id = ?1", [user], |r| r.get(0))
+    }
+
+    /// This node's apps and their digest, for the other nodes (`app_known_in_mesh`) and `oy status`. With Murmur only.
+    pub fn note_apps(&self, names: &[&str], digest: &str) -> rusqlite::Result<()> {
+        let Some(m) = &self.murm else { return Ok(()) };
+        let stmt = statement(
+            "INSERT OR REPLACE INTO node_app(node, names, digest, at) VALUES (?1, ?2, ?3, ?4)",
+            params![m.node_id(), names.join(","), digest, crate::now_ms() as i64],
+        )?;
+        m.wait(m.execute(stmt))?;
+        Ok(())
+    }
+
+    /// Whether another node of the mesh serves an app this one does not know (its configuration newer).
+    pub fn app_known_in_mesh(&self, name: &str) -> rusqlite::Result<bool> {
+        if self.murm.is_none() {
+            return Ok(false);
+        }
+        self.conn()
+            .prepare_cached("SELECT 1 FROM node_app WHERE ',' || names || ',' LIKE '%,' || ?1 || ',%'")?
+            .exists([name])
+    }
+
+    /// Each node's apps and their digest (`oy status`): equal digests, equal `[apps.*]`.
+    pub fn nodes_apps(&self) -> rusqlite::Result<Vec<(String, String, String)>> {
+        if self.murm.is_none() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT node, names, digest FROM node_app ORDER BY node")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect();
+        rows
     }
 
     /// The apps the devices named last (`Yo-App`), with how many devices each. For the operator; reads only.
@@ -3042,11 +3146,11 @@ mod tests {
         let h = (day / HOUR_MS) as i64;
         assert_eq!(counts("diag"), [(h, 4), (h + 24, 1)]);
         assert_eq!(left("diag_install"), 3, "one row per install and day");
-        db.prune(day + 90 * DAY_MS, DAY_MS).unwrap();
+        db.prune(day + 90 * DAY_MS, &[("yo", DAY_MS)]).unwrap();
         assert_eq!((left("diag"), left("diag_install")), (1, 3), "seen 90 days ago: kept");
-        db.prune(day + 91 * DAY_MS, DAY_MS).unwrap();
+        db.prune(day + 91 * DAY_MS, &[("yo", DAY_MS)]).unwrap();
         assert_eq!((left("diag"), left("diag_install")), (1, 1), "an install's day 90 days ago goes");
-        db.prune(day + 92 * DAY_MS, DAY_MS).unwrap();
+        db.prune(day + 92 * DAY_MS, &[("yo", DAY_MS)]).unwrap();
         assert_eq!((left("diag"), left("diag_install")), (0, 0));
         assert!(counts("diag").is_empty());
         assert_eq!(counts("diagnostics:crash"), [(h, 4), (h + 24, 1)]);
@@ -3471,7 +3575,7 @@ mod tests {
         );
         assert_eq!((level("phones-24h:android"), level("problem-installs-24h:android")), (0, 0));
         let hourly = rows(&db);
-        db.prune(now + 1000 * DAY, DAY).unwrap();
+        db.prune(now + 1000 * DAY, &[("yo", DAY)]).unwrap();
         assert_eq!(rows(&db), hourly);
     }
 
@@ -3765,14 +3869,14 @@ mod tests {
         assert!(matches!(register(&db, b"LEO", 1, 1, 20), Write::Refused(Conflict::DeviceTaken)));
         let years = 5 * 365 * DAY_MS;
         for now in [365 * DAY_MS + DAY_MS + 10, years] {
-            db.prune(now, 30 * DAY_MS).unwrap();
+            db.prune(now, &[("yo", 30 * DAY_MS)]).unwrap();
             assert!(matches!(register(&db, b"LEO", 1, 1, now + 1), Write::Refused(Conflict::DeviceTaken)));
             assert_eq!(db.device(&[3; 16]).unwrap().unwrap().user_id, leo, "the current device stays");
             assert!(db.is_gone(&[1; 16]).unwrap(), "the old one still answers 410");
         }
         // A deleted account's devices too: its old registration cannot come back as a new account.
         assert!(db.delete_account(&[3; 16], years).wait().is_ok());
-        db.prune(years + 2 * 365 * DAY_MS, 30 * DAY_MS).unwrap();
+        db.prune(years + 2 * 365 * DAY_MS, &[("yo", 30 * DAY_MS)]).unwrap();
         for n in [1, 3] {
             assert!(matches!(
                 register(&db, b"LEO", 1, n, years + 2 * 365 * DAY_MS),
@@ -4064,8 +4168,8 @@ mod tests {
         assert_eq!(db.recover_blobs().unwrap(), [(id, 6)]);
         assert_eq!(db.put_blob(&[1; 16], &id, 100, 1, 7, &quota).unwrap(), BlobPut::Stored);
         // Or within the hour, without a restart.
-        assert!(db.prune_blobs(7 + NOT_READY_KEPT_MS - 1, ttl).unwrap().is_empty());
-        assert_eq!(db.prune_blobs(7 + NOT_READY_KEPT_MS + 1, ttl).unwrap(), [(id, 7)]);
+        assert!(db.prune_blobs(7 + NOT_READY_KEPT_MS - 1, &[("yo", ttl)]).unwrap().is_empty());
+        assert_eq!(db.prune_blobs(7 + NOT_READY_KEPT_MS + 1, &[("yo", ttl)]).unwrap(), [(id, 7)]);
     }
 
     /// NORMAL (1) avoids fsync per commit; an inbox ack must not restore FULL for subsequent deliveries.

@@ -97,7 +97,7 @@ impl Store {
     /// replaced, account deleted), so that a clear that could not reach a holder, or a delivery a lagging hub took
     /// after the device went, ends here on every holder. A row whose delete fails (a holder out of reach) stays
     /// for the next round and holds up no other. Returns how many were deleted.
-    pub(crate) async fn prune_local_messages(&self, cutoff: u64) -> rusqlite::Result<usize> {
+    pub(crate) async fn prune_local_messages(&self, cutoffs: &[(&str, u64)], earliest: u64) -> rusqlite::Result<usize> {
         const BATCH: usize = 1024;
         let mut deleted = 0;
         let mut failed = 0;
@@ -115,19 +115,28 @@ impl Store {
                 }
             }
         };
+        // Each envelope by its device's app's time; one whose device or app is gone by the longest (`earliest`).
+        let cutoff = cutoffs.iter().map(|(_, at)| *at).max().unwrap_or(earliest);
+        let cutoff_of = |app: Option<&str>| {
+            app.and_then(|app| cutoffs.iter().find(|(name, _)| *name == app)).map_or(earliest, |(_, at)| *at)
+        };
         let mut after = (0u64, String::new());
         loop {
             let page = self
                 .read()?
                 .prepare(
-                    "SELECT received_at,id FROM stray.message WHERE received_at<?1 AND (received_at,id)>(?2,?3)
-                      ORDER BY received_at,id LIMIT ?4",
+                    "SELECT m.received_at,m.id,a.app FROM stray.message m
+                     LEFT JOIN account_device d ON d.id = unhex(m.device) LEFT JOIN account a ON a.id = d.user_id
+                     WHERE m.received_at<?1 AND (m.received_at,m.id)>(?2,?3) ORDER BY m.received_at,m.id LIMIT ?4",
                 )?
-                .query_map(rusqlite::params![cutoff, after.0, after.1, BATCH], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<Vec<(u64, String)>>>()?;
-            let Some(last) = page.last().cloned() else { break };
+                .query_map(rusqlite::params![cutoff, after.0, after.1, BATCH], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<String>>(2)?))
+                })?
+                .collect::<rusqlite::Result<Vec<(u64, String, Option<String>)>>>()?;
+            let Some(last) = page.last().map(|(at, id, _)| (*at, id.clone())) else { break };
             let full = page.len() == BATCH;
-            sweep(page.into_iter().map(|(_, id)| id).collect()).await;
+            let expired = page.into_iter().filter(|(at, _, app)| *at < cutoff_of(app.as_deref()));
+            sweep(expired.map(|(_, id, _)| id).collect()).await;
             if !full {
                 break;
             }
@@ -413,14 +422,14 @@ mod tests {
         let retire = crate::murmur::statement("INSERT INTO account_device_gone VALUES(?1,?2)", &[&&gone[..], &now]);
         store.wait(store.execute(retire.unwrap())).unwrap();
         store.wait(store.fresh()).unwrap();
-        assert_eq!(store.wait(store.prune_local_messages(0)).unwrap(), 2);
+        assert_eq!(store.wait(store.prune_local_messages(&[], 0)).unwrap(), 2);
         assert_eq!(devices_left(&store), [hex(&kept)]);
         // Past the cutoff, every page goes, not only the first.
         for _ in 0..3 {
             let id = store.next_id(&store.read().unwrap()).unwrap();
             store.wait(store.store_envelope(id, &kept, "hub-0", "hub-0", now, b"yo")).unwrap();
         }
-        assert_eq!(store.wait(store.prune_local_messages(now + 1)).unwrap(), 4);
+        assert_eq!(store.wait(store.prune_local_messages(&[], now + 1)).unwrap(), 4);
         assert!(devices_left(&store).is_empty());
     }
 }

@@ -100,7 +100,13 @@ pub(crate) struct Checked {
 
 /// Verifies an attestation over `challenge` as `POST /attest` does: `Err` `400` for a malformed one, `Ok(None)`
 /// when it cannot be judged (Android without keys).
-pub(crate) fn check(hub: &Hub, att: &api::Attest, challenge: Option<Challenge>, now: u64) -> Res<Option<Checked>> {
+pub(crate) fn check(
+    _hub: &Hub,
+    app: &crate::apps::App,
+    att: &api::Attest,
+    challenge: Option<Challenge>,
+    now: u64,
+) -> Res<Option<Checked>> {
     if att.payload.as_slice().len() > api::MAX_ATTEST_PAYLOAD {
         return Err(bad());
     }
@@ -112,10 +118,10 @@ pub(crate) fn check(hub: &Hub, att: &api::Attest, challenge: Option<Challenge>, 
     let Some(challenge) = challenge else { return Ok(None) };
     let mut level = None;
     let result = if att.platform == api::ATTEST_IOS {
-        ios::verify(att.payload.as_slice(), &oyip::sha256(&challenge), &hub.config.apple_app_ids, ios::ROOT, now)
+        ios::verify(att.payload.as_slice(), &oyip::sha256(&challenge), &app.config.apple_app_ids, ios::ROOT, now)
     } else {
-        let Some(keys) = &hub.config.play_keys else { return Ok(None) };
-        android::verify(att.payload.as_slice(), keys, &challenge, &hub.config.play_package, now, &mut level)
+        let Some(keys) = &app.config.play_keys else { return Ok(None) };
+        android::verify(att.payload.as_slice(), keys, &challenge, &app.config.play_package, now, &mut level)
     };
     Ok(Some(Checked { platform, level, result }))
 }
@@ -138,15 +144,19 @@ pub(crate) async fn challenge(
     headers: HeaderMap,
     body: Bytes,
 ) -> Res<Response> {
-    if !hub.config.attest {
-        return Ok((StatusCode::NO_CONTENT, [(CACHE_CONTROL, "no-store")]).into_response());
-    }
     let challenges = || hub.challenges.lock().unwrap_or_else(PoisonError::into_inner);
     let challenge = if headers.contains_key(oyip::net::request::HEADER_DEVICE) {
         let device = hub.authenticate(&method, &uri, &headers, &body)?;
+        if !device.app.config.attest {
+            return Ok((StatusCode::NO_CONTENT, [(CACHE_CONTROL, "no-store")]).into_response());
+        }
         hub.limit_signed(&device, "attest", &device.device_id, 20, HOUR)?;
         challenges().issue(device.device_id, hub.clock_ms())?
     } else {
+        // Before registration: the app it names measures, or it gets none.
+        if !hub.request_app(&headers)?.config.attest {
+            return Ok((StatusCode::NO_CONTENT, [(CACHE_CONTROL, "no-store")]).into_response());
+        }
         hub.limit_anonymous(peer, &headers)?;
         challenges().issue_open(hub.clock_ms())?
     };
@@ -156,13 +166,15 @@ pub(crate) async fn challenge(
 
 pub(crate) async fn submit(State(hub): Hubs, Auth(device, body): Auth) -> Res<Vec<u8>> {
     let answer = |verdict| encode(&api::AttestResult { verdict });
-    if !hub.config.attest {
+    if !device.app.config.attest {
         return Ok(answer(api::ATTEST_UNJUDGED));
     }
     let now = hub.clock_ms();
     let challenge = hub.challenges.lock().unwrap_or_else(PoisonError::into_inner).take(&device.device_id, now);
     let att: api::Attest = decode(&body)?;
-    let Some(checked) = check(&hub, &att, challenge, now)? else { return Ok(answer(api::ATTEST_UNJUDGED)) };
+    let Some(checked) = check(&hub, &device.app, &att, challenge, now)? else {
+        return Ok(answer(api::ATTEST_UNJUDGED));
+    };
     if checked.result.is_err() {
         let app = hub.db.device(&device.device_id)?.and_then(|d| d.app);
         report(&hub, &checked, app.as_deref(), now)?;
@@ -212,10 +224,19 @@ mod tests {
 
     #[tokio::test]
     async fn switch_and_missing_keys_leave_no_measurement() {
-        let auth = |body: Vec<u8>| Auth(Signed { device_id: [0; 16], user_id: [0; 16] }, Bytes::from(body));
+        let auth = |body: Vec<u8>| {
+            Auth(Signed { device_id: [0; 16], user_id: [0; 16], app: crate::apps::test_app() }, Bytes::from(body))
+        };
         for enabled in [false, true] {
-            let hub = Hub::new(Config { attest: enabled, ..Config::for_tests() }, Arc::new(push::Recorder::default()))
-                .unwrap();
+            let hub = Hub::new(
+                {
+                    let mut c = Config { ..Config::for_tests() };
+                    c.yo_mut().attest = enabled;
+                    c
+                },
+                Arc::new(push::Recorder::default()),
+            )
+            .unwrap();
             let peer = ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 1)));
             let uri: Uri = api::ATTEST_CHALLENGE.parse().unwrap();
             let response =
@@ -243,8 +264,15 @@ mod tests {
         use oyip::{b64, net::request};
         use tower::ServiceExt;
 
-        let hub =
-            Hub::new(Config { attest: true, ..Config::for_tests() }, Arc::new(push::Recorder::default())).unwrap();
+        let hub = Hub::new(
+            {
+                let mut c = Config { ..Config::for_tests() };
+                c.yo_mut().attest = true;
+                c
+            },
+            Arc::new(push::Recorder::default()),
+        )
+        .unwrap();
         let pair = libsignal_protocol::KeyPair::generate(&mut rand::rng());
         let device = crate::db::NewDevice {
             device_id: rand::random(),

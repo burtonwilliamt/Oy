@@ -62,12 +62,15 @@ fn route(path: &str) -> String {
     format!("/{}{}", shown.join("/"), if parts.next().is_some() { "/*" } else { "" })
 }
 
+/// An app's build older than its `[apps.NAME] min_build` for its platform: `426` on every request (spec 4.1).
 pub(crate) async fn too_old(State(hub): Hubs, request: Request, next: Next) -> Response {
-    if let Some((platform, build)) =
-        header(request.headers(), api::HEADER_APP).and_then(config::app_header).and_then(|(app, _)| config::app(app))
-    {
-        if hub.config.min_app.iter().any(|(p, min)| *p == platform && build < *min) {
-            return StatusCode::UPGRADE_REQUIRED.into_response();
+    if let Some((name, named, _)) = named_app(request.headers()) {
+        let apps = hub.apps();
+        let app = apps.get(name.unwrap_or(config::DEFAULT_APP));
+        if let (Some(app), Some((platform, build))) = (app, config::app(named)) {
+            if app.config.min_app.iter().any(|(p, min)| *p == platform && build < *min) {
+                return StatusCode::UPGRADE_REQUIRED.into_response();
+            }
         }
     }
     next.run(request).await
@@ -148,10 +151,12 @@ pub(crate) async fn off_workers(State(hub): Hubs, request: Request, next: Next) 
 
 // ---- signed requests (spec 4.1) ----
 
-/// A device that signed its request.
+/// A device that signed its request, and the app its account belongs to (what it is counted, limited and answered
+/// as, whatever the request names).
 pub(crate) struct Signed {
     pub device_id: DeviceId,
     pub user_id: UserId,
+    pub app: Arc<crate::apps::App>,
 }
 
 /// A signed request's device, and its body.
@@ -246,13 +251,18 @@ impl Hub {
         if !self.first_time(&device_id, &signature, time, now) {
             return Err(unauthorized());
         }
+        // Its account's app; a request naming another is refused (an app's client never speaks for another).
+        if named_app(headers).and_then(|(name, _, _)| name).is_some_and(|name| name != device.account_app) {
+            return Err(bad());
+        }
+        let app = self.app(&device.account_app)?;
         // Counted only once the signature holds: a stranger who knows a device id must not spend its requests.
-        let signed = Signed { device_id, user_id: device.user_id };
-        self.limit_signed(&signed, "signed", &device_id, self.config.limits.signed_per_device_minute, MINUTE)
-            .map_err(|_| error::limited("device", None))?;
-        // Last seen is kept to the hour (spec 1) and written once a day; the app it names, when it changes; and,
+        let per = app.config.limits.signed_per_device_minute;
+        let signed = Signed { device_id, user_id: device.user_id, app };
+        self.limit_signed(&signed, "signed", &device_id, per, MINUTE).map_err(|_| error::limited("device", None))?;
+        // Last seen is kept to the hour (spec 1) and written once a day; the build it names, when it changes; and,
         // as often, when it last came inside OHTTP (the admin's share on OHTTP, #8).
-        let app = named_app(headers);
+        let app = named_app(headers).map(|(_, named, version)| (named, version));
         let new_app = app.is_some_and(|(a, v)| device.app.as_deref() != Some(a) || device.version.as_deref() != v);
         let inside = headers.contains_key(crate::ohttp::INSIDE_HEADER);
         let ohttp_due = inside && device.ohttp_at.is_none_or(|at| now.saturating_sub(at) >= DAY_MS);
@@ -303,39 +313,65 @@ impl Hub {
         }
     }
 
-    /// A limit per address, except for the server's own services (YoGPT: one address, many users).
-    fn limit_ip(&self, kind: &str, peer: SocketAddr, headers: &HeaderMap, per: u32, window: Duration) -> bool {
-        self.own_service(peer, headers) || self.limit(format!("{kind}:ip:{}", self.ip(peer, headers)), per, window)
+    /// A limit per address and app (`app` none: the server's own, before a request's app is known), except for the
+    /// server's own services (YoGPT: one address, many users). One app's traffic never spends another's.
+    fn limit_ip(
+        &self,
+        app: Option<&str>,
+        kind: &str,
+        peer: SocketAddr,
+        headers: &HeaderMap,
+        per: u32,
+        window: Duration,
+    ) -> bool {
+        let key = format!("{}:{kind}:ip:{}", app.unwrap_or(""), self.ip(peer, headers));
+        self.own_service(peer, headers) || self.limit(key, per, window)
     }
 
-    /// An unsigned request, of every route, by address: `429` `ip`.
-    pub(crate) fn limit_anonymous(&self, peer: SocketAddr, headers: &HeaderMap) -> Res<()> {
-        match self.limit_ip("anonymous", peer, headers, self.config.limits.anonymous_per_ip_minute, MINUTE) {
-            true => Ok(()),
+    /// An unsigned request, of every route, by address and the app it names: `429` `ip`. The app, for what follows.
+    pub(crate) fn limit_anonymous(&self, peer: SocketAddr, headers: &HeaderMap) -> Res<Arc<crate::apps::App>> {
+        let app = self.request_app(headers)?;
+        match self.limit_ip(
+            Some(app.name()),
+            "anonymous",
+            peer,
+            headers,
+            app.config.limits.anonymous_per_ip_minute,
+            MINUTE,
+        ) {
+            true => Ok(app),
             false => Err(error::limited("ip", None)),
         }
     }
 
-    /// A wrapped request by address, before it is unwrapped (spec 4.1): `429` `ip`.
+    /// A wrapped request by address, before it is unwrapped (spec 4.1): `429` `ip`. Its app is inside: the server's.
     pub(crate) fn limit_ohttp(&self, peer: SocketAddr, headers: &HeaderMap) -> Res<()> {
-        match self.limit_ip("ohttp", peer, headers, self.config.limits.ohttp_per_ip_minute, MINUTE) {
+        match self.limit_ip(None, "ohttp", peer, headers, self.config.limits.ohttp_per_ip_minute, MINUTE) {
             true => Ok(()),
             false => Err(error::limited("ip", None)),
         }
     }
 
-    pub(crate) fn limit_account_creation(&self, peer: SocketAddr, headers: &HeaderMap) -> Res<()> {
-        if self.limit_ip("account", peer, headers, self.config.limits.accounts_per_ip_per_day, DAY) {
+    pub(crate) fn limit_account_creation(
+        &self,
+        app: &crate::apps::App,
+        peer: SocketAddr,
+        headers: &HeaderMap,
+    ) -> Res<()> {
+        let per = app.config.limits.accounts_per_ip_per_day;
+        if self.limit_ip(Some(app.name()), "account", peer, headers, per, DAY) {
             Ok(())
         } else {
             Err(refuse(StatusCode::TOO_MANY_REQUESTS))
         }
     }
 
-    /// An expensive request by address (a registration, a failed backup fetch): `429`.
-    pub(crate) fn limit_expensive(&self, peer: SocketAddr, headers: &HeaderMap) -> Res<()> {
-        match self.limit_ip("expensive", peer, headers, self.config.limits.expensive_per_ip_hour, HOUR) {
-            true => Ok(()),
+    /// An expensive request by address and the app it names (a registration, a failed backup fetch): `429`.
+    pub(crate) fn limit_expensive(&self, peer: SocketAddr, headers: &HeaderMap) -> Res<Arc<crate::apps::App>> {
+        let app = self.request_app(headers)?;
+        match self.limit_ip(Some(app.name()), "expensive", peer, headers, app.config.limits.expensive_per_ip_hour, HOUR)
+        {
+            true => Ok(app),
             false => Err(refuse(StatusCode::TOO_MANY_REQUESTS)),
         }
     }
@@ -415,8 +451,9 @@ pub(crate) fn query<T: std::str::FromStr>(uri: &Uri, name: &str) -> Option<T> {
     uri.query()?.split('&').find_map(|kv| kv.strip_prefix(name)?.strip_prefix('='))?.parse().ok()
 }
 
-/// The app a request names (`Yo-App`, spec 4.1), if it is one, and its version, if it names one.
-pub(crate) fn named_app(headers: &HeaderMap) -> Option<(&str, Option<&str>)> {
+/// What a request's `Yo-App` names (spec 4.1), if it is one: the app's name (none: `yo`, from before apps), its
+/// `PLATFORM/BUILD`, and its version, if it names one.
+pub(crate) fn named_app(headers: &HeaderMap) -> Option<(Option<&str>, &str, Option<&str>)> {
     header(headers, api::HEADER_APP).and_then(config::app_header)
 }
 
