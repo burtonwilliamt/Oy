@@ -323,9 +323,11 @@ pub(crate) async fn put_blob(
         return Err(bad());
     }
     // As many as the devices it can go to: while each account has one device, a group's and room (spec 4.3).
-    // By the signer's app (checked below): the app a request names may be none (`yo`).
-    hub.request_app(&headers)?;
-    let fetches: u32 = query(&uri, "fetches").filter(|n| *n >= 1).ok_or_else(bad)?;
+    // Bounded before the signature as always (an unsigned request out of bounds is 400, not 401), by the app the
+    // request names; then again by the signer's app (below): the app a request names may be none (`yo`).
+    let named = hub.request_app(&headers)?;
+    let most = if named.config.add_devices { limits::MAX_BLOB_FETCHES } else { limits::MAX_BLOB_FETCHES_ONE_DEVICE };
+    let fetches: u32 = query(&uri, "fetches").filter(|n| (1..=most).contains(n)).ok_or_else(bad)?;
     let body_hash: [u8; 32] = header(&headers, HEADER_BODY_HASH).and_then(b64_array).ok_or_else(bad)?;
     let (device, _claim, quota) = hub
         .blocking(move |hub| {
