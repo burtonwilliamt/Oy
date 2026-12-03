@@ -118,7 +118,15 @@ pub(crate) fn check(
     let Some(challenge) = challenge else { return Ok(None) };
     let mut level = None;
     let result = if att.platform == api::ATTEST_IOS {
-        ios::verify(att.payload.as_slice(), &oyip::sha256(&challenge), &app.config.apple_app_ids, ios::ROOT, now)
+        let ids = &app.config.apple_app_ids;
+        ios::verify(
+            att.payload.as_slice(),
+            &oyip::sha256(&challenge),
+            ids,
+            app.config.apple_development,
+            ios::ROOT,
+            now,
+        )
     } else {
         let Some(keys) = &app.config.play_keys else { return Ok(None) };
         android::verify(att.payload.as_slice(), keys, &challenge, &app.config.play_package, now, &mut level)

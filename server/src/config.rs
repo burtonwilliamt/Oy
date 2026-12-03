@@ -382,6 +382,10 @@ pub struct AppConfig {
     pub play_package: String,
     /// Its iOS app ids (`TEAMID.bundle.id`): passkeys for this domain, App Attest.
     pub apple_app_ids: Vec<String>,
+    /// App Attest from development builds (AAGUID `appattestdevelop`: Xcode and re-signed dev builds) counts as
+    /// attested. For a dev hub only (`YO_APPLE_ATTEST_DEVELOPMENT=1`, `attestation.apple_development`); off, only
+    /// production (App Store, TestFlight) does.
+    pub apple_development: bool,
     pub apns: Option<ApnsConfig>,
     pub fcm: Option<FcmConfig>,
     pub push_text: PushText,
@@ -433,6 +437,7 @@ impl AppConfig {
             play_keys: None,
             play_package: "app.justyo.android".into(),
             apple_app_ids: Vec::new(),
+            apple_development: false,
             apns: None,
             fcm: None,
             push_text: if name == DEFAULT_APP { PushText::yo() } else { PushText::plain() },
@@ -468,6 +473,9 @@ pub struct AttestationSection {
     pub play_package: Option<String>,
     /// In `[apps.NAME.attestation]`: the app's iOS ids (`TEAMID.bundle.id`); outside apps `YO_APPLE_APP_IDS`.
     pub apple_app_ids: Vec<String>,
+    /// In `[apps.NAME.attestation]`: App Attest from development builds counts (a dev hub); outside apps
+    /// `YO_APPLE_ATTEST_DEVELOPMENT=1`.
+    pub apple_development: bool,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]

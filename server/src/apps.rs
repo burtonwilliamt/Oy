@@ -165,7 +165,7 @@ fn digest(configs: &[AppConfig]) -> String {
     let hash = |bytes: &[u8]| oyip::b64(&oyip::sha256(bytes));
     for c in configs {
         text += &format!(
-            "{}|{}|{:?}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{:?}\n",
+            "{}|{}|{:?}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{:?}|{:?}|{}|{}|{}|{:?}\n",
             c.name,
             c.disabled,
             c.limits,
@@ -181,6 +181,7 @@ fn digest(configs: &[AppConfig]) -> String {
             c.attest,
             c.play_package,
             c.apple_app_ids,
+            c.apple_development,
             c.apns.as_ref().map(|a| (&a.key_id, &a.team_id, &a.topic, hash(a.key_pem.as_bytes()))),
             c.fcm.as_ref().map(|f| hash(f.service_account_json.as_bytes())),
             hash(&c.server_certificate),

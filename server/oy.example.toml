@@ -66,6 +66,8 @@ enabled = false
 # play_verify_key_file = "yo/play-verify.key"
 # play_package = "…"
 # apple_app_ids = ["TEAMID.bundle.id"]
+# App Attest from development builds (Xcode, re-signed dev builds) counts too: a dev hub only.
+# apple_development = true
 
 # A second app: its own accounts, keys, limits and push.
 # [apps.todo]

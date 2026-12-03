@@ -1,6 +1,6 @@
 //! App Attest (spec 4.2). The root and the clock are inputs so tests can use a private test CA.
 //! A CBOR attestation object whose leaf nonce is SHA-256(authenticator data || SHA-256(challenge)), counter 0,
-//! production AAGUID.
+//! production AAGUID; the development one (`appattestdevelop`) only where the app allows it (a dev hub).
 
 use ciborium::Value;
 use oyip::sha256;
@@ -28,6 +28,7 @@ pub(super) fn verify(
     mut payload: &[u8],
     client_data_hash: &[u8],
     ids: &[String],
+    development: bool,
     root: &[u8],
     now: u64,
 ) -> Result<(), &'static str> {
@@ -95,6 +96,7 @@ pub(super) fn verify(
     }
     match &data[37..53] {
         b"appattest\0\0\0\0\0\0\0" => Ok(()),
+        b"appattestdevelop" if development => Ok(()),
         b"appattestdevelop" => Err("development"),
         _ => Err("aaguid"),
     }
@@ -124,7 +126,14 @@ mod tests {
         let ids = ["test.app".into()];
         let challenge = b"fresh challenge";
         let now = crate::now_ms();
-        for (aaguid, expected) in [(b"appattest\0\0\0\0\0\0\0", Ok(())), (b"appattestdevelop", Err("development"))] {
+        // Development builds' AAGUID only where the app allows it (a dev hub); production's everywhere.
+        for (aaguid, development, expected) in [
+            (b"appattest\0\0\0\0\0\0\0", false, Ok(())),
+            (b"appattest\0\0\0\0\0\0\0", true, Ok(())),
+            (b"appattestdevelop", false, Err("development")),
+            (b"appattestdevelop", true, Ok(())),
+            (b"appattestfoobarr", true, Err("aaguid")),
+        ] {
             let mut auth = sha256(b"test.app").to_vec();
             auth.extend([0x40, 0, 0, 0, 0]);
             auth.extend(aaguid);
@@ -150,10 +159,10 @@ mod tests {
             ]);
             let mut payload = Vec::new();
             ciborium::into_writer(&obj, &mut payload).unwrap();
-            assert_eq!(verify(&payload, &sha256(challenge), &ids, root.der(), now), expected);
-            assert_eq!(verify(&payload, &sha256(b"other"), &ids, root.der(), now), Err("nonce"));
-            assert_eq!(verify(&payload, &sha256(challenge), &[], root.der(), now), Err("rp_id"));
-            assert_eq!(verify(&payload, &sha256(challenge), &ids, ROOT, now), Err("chain"));
+            assert_eq!(verify(&payload, &sha256(challenge), &ids, development, root.der(), now), expected);
+            assert_eq!(verify(&payload, &sha256(b"other"), &ids, development, root.der(), now), Err("nonce"));
+            assert_eq!(verify(&payload, &sha256(challenge), &[], development, root.der(), now), Err("rp_id"));
+            assert_eq!(verify(&payload, &sha256(challenge), &ids, development, ROOT, now), Err("chain"));
         }
     }
 
@@ -164,7 +173,7 @@ mod tests {
         let payload = include_bytes!("apple-sample.cbor");
         let hash = b"example_server_challenge";
         let ids = ["1234567890.com.example.myapp".to_string()];
-        assert_eq!(verify(payload, hash, &ids, ROOT, 1_776_772_800_000), Ok(()));
-        assert_eq!(verify(payload, &sha256(b"other"), &ids, ROOT, 1_776_772_800_000), Err("nonce"));
+        assert_eq!(verify(payload, hash, &ids, false, ROOT, 1_776_772_800_000), Ok(()));
+        assert_eq!(verify(payload, &sha256(b"other"), &ids, false, ROOT, 1_776_772_800_000), Err("nonce"));
     }
 }

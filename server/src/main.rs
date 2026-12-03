@@ -11,6 +11,8 @@
 //!                         diagnostics are answered 204 and dropped; default Firebase Test Lab's (config::ROBOT_RANGES)
 //!   YO_APPLE_APP_IDS      TEAMID.bundle.id, comma-separated: apps that may make passkeys for this hub's domain
 //!   YO_ATTEST             1: measure device attestation; off by default
+//!   YO_APPLE_ATTEST_DEVELOPMENT  1: App Attest from development builds (Xcode, re-signed dev builds) counts as
+//!                         attested; a dev hub only, off by default (production builds only)
 //!   YO_NAME_ATTEST        on: new names YO_NAME_MIN_ATTESTED+ (default 4) with attestation in Register,
 //!                         YO_NAME_MIN_UNATTESTED+ (default 8) without; off (default): YO_NAME_MIN
 //!   YO_PLAY_INTEGRITY_DECRYPT_KEY, YO_PLAY_INTEGRITY_VERIFY_KEY, YO_PLAY_PACKAGE (see README)
@@ -293,6 +295,7 @@ fn load_apps(
             play_keys,
             play_package: attestation.play_package.clone().unwrap_or_default(),
             apple_app_ids: attestation.apple_app_ids.clone(),
+            apple_development: attestation.apple_development,
             apns,
             fcm,
             push_text,
@@ -418,6 +421,7 @@ fn legacy_app(
         apple_app_ids: var("YO_APPLE_APP_IDS")
             .map(|ids| ids.split(',').map(|id| id.trim().to_string()).filter(|id| !id.is_empty()).collect())
             .unwrap_or_default(),
+        apple_development: attestation.apple_development || var("YO_APPLE_ATTEST_DEVELOPMENT").as_deref() == Some("1"),
         apns,
         fcm,
         push_text: text,
