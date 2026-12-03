@@ -1,4 +1,4 @@
-"""oy-deploy add | update | status. The TUI on a terminal; --plain for scripts, --dry-run prints every command."""
+"""oy-deploy add | found | update | apps | admin | status. The TUI on a terminal; --plain for scripts, --dry-run prints every command."""
 
 from __future__ import annotations
 
@@ -121,6 +121,16 @@ def cmd_apps(s: config.Settings, a) -> int:
     return 0
 
 
+def cmd_admin(s: config.Settings, a) -> int:
+    """The admin page on the named nodes (usually the one behind a.justyo.app), reading their Oy."""
+    if not a.nodes:
+        raise SystemExit("oy-deploy admin: name the node(s)")
+    runner = run.Runner(dry_run=a.dry_run, timeout=a.timeout)
+    for n in (s.node(x) for x in a.nodes):
+        runner.run(steps.admin_plan(n))
+    return 0
+
+
 def cmd_status(s: config.Settings, a) -> int:
     if not s.nodes:
         raise SystemExit("oy-deploy: no nodes in the config")
@@ -173,6 +183,10 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--all", action="store_true", help="every node in the config")
     common(ap)
 
+    ad = sub.add_parser("admin", help="the admin page on a node, reading its Oy (needs /etc/yo/admin.env there)")
+    ad.add_argument("nodes", nargs="+", help="node ids")
+    common(ad)
+
     st = sub.add_parser("status", help="table of nodes: reachable, ping, Raft role, sync lag")
     st.add_argument("--json", action="store_true")
     st.add_argument("--watch", action="store_true", help="refresh in the TUI")
@@ -185,7 +199,8 @@ def main(argv: list[str] | None = None) -> int:
     a = parser().parse_args(argv)
     s = config.load(a.config)
     try:
-        return {"add": cmd_add, "found": cmd_found, "update": cmd_update, "apps": cmd_apps, "status": cmd_status}[a.command](s, a)
+        return {"add": cmd_add, "found": cmd_found, "update": cmd_update, "apps": cmd_apps, "admin": cmd_admin,
+                "status": cmd_status}[a.command](s, a)
     except run.Failed as e:
         print(f"oy-deploy: failed: {e}", file=sys.stderr)
         return 1

@@ -100,6 +100,30 @@ it had; a node that does not know an app yet answers its requests "later" meanwh
 where the trust root is (`oy trust-root server ROOT KEY_ID NAME/server.cert`, a key id per app), its zk params
 with `oy zk new NAME/zk.params`.
 
+## admin
+
+`oy-deploy admin NODE [--dry-run]`: the admin page ([`server/admin`](../server/admin)) on that node, reading its Oy
+instead of a legacy hub's `yo-hub.sqlite`. Needs the operator's `/etc/yo/admin.env` on the node (login, session key,
+Cloudflare Access, `YO_ADMIN_TOKEN`; refused without, never written by oy-deploy). It installs:
+
+| What | Where |
+|---|---|
+| the page's files (`admin.py`, `users.py`, `oy_status.py`, HTML, JS, CSS) | `/opt/yo/admin` (the previous kept as `/opt/yo/admin.old`) |
+| its units as they are in the repo | `yo-admin.service`, `yo-admin-users.{service,timer,path}` |
+| drop-ins `oy.conf` | the page and the collector read `ETC/admin-oy.env` after `admin.env`; the collector runs as the hub's user (with read access to everything, as root had) and may write in `DATA/murmur` (SQLite's `-shm` of a reader stays the hub's) |
+| `ETC/admin-oy.env` (no secrets) | `YO_HUB_DB=DATA/murmur` (a directory: the collector reads Murmur's `app.db`, `stray.db`, `local.db` read only, as Oy itself does), `YO_HUB_ENV_FILE=ETC/oy.env`, `YO_HUB_UNIT=oy.service`, the status files below |
+| `oy-admin-status.service` | `oy status --json` every 3 s as the hub's user into `/run/oy-admin-status/status.json` (the Mesh card: the members by zone, up when reachable from this node; no round trips) and `version` (the footer) |
+
+What the page shows from an Oy node: accounts, devices, names, backups, groups and attestation from the mesh's synced
+tables; last seen per device as this node saw it; waiting envelopes, photos and reports as the copies this node holds
+(all of them on a mesh of one; two nodes hold each on a larger mesh); counts, support threads and diagnostics as this
+node's own (local tables, as Oy keeps them). Support, reserved names, diagnostics and the live strip go to Oy's
+`/v1/admin/*` routes as before.
+
+Back to the legacy hub's database (a rollback to yo-hub): `rm /etc/systemd/system/yo-admin*.service.d/oy.conf`,
+`systemctl daemon-reload`, `systemctl restart yo-admin`, `systemctl stop oy-admin-status`. The page's files work with
+either.
+
 ## status
 
 Per node: ping from here, reachable over SSH, hub healthy (HTTP), Raft role, lag, sync progress. Exit status 1

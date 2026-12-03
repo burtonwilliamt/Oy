@@ -322,6 +322,128 @@ def apps_plan(s: Settings, n: Node) -> list[Step]:
     return plan
 
 
+# --- admin: the admin page on a node, reading Oy -----------------------------------------------------------------
+
+ADMIN_SRC = Path(__file__).resolve().parents[2] / "server" / "admin"
+ADMIN_DIR = "/opt/yo/admin"
+# What the node runs (tests, docs and dev tools stay in the repo).
+ADMIN_FILES = ("admin.py", "users.py", "oy_status.py", "dashboard.html", "login.html", "app.css", "app.js", "icon.svg")
+ADMIN_UNITS = ("yo-admin.service", "yo-admin-users.service", "yo-admin-users.timer", "yo-admin-users.path")
+# The admin's secrets (login, session key, Cloudflare Access, YO_ADMIN_TOKEN): the operator's file, never written here.
+ADMIN_SECRETS = "/etc/yo/admin.env"
+STATUS_DIR = "/run/oy-admin-status"
+
+
+def admin_env(n: Node) -> str:
+    """The admin's settings for an Oy node (no secrets): read after ADMIN_SECRETS, so these win."""
+    return f"""# Written by oy-deploy admin: the admin page reads this Oy node. Secrets stay in {ADMIN_SECRETS}.
+YO_HUB_DB={n.data}/murmur
+YO_HUB_ENV_FILE={n.etc}/{ENV_FILE}
+YO_HUB_UNIT={SERVICE_UNIT}
+# The dev hub beside it stays a legacy Yo hub (its database: YO_HUB_DEV_DB in {ADMIN_SECRETS}, as before).
+YO_HUB_DEV_UNIT=yo-hub-dev.service
+YO_HUB_VERSION_FILE={STATUS_DIR}/version
+MESH_STATUS_FILE={STATUS_DIR}/status.json
+MESH_HISTORY_FILE={STATUS_DIR}/history.json
+"""
+
+
+def admin_dropins(n: Node) -> dict[str, str]:
+    """Drop-ins over the admin's units as they are in the repo: the page reads admin-oy.env; the collector reads the
+    Murmur files as the hub's user (a -shm it may create stays the hub's), with read access to the legacy dev hub's
+    database and the update checks' files as before."""
+    env = f"[Service]\nEnvironmentFile={n.etc}/admin-oy.env\n"
+    return {
+        "yo-admin.service": env,
+        "yo-admin-users.service": env + f"""User={n.run_as or "root"}
+AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE
+ReadWritePaths={n.data}/murmur
+""",
+    }
+
+
+def admin_status_unit(n: Node) -> str:
+    return f"""[Unit]
+Description=Oy's status for the admin page (oy-deploy admin)
+After={SERVICE_UNIT}
+
+[Service]
+User={n.run_as or "root"}
+ExecStart=/usr/bin/python3 -I {ADMIN_DIR}/oy_status.py {STATUS_DIR}
+Environment=OY_BIN={n.bin} OY_HUB_CONFIG={n.etc}/hub.toml
+RuntimeDirectory={STATUS_DIR.rsplit('/', 1)[1]}
+RuntimeDirectoryMode=0755
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def admin_plan(n: Node) -> list[Step]:
+    """The admin page on `n`, reading its Oy (Murmur data dir, `oy status`, the oy unit): the page's files into
+    /opt/yo/admin (the previous kept as admin.old), its units as in the repo with oy-deploy's drop-ins, the status
+    writer. Needs the operator's /etc/yo/admin.env on the node (refused without)."""
+    out = [Step("admin", "admin user, secrets present", n, f"""if [ ! -f {ADMIN_SECRETS} ]; then
+  echo {q('refused: ' + ADMIN_SECRETS + ' missing (the admin login, session key, Access and YO_ADMIN_TOKEN)')} >&2; exit 1
+fi
+id -u yo-admin >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin yo-admin
+if [ ! -d /run/yo-admin-request ] && ! grep -rqs yo-admin-request /etc/tmpfiles.d /usr/lib/tmpfiles.d; then
+  printf 'd /run/yo-admin-request 0750 yo-admin yo-admin -\\n' > /etc/tmpfiles.d/oy-admin.conf
+  systemd-tmpfiles --create /etc/tmpfiles.d/oy-admin.conf
+fi
+rm -rf {ADMIN_DIR}.new
+install -d -m 0755 {ADMIN_DIR}.new
+""")]
+    for f in ADMIN_FILES:
+        out.append(Step("admin", f"file {f}", n, f"install -m 0644 /dev/stdin {ADMIN_DIR}.new/{f}\n",
+                        stdin=("file", str(ADMIN_SRC / f))))
+    for u in ADMIN_UNITS:
+        out.append(Step("admin", f"unit {u}", n, put(f"/etc/systemd/system/{u}", "0644", "root"),
+                        stdin=("file", str(ADMIN_SRC / "systemd" / u))))
+    for u, text in admin_dropins(n).items():
+        out.append(Step("admin", f"drop-in {u}", n, put(f"/etc/systemd/system/{u}.d/oy.conf", "0644", "root"),
+                        stdin=("text", text)))
+    out.append(Step("admin", "unit oy-admin-status.service", n,
+                    put("/etc/systemd/system/oy-admin-status.service", "0644", "root"),
+                    stdin=("text", admin_status_unit(n))))
+    out.append(Step("admin", "admin-oy.env", n, put(f"{n.etc}/admin-oy.env", "0644", "root"),
+                    stdin=("text", admin_env(n))))
+    out.append(Step("admin", "swap in, start, check", n, f"""rm -rf {ADMIN_DIR}.old
+if [ -d {ADMIN_DIR} ]; then mv {ADMIN_DIR} {ADMIN_DIR}.old; fi
+mv {ADMIN_DIR}.new {ADMIN_DIR}
+systemctl daemon-reload
+systemctl enable -q yo-admin.service yo-admin-users.timer yo-admin-users.path oy-admin-status.service
+systemctl restart oy-admin-status.service yo-admin.service
+systemctl start yo-admin-users.timer yo-admin-users.path
+systemctl start yo-admin-users.service
+for i in $(seq 30); do [ -s {STATUS_DIR}/status.json ] && break; sleep 1; done
+systemctl is-active --quiet yo-admin.service || {{ journalctl -u yo-admin -n 20 --no-pager >&2; exit 1; }}
+[ -s {STATUS_DIR}/status.json ] || {{ journalctl -u oy-admin-status -n 20 --no-pager >&2; exit 1; }}
+python3 -I - <<'EOF'
+import json
+f = "/run/yo-admin/users.json"
+for env in ("{ADMIN_SECRETS}", "{n.etc}/admin-oy.env"):  # the collector's ADMIN_USERS_FILE, the only line used
+    for line in open(env):
+        if line.startswith("ADMIN_USERS_FILE="):
+            f = line.split("=", 1)[1].strip().strip('"')
+d = json.load(open(f))
+live = d.get("live") or {{}}
+print("users.json:", "accounts", live.get("total"), "devices", live.get("devices"), "waiting", live.get("messages"),
+      "errors", sorted((live.get("errors") or {{}}).keys()) or "none", "| live error:", live.get("error"))
+print("mesh:", open("{STATUS_DIR}/status.json").read()[:300])
+EOF
+"""))
+    return out
+
+
 # --- update: one node at a time ----------------------------------------------------------------------------------
 
 def upgrade_check(n: Node) -> Step:

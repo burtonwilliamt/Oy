@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""An Oy node's status for the admin page, in the files the page has read since yo-mesh (MESH_STATUS_FILE,
+YO_HUB_VERSION_FILE): the hub's `oy status --json` every few seconds, as the hub's own user (its admin socket
+answers only that user). Python's standard library only. Unit: oy-admin-status.service (oy-deploy admin).
+
+The Mesh card shows this node and the mesh's other members, each line up when the member is reachable from here
+(Murmur's own liveness: no round trips are measured, so the lines carry none). Members are named by their zone
+(fsn1, nbg1, ...), the card's short labels; a zone with more than one member names them zone/id.
+
+  oy_status.py OUT_DIR       writes OUT_DIR/status.json and OUT_DIR/version, until stopped
+  oy_status.py --once DIR    one round, for a check by hand
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+OY = os.environ.get("OY_BIN", "/opt/yo/oy")
+CONFIG = os.environ.get("OY_HUB_CONFIG", "/etc/oy/hub.toml")
+EVERY = float(os.environ.get("OY_STATUS_EVERY", "3"))
+VERSION = re.compile(r"oy (\S+) \(oy (\S+)\) murmur (\S+)")
+
+
+def write(path: str, data: str) -> None:
+    tmp = path + ".new"
+    with open(tmp, "w") as f:
+        f.write(data)
+    os.chmod(tmp, 0o644)  # node names and zones only: the admin page's user reads them
+    os.replace(tmp, path)
+
+
+def version() -> str | None:
+    """"REV (oy VERSION, murmur REV)": the admin's footer shows the first word, as it did for the legacy hub."""
+    try:
+        out = subprocess.run([OY, "--version"], capture_output=True, text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = VERSION.search(out)
+    return f"{m[2]} (oy {m[1]}, murmur {m[3]})" if m else out or None
+
+
+def names(members: list) -> dict:
+    """Member id -> the card's name: its zone, or zone/id where a zone has more than one member."""
+    zones = {}
+    for m in members:
+        zones.setdefault(m.get("zone") or m.get("id"), []).append(m.get("id"))
+    return {m.get("id"): (m.get("zone") or m.get("id")) if len(zones[m.get("zone") or m.get("id")]) == 1
+            else f"{m.get('zone')}/{m.get('id')}" for m in members}
+
+
+def mesh(status: dict, now_ms: int, last_ok: dict, rev: str | None) -> dict:
+    """The yo-mesh status format the page reads: {node, at_ms, version, peers: {name: {online, rtt_ms, last_ok_ms,
+    error}}}, plus the hub's own role and lag."""
+    members = status.get("members") or []
+    me = status.get("id")
+    if not any(m.get("id") == me for m in members):
+        members = members + [{"id": me, "zone": status.get("zone") or me}]
+    label = names(members)
+    peers = {}
+    for m in members:
+        if m.get("id") == me:
+            continue
+        online = bool(m.get("reachable")) and not m.get("retired")
+        if online:
+            last_ok[m["id"]] = now_ms
+        error = None if online else "retired" if m.get("retired") else "not reachable from here"
+        peers[label[m["id"]]] = {"online": online, "rtt_ms": None, "last_ok_ms": last_ok.get(m["id"]), "error": error,
+                                 "id": m["id"], "zone": m.get("zone")}
+    return {"node": label[me], "at_ms": now_ms, "version": rev, "peers": peers,
+            "id": me, "role": status.get("role"), "lag": status.get("lag")}
+
+
+def once(out_dir: str, last_ok: dict, rev: str | None) -> bool:
+    status, why = None, ""
+    try:
+        run = subprocess.run([OY, "status", "--json", "--config", CONFIG], capture_output=True, text=True, timeout=15)
+        why = run.stderr.strip()[:200]
+        status = json.loads(run.stdout) if run.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        why = str(e)[:200]
+    if not isinstance(status, dict) or not status.get("id"):
+        # No answer: the file is left as it was, and the page turns the card red once it is 10 s old.
+        print(f"oy-admin-status: no status from {OY}: {why}", file=sys.stderr, flush=True)
+        return False
+    write(os.path.join(out_dir, "status.json"), json.dumps(mesh(status, int(time.time() * 1000), last_ok, rev)))
+    return True
+
+
+def main(argv: list) -> int:
+    loop = not (argv and argv[0] == "--once")
+    args = argv[1:] if not loop else argv
+    if len(args) != 1:
+        print(__doc__, file=sys.stderr)
+        return 2
+    out_dir = args[0]
+    rev = version()
+    if rev:
+        write(os.path.join(out_dir, "version"), rev + "\n")
+    last_ok = {}
+    if not loop:
+        return 0 if once(out_dir, last_ok, rev) else 1
+    while True:
+        started = time.monotonic()
+        once(out_dir, last_ok, rev)
+        time.sleep(max(0.5, EVERY - (time.monotonic() - started)))
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

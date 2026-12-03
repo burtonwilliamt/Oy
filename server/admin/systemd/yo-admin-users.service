@@ -22,7 +22,8 @@ SystemCallFilter=~@privileged @resources
 CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=/var/lib/private/yo /var/lib/private/yo-dev
+# The legacy hubs' databases where there are any (an Oy node: oy-deploy admin's drop-in adds its Murmur data dir).
+ReadWritePaths=-/var/lib/private/yo -/var/lib/private/yo-dev
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

@@ -1,0 +1,99 @@
+import os
+import re
+import sqlite3
+import tempfile
+import unittest
+
+import users
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SRC = os.path.join(HERE, "..", "src", "db")
+TABLES = os.path.join(HERE, "..", "murmur.toml")
+
+
+def stray_schemas() -> str:
+    """The stray tables' SQL from the repo's murmur.toml (Oy's own table list)."""
+    text = open(TABLES).read()
+    return "\n".join(m for m in re.findall(r'schema = """(.*?)"""', text, re.S))
+
+
+def oy_node(path):
+    """An Oy node's three files as Murmur keeps them, with Oy's schema and a few rows: two accounts (one a bot), a
+    device each, one seen later on this node (device_activity), an envelope, a photo, a report made twice."""
+    app = sqlite3.connect(os.path.join(path, "app.db"))
+    app.executescript(open(os.path.join(SRC, "synced.sql")).read())
+    a, b = bytes(16), b"\x01" * 16
+    app.executemany("INSERT INTO account(id, account_key, created_at, bot) VALUES(?,?,?,?)",
+                    [(a, b"ka", 1000, 0), (b, b"kb", 2000, 1)])
+    app.executemany("INSERT INTO account_name(kind, value, user_id, spelling) VALUES(2,?,?,?)",
+                    [(b"anna", a, "Anna"), (b"botty", b, "Botty")])
+    app.executemany("INSERT INTO account_device(id, user_id, home_node, device_key, auth_key, push_platform, push_token,"
+                    " created_at, last_seen_at, app) VALUES(?,?,'hub-1',?,x'00',1,x'01',?,?,?)",
+                    [(b"\x0a" * 16, a, b"da", 1000, 3600000, "ios/202612010000"),
+                     (b"\x0b" * 16, b, b"db", 2000, 3600000, "cli/1")])
+    app.execute("INSERT INTO name_reserved(skeleton, spelling, created_at) VALUES('boss', 'Boss', 5)")
+    app.commit()
+    app.close()
+    stray = sqlite3.connect(os.path.join(path, "stray.db"))
+    stray.executescript(stray_schemas())
+    stray.execute("INSERT INTO message VALUES('1', 'hub-1', 'hub-1', ?, 4000, 'QUJD')", ((b"\x0a" * 16).hex(),))
+    stray.execute("INSERT INTO message_blob VALUES('p1', 'hub-1', 'hub-1', ?, 2, 500, 4000)", (a.hex(),))
+    for at, reason in ((10, 1), (20, 2)):
+        stray.execute("INSERT INTO support_report VALUES(?, ?, ?, ?, ?)",
+                      (f"{a.hex()}/ff/{at}/{reason}", "ff" * 16, a.hex(), reason, at))
+    stray.commit()
+    stray.close()
+    local = sqlite3.connect(":memory:")
+    local.execute("ATTACH DATABASE ? AS local", (os.path.join(path, "local.db"),))
+    # Oy's local tables (its indexes on Murmur's own stray tables left out: no Murmur here).
+    local.executescript("\n".join(line for line in open(os.path.join(SRC, "local.sql"))
+                                  if not line.startswith("CREATE INDEX IF NOT EXISTS stray.")))
+    local.execute("INSERT INTO local.device_activity VALUES(?, 7200000, 'ios/202612020000', '1.0', NULL)", (b"\x0a" * 16,))
+    local.execute("INSERT INTO local.support(install, from_team, text, created_at) VALUES(?, 0, 'help', 50)", (b"\x05" * 16,))
+    local.commit()
+    local.close()
+
+
+class MurmurTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        oy_node(self.dir.name)
+
+    def test_a_data_dir_reads_as_a_hub(self):
+        out = users.hub("live", self.dir.name)
+        self.assertEqual(out["errors"], {})
+        self.assertEqual((out["total"], out["devices"], out["messages"], out["reserved"]), (2, 2, 1, 1))
+        self.assertEqual(tuple(out["blobs"]), (1, 500))
+        anna = next(u for u in out["users"] if u["name"] == "Anna")
+        # This node's activity over the synced row: last seen and the app it named since.
+        self.assertEqual((anna["last_seen"], anna["app"], anna["queued"]), (7200000, "ios/202612020000", 1))
+        # A pair reported twice is one report (its latest), as in the legacy table; a bot's left out.
+        self.assertEqual(len(out["reports"]), 1)
+        self.assertEqual(out["reports"][0]["reason"], "abuse")
+        self.assertEqual(out["reports"][0]["reported_name"], "Anna")
+        self.assertEqual(len(out["support_last"]), 1)
+        self.assertGreater(out["size"], 0)
+
+    def test_the_database_widget_shows_oy_tables_not_murmurs(self):
+        names = [t["name"] for t in users.hub("live", self.dir.name)["tables"]]
+        self.assertIn("account", names)
+        self.assertIn("support", names)
+        self.assertIn("message", names)
+        self.assertFalse([n for n in names if n.startswith("__") or n in users.MURMUR_INTERNAL])
+        message = next(t for t in users.hub("live", self.dir.name)["tables"] if t["name"] == "message")
+        self.assertEqual(message["rows"][0][message["columns"].index("envelope")], "<4 chars>")
+
+    def test_reading_writes_nothing(self):
+        before = sorted(os.listdir(self.dir.name))
+        users.hub("live", self.dir.name)
+        self.assertEqual(sorted(os.listdir(self.dir.name)), before)
+
+    def test_not_a_data_dir(self):
+        os.remove(os.path.join(self.dir.name, "local.db"))
+        with self.assertRaises(OSError):
+            users.hub("live", self.dir.name)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """What the hubs know about their users, for the admin page: read-only from both databases, every 30 s (a systemd
-timer, as root: the databases belong to the hubs' throwaway users). Writes ADMIN_USERS_FILE, which the admin
-page serves after its login. Python's standard library only.
+timer, as root: the databases belong to the hubs' throwaway users; on an Oy node as the hub's user, see murmur_db).
+A hub's database is a legacy hub's SQLite file or an Oy node's Murmur data dir. Writes ADMIN_USERS_FILE, which the
+admin page serves after its login. Python's standard library only.
 
 Per user: the name (as the hub keeps it, its skeleton), the user id, when it signed up, when one of its devices was
 last seen (to the day: the hub writes it once a day, spec 4.2), its devices, whether they get pushes, whether the
@@ -21,6 +22,7 @@ import re
 import glob
 import datetime
 
+# A hub's database: a legacy hub's SQLite file, or an Oy node's Murmur data dir (a directory: see murmur_db).
 HUBS = {"live": os.environ.get("YO_HUB_DB", "./hub.sqlite"),
         "dev": os.environ.get("YO_HUB_DEV_DB", "./hub-dev.sqlite")}
 OUT = os.environ.get("ADMIN_USERS_FILE", "./users.json")
@@ -71,24 +73,43 @@ def text(v):
 TABLE_ROWS = 2500  # per table in the Database widget: shown whole, the page scrolls (no box of its own)
 
 
-def cell_value(v):
-    """A value for the table view: short blobs as hex, long ones (ciphertexts, keys) by their length only."""
+def cell_value(v, column=None):
+    """A value for the table view: short blobs as hex, long ones (ciphertexts, keys) by their length only; an Oy
+    node's envelopes (base64 text in Murmur's stray table) by their length too."""
     if isinstance(v, bytes):
         return v.hex() if len(v) <= 32 else f"<{len(v)} bytes>"
+    if column == "envelope" and isinstance(v, str):
+        return f"<{len(v)} chars>"
     return v
+
+
+# Murmur's own tables in an Oy node's files (its bookkeeping, never Oy's data): left out of the Database widget.
+MURMUR_INTERNAL = ("records", "spread", "marks", "blob_disk", "blob_usage", "blob_day", "blob_limits", "blob_exempt")
+
+
+def table_names(db) -> list:
+    """[(schema, name)] of every table of the hub: a legacy hub's main database, an Oy node's three files."""
+    rows = db.execute("SELECT schema, name FROM pragma_table_list WHERE type = 'table' AND schema != 'temp'"
+                      " AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '\\_\\_%' ESCAPE '\\'"
+                      " AND name NOT IN ('todos', 'settings', 'feedback') ORDER BY name, schema").fetchall()
+    if any(schema != "main" for schema, _ in rows):
+        rows = [(s, n) for s, n in rows if n not in MURMUR_INTERNAL]
+    return rows
 
 
 def tables(db) -> list:
     out = []
-    names = [r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('todos', 'settings', 'feedback') ORDER BY name")]
-    for name in names:
-        q = '"' + name.replace('"', '""') + '"'
+    names = table_names(db)
+    bare = {n for _, n in names}
+    for schema, name in names:
+        q = '"' + schema.replace('"', '""') + '"."' + name.replace('"', '""') + '"'
         # The Errors tab: each crash or error group with its distinct installs (kept 90 days by the hub).
-        extra = (", (SELECT count(DISTINCT install) FROM diag_install i WHERE i.diagnostic_id = diag.id) AS installs"
-                 if name == "diag" and "diag_install" in names else "")
+        extra = (f", (SELECT count(DISTINCT install) FROM diag_install i WHERE i.diagnostic_id = {q}.id) AS installs"
+                 if name == "diag" and "diag_install" in bare else "")
         cur = db.execute(f"SELECT *{extra} FROM {q} LIMIT ?", (TABLE_ROWS,))
-        out.append({"name": name, "columns": [c[0] for c in cur.description],
-                    "rows": [[cell_value(v) for v in row] for row in cur],
+        columns = [c[0] for c in cur.description]
+        out.append({"name": name, "columns": columns,
+                    "rows": [[cell_value(v, c) for v, c in zip(row, columns)] for row in cur],
                     "count": db.execute(f"SELECT count(*) FROM {q}").fetchone()[0]})
     return out
 
@@ -234,7 +255,68 @@ def attested_days(db, midnight):
 
 
 def has_table(db, table: str) -> bool:
-    return db.execute("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()[0] > 0
+    """A table (or the view standing in for it) by that name in any of the hub's databases."""
+    return db.execute("SELECT count(*) FROM pragma_table_list WHERE type IN ('table', 'view') AND name = ?",
+                      (table,)).fetchone()[0] > 0
+
+
+# --- An Oy node (a Murmur data dir) -----------------------------------------------------------------------------------
+# Oy keeps its tables in Murmur's data dir, in three SQLite files (Murmur's `attached`, under the same names): the
+# mesh's synced tables (app.db: accounts, devices, names, backups, groups, attestation), the stray ones this node holds
+# a copy of (stray.db: waiting envelopes, photos, reports; ids as hex text) and its own local ones (local.db: counts,
+# support threads, diagnostics, this node's device activity). Read only, as the hub's own user (yo-admin-users's
+# drop-in from oy-deploy): a -shm the reader may create stays the hub's. Temporary views give the legacy names the
+# queries above use, the same way Oy itself reads (server/src/db.rs, Db::configured).
+MURMUR_FILES = (("synchronized", "app.db"), ("stray", "stray.db"), ("local", "local.db"))
+# Each view: the table it needs (schema, name) and its SQL. A view whose table the node does not have yet is left out
+# (the part reading it then says so in "errors", as for a legacy hub without a table).
+MURMUR_VIEWS = {
+    # This node's last seen, app and version over the synced row's (Oy's own view of the table).
+    "account_device": (("local", "device_activity"), """SELECT d.id, d.user_id, d.home_node, d.device_key, d.auth_key,
+        d.push_platform, d.push_token, d.created_at, coalesce(a.last_seen_at, d.last_seen_at) AS last_seen_at,
+        coalesce(a.app, d.app) AS app, d.registration_id, d.number, d.prekey_max,
+        CASE WHEN a.app IS NULL THEN d.version ELSE a.version END AS version, coalesce(a.ohttp_at, d.ohttp_at) AS ohttp_at
+        FROM synchronized.account_device d LEFT JOIN local.device_activity a ON a.id = d.id"""),
+    # The envelopes this node holds (each is held by two nodes of a mesh; all of them on a mesh of one).
+    "message": (("stray", "message"), "SELECT id, unhex(device) AS device_id, received_at FROM stray.message"),
+    "message_blob": (("stray", "message_blob"), "SELECT id, user_id, size, created_at FROM stray.message_blob"),
+    # A report is kept per (pair, time, reason): the pair's latest, as the legacy table kept it.
+    "support_report": (("stray", "support_report"), """SELECT unhex(reporter) AS reporter, unhex(reported_id) AS reported_id,
+        reason, max(created_at) AS created_at FROM stray.support_report GROUP BY reporter, reported_id"""),
+}
+
+
+def is_murmur(path: str) -> bool:
+    return os.path.isdir(path)
+
+
+def murmur_db(path: str):
+    """A read-only connection to an Oy node's data dir, its three files attached by Murmur's names."""
+    from urllib.parse import quote
+    for _, file in MURMUR_FILES:
+        if not os.path.isfile(os.path.join(path, file)):
+            raise OSError(f"{os.path.join(path, file)}: no such file (not an Oy node's Murmur data dir?)")
+    db = sqlite3.connect("file::memory:", uri=True, timeout=5)
+    for name, file in MURMUR_FILES:
+        db.execute(f"ATTACH DATABASE ? AS {name}", ("file:" + quote(os.path.join(path, file)) + "?mode=ro",))
+    for view, ((schema, table), sql) in MURMUR_VIEWS.items():
+        if db.execute(f"SELECT count(*) FROM {schema}.sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()[0]:
+            db.execute(f"CREATE TEMP VIEW {view} AS {sql}")
+    return db
+
+
+def db_size(path: str) -> int:
+    """The hub's database on disk: the file, or an Oy node's three files with their write-ahead logs."""
+    if not is_murmur(path):
+        return os.path.getsize(path)
+    total = 0
+    for _, file in MURMUR_FILES:
+        for suffix in ("", "-wal"):
+            try:
+                total += os.path.getsize(os.path.join(path, file + suffix))
+            except FileNotFoundError:
+                pass
+    return total
 
 
 def push_backlog() -> int:
@@ -648,7 +730,7 @@ def levels(db, now: int, messages=None, blobs=None) -> dict:
 def hub(name: str, path: str) -> dict:
     """Each part on its own: one that fails (a table or column the hub's schema no longer has) comes out as None (or
     empty) with its error in "errors", the others still show."""
-    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+    db = murmur_db(path) if is_murmur(path) else sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
     errors = {}
 
     def part(key, fn, empty=None):
@@ -829,7 +911,7 @@ def hub(name: str, path: str) -> dict:
                 "SELECT app, max(version) FROM account_device WHERE app IS NOT NULL AND version IS NOT NULL GROUP BY app")
                 .fetchall()) if has_app and one("SELECT count(*) FROM pragma_table_info('account_device') WHERE name = 'version'")
                 else {}, {}),
-            "size": part("size", lambda: os.path.getsize(path)),
+            "size": part("size", lambda: db_size(path)),
         }
         # The hub's hourly levels as the page's histories (see levels); a hub without the table has none.
         out.update(part("levels", lambda: levels(db, now, out["messages"], out["blobs"]), {}))
