@@ -1,0 +1,18 @@
+[package]
+name = "oy-cli"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "The reference client: the smallest app on Oy (app id demo) on oy-client, for trying a server and for tests."
+
+[[bin]]
+name = "oy-client"
+path = "src/main.rs"
+
+[dependencies]
+oy-client = { path = "../client" }
+oyip = { path = "../protocol" }
+reqwest = { workspace = true, features = ["blocking"] }
+serde_json = { workspace = true }
+getrandom = { workspace = true }

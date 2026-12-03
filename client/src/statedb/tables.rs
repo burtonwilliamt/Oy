@@ -282,9 +282,9 @@ mod tests {
     type Message<X = C> = crate::Message<X>;
     #[allow(unused_imports)]
     use crate::demo::Demo;
+    use crate::state::{Contact, Outgoing, Slot};
     #[allow(unused_imports)]
     use oyip::seal::control::Control;
-    use crate::state::{Contact, Outgoing, Slot};
     use serde_json::json;
 
     #[test]

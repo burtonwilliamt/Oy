@@ -5,9 +5,9 @@
 //! A failing OHTTP path never falls back to direct requests, and a wrapped request is never sent twice by itself.
 
 use crate::net::{Response, Transport};
+use oyip::net::{api, limits};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use oyip::net::{api, limits};
 
 /// The OHTTP key configs apps pin, per hub (`yo-hub ohttp public`): the one in use first, then the spare.
 /// The hub holds the private key in use (key id 1); the spare (key id 2) stays offline until a rotation.

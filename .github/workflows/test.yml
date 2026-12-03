@@ -33,6 +33,8 @@ jobs:
       - name: Nothing in Oy depends on Yo
         run: tests/no-yo.sh
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: The client core's Swift and Kotlin surface (feature ffi)
+        run: cargo clippy -p oy-client --features ffi --locked -- -D warnings
       - run: cargo test --workspace --locked
 
   python:

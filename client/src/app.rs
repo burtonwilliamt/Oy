@@ -10,7 +10,16 @@ use oyip::seal::media::Media;
 /// among its values (`from_control` / `control`). Its serde form is what the core saves (events not yet handed out):
 /// an app keeps it stable.
 pub trait AppContent:
-    Clone + Default + std::fmt::Debug + PartialEq + Eq + serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 'static
+    Clone
+    + Default
+    + std::fmt::Debug
+    + PartialEq
+    + Eq
+    + serde::Serialize
+    + serde::de::DeserializeOwned
+    + Send
+    + Sync
+    + 'static
 {
     /// The control message it is, if it is one.
     fn control(&self) -> Option<Control>;

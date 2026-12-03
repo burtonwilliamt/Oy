@@ -3,13 +3,13 @@
 //! one revision on (of two at once, the loser is made again on the winner). A Yo goes to each member over the
 //! sessions, endorsed where the sender lacks a member's profile key, and names the revision so a member behind fetches.
 
-use crate::AppContent;
 use crate::state::{hex, unhex, Group};
+use crate::AppContent;
 use crate::{expect, refused, retryable, shown, user_bytes, Client, Error, Event, Message, Result};
-use oyip::seal::control::Control;
 use libsignal_protocol::{Aci, Pni};
 use oyip::net::api::{self, status, GroupAction, GroupAnswer, NewMember};
 use oyip::net::limits::MAX_BLOB_FETCHES;
+use oyip::seal::control::Control;
 use oyip::seal::control::{GroupKey, GroupTag, MAX_GROUP, MAX_NAME_LEN};
 use oyip::{decode, encode};
 use zkgroup::auth::{AuthCredentialWithPni, AuthCredentialWithPniZkc, AuthCredentialWithPniZkcResponse};
@@ -937,9 +937,7 @@ impl<C: AppContent> Client<C> {
                     contact.sent.push_back(message.clone());
                     contact.sent_devices.insert(sent_at_ms, Vec::new());
                     while contact.sent.len() > crate::KEPT_FOR_RESEND {
-                        if let Some(old) =
-                            contact.sent.pop_front().and_then(|m| Message::<C>::decode(&m).ok())
-                        {
+                        if let Some(old) = contact.sent.pop_front().and_then(|m| Message::<C>::decode(&m).ok()) {
                             contact.sent_devices.remove(&old.sent_at_ms);
                         }
                     }

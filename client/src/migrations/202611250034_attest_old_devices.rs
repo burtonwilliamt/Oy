@@ -2,8 +2,8 @@
 //! registration. Remove once the admin shows no device of a build before attestation; then a device registered
 //! before it is never asked again.
 
-use crate::AppContent;
 use crate::state::State;
+use crate::AppContent;
 
 /// A device from before attestation, not attested yet: ask it (once it succeeds, `attested` ends it for good).
 pub fn due<C: AppContent>(state: &State<C>) -> bool {

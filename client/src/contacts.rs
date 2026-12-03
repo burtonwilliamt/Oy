@@ -72,7 +72,12 @@ impl<C: AppContent> Client<C> {
     /// Sets the local profile name.
     pub fn set_name(&mut self, name: &str) -> Result<Vec<Event<C>>> {
         let result = (|| {
-            Message { sent_at_ms: 0, group: None, content: C::from_control(oyip::seal::control::Control::Profile { name: name.to_owned() }) }.encode()?;
+            Message {
+                sent_at_ms: 0,
+                group: None,
+                content: C::from_control(oyip::seal::control::Control::Profile { name: name.to_owned() }),
+            }
+            .encode()?;
             self.state.name = Some(name.to_owned());
             self.deliver()
         })();

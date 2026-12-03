@@ -17,8 +17,9 @@ configuration only, never by code. What an app's messages mean lives on its devi
 | [`protocol/`](protocol) | OyIP v1 ([SPEC.md](protocol/SPEC.md)), the crate `oyip`: what clients and the server exchange (`net/`) and what only devices read, end to end (`seal/`). Verifies, never signs; no I/O |
 | [`server/`](server) | the crate `oy-hub`, binary `oy`: mailboxes, prekeys, sender certificates, groups (zkgroup), blobs, push; its tables in Murmur. With its admin dashboard (`server/admin/`) and systemd units (`server/systemd/`) |
 | [`deploy/`](deploy) | `oy-deploy`: provisions, joins, updates and watches servers over SSH |
-| [`client/`](client) | the client core every app links (transport, accounts, sessions, groups, inbox, media, store, Swift and Kotlin bindings): moving here from Yo |
-| [`tests/`](tests) | tests across server and clients |
+| [`client/`](client) | the crate `oy-client`: the client core every app links (transport, accounts, sessions, groups, inbox, media, store), generic over the app's content (`AppContent`); Swift and Kotlin bindings with feature `ffi` (UniFFI namespace `oy`) |
+| [`cli/`](cli) | the reference app, binary `oy-client`, app id `demo`: the smallest client on oy-client, for trying a server |
+| [`tests/`](tests) | the crate `oy-tests`: oy-client against oy-hub over HTTP (two apps on one hub); `no-yo.sh` |
 
 ## Apps
 
@@ -35,6 +36,7 @@ mesh. See [SPEC.md §4.4](protocol/SPEC.md#44-apps).
 ```sh
 cargo test --workspace --locked          # protoc must be installed (libsignal and Murmur build protobufs)
 cargo run -p oy-hub --bin oy -- --version
+cargo run -p oy-cli --bin oy-client -- --hub http://127.0.0.1:8080 register ALICEALICE   # the demo app
 (cd deploy && uv run --with pytest --with textual pytest)
 (cd server/admin && python3 -m unittest discover -p 'test_*.py')
 ```
@@ -60,7 +62,8 @@ joins again: a lost or removed server comes back with a new key and an empty dat
 ## History
 
 The code came from [YoAgain/yo](https://github.com/YoAgain/yo) with its history (tag `import/yo-2e56caf`);
-[docs/yo-commit-map.txt](docs/yo-commit-map.txt) maps its commits to the ones here.
+[docs/yo-commit-map.txt](docs/yo-commit-map.txt) maps its commits to the ones here. The client core followed from
+Yo's `app/core` (merge of `client/`); [docs/yo-client-commit-map.txt](docs/yo-client-commit-map.txt) maps those.
 
 ## License
 

@@ -1,0 +1,15 @@
+[package]
+name = "oy-tests"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Oy end to end: oy-client against oy-hub over HTTP, with the demo app's content and two apps on one hub."
+
+[dev-dependencies]
+oy-client = { path = "../client", features = ["test-support"] }
+oy-hub = { path = "../server" }
+oyip = { path = "../protocol" }
+tokio = { workspace = true }
+reqwest = { workspace = true, features = ["blocking"] }
+zkgroup = { workspace = true }

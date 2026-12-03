@@ -3,8 +3,8 @@
 pub(crate) mod cipher;
 mod tables;
 
-use crate::AppContent;
 use crate::error::{Error, Result};
+use crate::AppContent;
 use crate::Store;
 pub use cipher::Report;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};

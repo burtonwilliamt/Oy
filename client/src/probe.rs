@@ -56,7 +56,9 @@ impl<C: AppContent> Client<C> {
                 || !decode::<Plain>(&item.plain)
                     .ok()
                     .and_then(|plain| Message::<C>::decode(plain.content.as_slice()).ok())
-                    .is_some_and(|message| message.content.control() == Some(oyip::seal::control::Control::Probe(ticket)))
+                    .is_some_and(|message| {
+                        message.content.control() == Some(oyip::seal::control::Control::Probe(ticket))
+                    })
         });
         self.persist()?;
         delivered?;

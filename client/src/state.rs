@@ -1,8 +1,8 @@
 //! What a device keeps (spec 3): its keys, contacts, the outbox and the session store (written to `statedb`).
 
-use crate::AppContent;
 use crate::error::{Error, Result};
 use crate::identity::Key;
+use crate::AppContent;
 use serde::{Deserialize, Serialize};
 
 /// Bytes in the stored JSON as base64url text, not as an array of numbers (a third of the size).
@@ -45,9 +45,9 @@ mod compact {
         }
     }
 }
+use oyip::DeviceId;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use tls_codec::{TlsDeserializeBytes, TlsSerialize, TlsSize, VLBytes};
-use oyip::DeviceId;
 use zeroize::Zeroize;
 
 /// The old blob's versions: 2 holds libsignal's keys, 1 Ed25519 ones.

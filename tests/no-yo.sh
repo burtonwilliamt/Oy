@@ -18,7 +18,7 @@ for p in m["packages"]:
 ' <<<"$meta")
 if [ -n "$bad" ]; then echo "$bad"; fail=1; fi
 if grep -rnE '\b(yo_core|yo-core|yo_ui|yo-ui|yo_bindings|yo-bindings|yo_cli|yo-cli)\b' \
-    --include='*.rs' --include='*.toml' --include='*.py' protocol server deploy client tests 2>/dev/null; then
+    --include='*.rs' --include='*.toml' --include='*.py' protocol server deploy client cli tests 2>/dev/null; then
   echo "a Yo crate is named above"; fail=1
 fi
 [ $fail = 0 ] && echo "no-yo: nothing in Oy depends on Yo"

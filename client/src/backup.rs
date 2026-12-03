@@ -2,15 +2,15 @@
 //! entropy pool), the app's data sealed under K, the recovery key's locator, and each door's auth key, which signs
 //! the fetch. CryptoKit-compatible: HKDF-SHA256 without salt, ChaCha20-Poly1305 as nonce || ciphertext || tag.
 
-use crate::AppContent;
 use crate::error::{Error, Result};
 use crate::identity::Key;
+use crate::AppContent;
 use crate::{Client, Transport};
-use std::sync::atomic::{AtomicU64, Ordering};
 use oyip::net::api::{self, status, Backup, LOCATOR_LEN};
 use oyip::net::hubsig;
 use oyip::seal::backup;
 pub use oyip::seal::backup::{locator, open, parse_recovery_key, AccountEntropyPool, Door, Opened, PasskeyDoor};
+use std::sync::atomic::{AtomicU64, Ordering};
 use zeroize::Zeroizing;
 
 /// A new recovery key: 64 characters, a–z and 0–9 (libsignal's `AccountEntropyPool::generate`).

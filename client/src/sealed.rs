@@ -184,9 +184,9 @@ mod tests {
     type Message<X = C> = crate::Message<X>;
     #[allow(unused_imports)]
     use crate::demo::Demo;
+    use libsignal_protocol::{KeyPair, ServerCertificate};
     #[allow(unused_imports)]
     use oyip::seal::control::Control;
-    use libsignal_protocol::{KeyPair, ServerCertificate};
 
     #[test]
     fn every_size_is_one_bucket_and_opens_only_for_its_account() {

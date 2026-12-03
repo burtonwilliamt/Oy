@@ -78,12 +78,7 @@ impl<C: AppContent> Client<C> {
     }
 
     /// Whether this blob went to the user already in the same conversation (1:1 or that group), among the last kept.
-    pub(crate) fn sent_media(
-        &self,
-        user: &str,
-        id: &[u8; 16],
-        group: Option<&oyip::seal::control::GroupKey>,
-    ) -> bool {
+    pub(crate) fn sent_media(&self, user: &str, id: &[u8; 16], group: Option<&oyip::seal::control::GroupKey>) -> bool {
         self.state.contacts.get(user).is_some_and(|c| {
             c.sent.iter().any(|plaintext| {
                 Message::<C>::decode(plaintext).is_ok_and(|m| {

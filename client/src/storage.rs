@@ -4,8 +4,8 @@
 //! Every field carries the time it was set; versions merge field by field, the later winning, friends as the union.
 //! The hub takes a write only on top of its current version, so the loser fetches, merges and writes again.
 
-use crate::AppContent;
 use crate::error::{Error, Result};
+use crate::AppContent;
 use crate::Client;
 use oyip::net::api::{self, status};
 use oyip::seal::storage::{self, decode_key};

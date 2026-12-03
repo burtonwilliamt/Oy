@@ -139,7 +139,11 @@ fn sixteen_devices_get_a_payload_each_and_every_device_can_answer() {
 
     let (misdirected, _) = sender.encrypt_for(&user, &plaintext(Some([5; 16]), Demo::Ping), false, &[]).unwrap();
     assert_eq!(receive(&mut peers[0], &misdirected[0].payload), Err(Error::Protocol("a copy for another")));
-    let seen = Demo::Control(Control::Sync(SyncMessage::Read(vec![Read { user: Some([7; 16]), group: None, through_sent_at: 90 }])));
+    let seen = Demo::Control(Control::Sync(SyncMessage::Read(vec![Read {
+        user: Some([7; 16]),
+        group: None,
+        through_sent_at: 90,
+    }])));
     let (contact_seen, _) = sender.encrypt_for(&user, &plaintext(None, seen), false, &[]).unwrap();
     receive(&mut peers[0], &contact_seen[0].payload).unwrap();
     assert!(peers[0].state.seen_through.is_empty());
@@ -264,8 +268,9 @@ fn a_later_sibling_is_announced_and_served_a_dropped_one_never() {
     b.take_devices(&user, b.my_account_key(), &[rostered(&a), rostered(&b)], None).unwrap();
     assert!(b.state.siblings_retired.is_empty() && b.state.events.is_empty());
     b.take_bundles(&user, a.my_account_key(), &[bundle(&mut a)]).unwrap();
-    let (payloads, _) =
-        b.encrypt_for(&user, &plaintext(None, Demo::Control(Control::Sync(SyncMessage::StorageChanged))), false, &[]).unwrap();
+    let (payloads, _) = b
+        .encrypt_for(&user, &plaintext(None, Demo::Control(Control::Sync(SyncMessage::StorageChanged))), false, &[])
+        .unwrap();
     receive(&mut a, for_device(&payloads, 1)).unwrap();
     assert!(!a.state.storage_fetched, "the storage is read after the batch, not in it");
 

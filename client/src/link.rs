@@ -2,8 +2,8 @@
 //! and waits (`wait`); the old device reads it (`offer`), and only after the owner's tap (the app's) seals the account
 //! to it (`Client::link_approve`). The new device then registers with the bundle's account secret as an added device
 //! (`Client::register_username` with it, `legacy_storage_key` from `Linked::legacy_storage_key`) and loads the storage.
-use crate::AppContent;
 use crate::error::{Error, Result};
+use crate::AppContent;
 use crate::{Client, Transport};
 use hpke::{Deserializable, OpModeR, OpModeS, Serializable};
 use oyip::net::api::{self, status};

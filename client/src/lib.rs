@@ -9,12 +9,12 @@ uniffi::setup_scaffolding!("oy");
 
 mod aead;
 pub mod app;
-pub mod demo;
 pub mod backup;
 #[cfg(feature = "ffi")]
 pub mod bindings;
 pub mod connect;
 mod contacts;
+pub mod demo;
 #[cfg(test)]
 mod device_tests;
 pub mod error;
@@ -47,15 +47,15 @@ pub mod timing;
 #[cfg(any(test, feature = "test-support"))]
 pub use testing::{Memory, Saved};
 
+pub use app::{AppContent, Message};
 pub use error::{Error, Result};
+/// The account's item in the synced keychain (`keychain::Item`), by the name the apps know it.
+pub use keychain::Item as SyncedItem;
 pub use net::{Response, Transport};
 pub use oyip::net::api::anonymous as anonymous_request;
 pub use oyip::net::api::{
     Backup, OwnDevice, Push, SupportThread, BACKUP_VERSION, REPORT_ABUSE, REPORT_OTHER, REPORT_SPAM,
 };
-pub use app::{AppContent, Message};
-/// The account's item in the synced keychain (`keychain::Item`), by the name the apps know it.
-pub use keychain::Item as SyncedItem;
 pub use oyip::seal::media::Media;
 /// Usernames as the hub takes and compares them (spec 2.2), for the apps.
 pub use oyip::{net::handle, unb64};
@@ -66,11 +66,6 @@ use libsignal_protocol::{
     CiphertextMessage, CiphertextMessageType, DecryptionErrorMessage, DeviceId, IdentityKeyPair, PlaintextContent,
     PreKeyBundle, PreKeySignalMessage, ProtocolAddress, SignalMessage, SignalProtocolError, Timestamp,
 };
-use signal::Records;
-use state::{hex, unhex, Contact, DecryptionError, DevicePayload, Outgoing, Registering, Slot, State};
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 use oyip::net::api::{self, status};
 use oyip::net::handle::{same_name, Handle, KIND_USER, KIND_USERNAME};
 use oyip::net::hubsig;
@@ -79,6 +74,11 @@ use oyip::net::request::{HEADER_DEVICE, HEADER_SIGNATURE, HEADER_TIME};
 use oyip::seal::control::Control;
 use oyip::seal::envelope::{ForDevice, Payload, Plain, KIND_MESSAGE, KIND_PLAINTEXT, KIND_PREKEY};
 use oyip::{decode, encode, sha256, DeviceId as HubDeviceId, UserId};
+use signal::Records;
+use state::{hex, unhex, Contact, DecryptionError, DevicePayload, Outgoing, Registering, Slot, State};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const OUTBOX_KEPT_MS: u64 = 30 * 24 * 3600 * 1000;
 const OUTBOX_PER_RECIPIENT: usize = 1_000;
@@ -2700,7 +2700,8 @@ mod handle_tests {
             }
         }
         let transport = Arc::new(FailedLookup(AtomicUsize::new(0)));
-        let mut client = Client::<C>::registering(transport.clone(), "RETRY", None, None, None, Push::none(), None).unwrap();
+        let mut client =
+            Client::<C>::registering(transport.clone(), "RETRY", None, None, None, Push::none(), None).unwrap();
         let user = hex(&[7; 16]);
         let key = [8; 32];
         client.state.contacts.insert(user.clone(), Contact { account_key: key, ..Contact::default() });
@@ -2738,7 +2739,8 @@ mod handle_tests {
     #[test]
     fn a_clock_off_by_an_hour_is_corrected_by_the_hubs_time() {
         let transport = Arc::new(ClockHub(std::sync::Mutex::new(Vec::new()), 0));
-        let mut client = Client::<C>::registering(transport.clone(), "CLOCK", None, None, None, Push::none(), None).unwrap();
+        let mut client =
+            Client::<C>::registering(transport.clone(), "CLOCK", None, None, None, Push::none(), None).unwrap();
         for skew in [3_600_000i64, -3_600_000, 0] {
             client.set_clock_skew(skew);
             let before = transport.0.lock().unwrap().len();
@@ -2786,7 +2788,8 @@ mod handle_tests {
         assert!(client.state.events.is_empty());
         assert_eq!(client.dropped(), 1);
         // An app from before sends its name as a Profile: still taken, no chat opened.
-        let message = Message { sent_at_ms: 1, group: None, content: Demo::Control(Control::Profile { name: "OLD".into() }) };
+        let message =
+            Message { sent_at_ms: 1, group: None, content: Demo::Control(Control::Profile { name: "OLD".into() }) };
         client.received(&user, &[8; 32], b"message", message).unwrap();
         assert!(!client.state.contacts[&user].chat);
         assert_eq!(client.state.contacts[&user].name.as_deref(), Some("OLD"));
@@ -2865,7 +2868,8 @@ mod handle_tests {
                 Ok(Response { status, body: encode(&api::Inbox { items, prekeys_left: 10 }) })
             }
         }
-        let mut client = Client::<C>::registering(Arc::new(Split), "SPLIT", None, None, None, Push::none(), None).unwrap();
+        let mut client =
+            Client::<C>::registering(Arc::new(Split), "SPLIT", None, None, None, Push::none(), None).unwrap();
         client.state.storage_fetched = true;
         client.sync(0).unwrap();
         assert_eq!(client.unacked, [1, 2]);
@@ -2959,7 +2963,8 @@ mod handle_tests {
     fn a_receipt_or_a_yo_on_its_way_is_no_waiting_banner() {
         let mut client =
             Client::<C>::registering(Arc::new(Offline), "INFLIGHT", None, None, None, Push::none(), None).unwrap();
-        let receipt = Message { sent_at_ms: 1, group: None, content: Demo::Control(Control::Receipt) }.encode().unwrap();
+        let receipt =
+            Message { sent_at_ms: 1, group: None, content: Demo::Control(Control::Receipt) }.encode().unwrap();
         client.enqueue("bot", encode(&oyip::seal::envelope::Plain { to: None, content: receipt.into() }));
         assert_eq!((client.waiting(), client.waiting_unheld()), (1, 0), "a receipt is nothing the user sent");
         client.enqueue("friend", yo());
@@ -2972,7 +2977,8 @@ mod handle_tests {
     /// One friend's full inbox (`507`, a phone off for weeks) is said on their row, not with every send to others.
     #[test]
     fn a_full_inbox_waits_on_its_row() {
-        let mut client = Client::<C>::registering(Arc::new(Offline), "FULL", None, None, None, Push::none(), None).unwrap();
+        let mut client =
+            Client::<C>::registering(Arc::new(Offline), "FULL", None, None, None, Push::none(), None).unwrap();
         client.enqueue("full", yo());
         for status in [507, 503] {
             let deliveries = one_delivery(&client, "full", None);
@@ -3055,7 +3061,8 @@ mod handle_tests {
     /// banner does not stay on for it while everyone else's Yos go.
     #[test]
     fn what_a_contact_holds_waits_without_the_banner() {
-        let mut client = Client::<C>::registering(Arc::new(Offline), "QUIET", None, None, None, Push::none(), None).unwrap();
+        let mut client =
+            Client::<C>::registering(Arc::new(Offline), "QUIET", None, None, None, Push::none(), None).unwrap();
         client.state.contacts.insert("changed".into(), Contact { unconfirmed: true, ..Contact::default() });
         client.state.contacts.insert("old".into(), Contact { outdated_at: 5, ..Contact::default() });
         client.enqueue("changed", yo());

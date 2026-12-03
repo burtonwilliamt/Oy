@@ -203,6 +203,9 @@ mod tests {
             assert_eq!(Message::<Demo>::decode(&bytes).unwrap(), message);
         }
         let ping = Message { sent_at_ms: 7, group: None, content: Demo::Ping };
-        assert_eq!(Message::<Demo>::profile_key_of(&ping.encode_with_key(Some(([9; 32], 3))).unwrap()), Some(([9; 32], 3)));
+        assert_eq!(
+            Message::<Demo>::profile_key_of(&ping.encode_with_key(Some(([9; 32], 3))).unwrap()),
+            Some(([9; 32], 3))
+        );
     }
 }
