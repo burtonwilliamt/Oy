@@ -15,12 +15,45 @@ HERE = Path(__file__).resolve().parent
 # The repo's table list (server/murmur.toml); only its [tables.*] part is used.
 TABLES = HERE.parents[1] / "server" / "murmur.toml"
 
-# hub.example.toml's defaults; the local config overrides any of them.
+# oy.example.toml's defaults; the local config overrides any of them.
 LIMITS = {"accounts_per_ip_per_day": 10, "new_contacts_per_day": 20, "storage_per_user": 1 << 30}
 MODULES = {"mail": True, "push": False, "attestation": False, "support": False, "diag": False, "killswitch": False}
 # The hub's key files: copied from an existing node, passed to the hub as systemd credentials.
 KEYS = {"hub.key": "YO_HUB_KEY_FILE", "server.cert": "YO_SERVER_CERT_FILE", "zk.params": "YO_ZK_PARAMS_FILE",
         "ohttp.key": "YO_OHTTP_KEY_FILE"}
+
+
+# The files of an app every node has, beside hub.toml in a directory of the app's name (`[apps.NAME]` names them so
+# by default): its server certificate (key id of its own under the network's trust root) and its zkgroup params.
+APP_KEYS = ("server.cert", "zk.params")
+# Keys of an app's section that name further files (push and attestation credentials), relative to /etc/yo.
+APP_FILE_KEYS = {"push": ("apns_key_file", "fcm_service_account_file"),
+                 "attestation": ("play_decrypt_key_file", "play_verify_key_file")}
+APP_NAME = re.compile(r"^[a-z][a-z0-9-]{1,15}$")
+
+
+@dataclass
+class App:
+    """An app the network serves: its section (the body of `[apps.NAME]`, from the app's repo: no secrets) and the
+    local directory with its key files (never in a repo; sent to the nodes over SSH stdin)."""
+    name: str
+    section: str  # path to the app's section file, e.g. ../yo/server/oy-app.yo.toml
+    keys: str  # local directory: server.cert, zk.params and the files the section names
+
+    def table(self) -> dict:
+        return tomllib.loads(Path(self.section).expanduser().read_text())
+
+    def files(self) -> list[str]:
+        """The key files this app's nodes need, relative to its key directory."""
+        table = self.table()
+        names = list(APP_KEYS)
+        for sub, keys in APP_FILE_KEYS.items():
+            for key in keys:
+                value = table.get(sub, {}).get(key)
+                if value:
+                    names.append(str(Path(value).relative_to(self.name)) if value.startswith(self.name + "/")
+                                 else value)
+        return names
 
 
 @dataclass
@@ -55,6 +88,7 @@ class Settings:
     public_ssh: bool = True  # False: SSH only over the tailnet once it is up
     limits: dict = field(default_factory=lambda: dict(LIMITS))
     modules: dict = field(default_factory=lambda: dict(MODULES))
+    apps: list[App] = field(default_factory=list)
 
     def node(self, ident: str) -> Node:
         for n in self.nodes:
@@ -86,9 +120,21 @@ def load(arg: str | None = None) -> Settings:
 def parse(raw: dict) -> Settings:
     raw = dict(raw)
     nodes = [Node(**n) for n in raw.pop("node", [])]
+    apps = [App(**a) for a in raw.pop("app", [])]
     s = Settings(**{k: v for k, v in raw.items() if k not in ("limits", "modules")})
     s.limits.update(raw.get("limits", {}))
     s.modules.update(raw.get("modules", {}))
+    for a in apps:
+        if not APP_NAME.match(a.name):
+            raise SystemExit(f"oy-deploy: app {a.name!r}: 2 to 16 of a-z, 0-9 and -, a letter first")
+        if any(b.name == a.name for b in s.apps):
+            raise SystemExit(f"oy-deploy: app {a.name}: named twice")
+        s.apps.append(a)
+    if s.apps:
+        # Push and attestation are each app's then ([apps.NAME.push], [apps.NAME.attestation]): the server refuses
+        # them outside.
+        s.modules["push"] = False
+        s.modules["attestation"] = False
     for n in nodes:
         fill(s, n, len(s.nodes))
         s.nodes.append(n)
@@ -124,12 +170,25 @@ def toml_value(v) -> str:
 
 
 def hub_toml(s: Settings, n: Node) -> str:
-    """hub.toml: Oy only (listen, limits, modules)."""
+    """hub.toml: Oy only (listen, limits, modules), and each app's [apps.NAME] as its section says."""
     out = ["# Written by oy-deploy; beside murmur.toml.", f"listen = {toml_value(n.listen)}", "", "[limits]"]
     out += [f"{k} = {toml_value(v)}" for k, v in s.limits.items()]
     for module, on in s.modules.items():
         out += ["", f"[{module}]", f"enabled = {toml_value(bool(on))}"]
+    for app in s.apps:
+        out += app_toml(app.name, app.table())
     return "\n".join(out) + "\n"
+
+
+def app_toml(name: str, table: dict) -> list[str]:
+    """An app's section as `[apps.NAME]` lines: its values, then each sub-table (`[apps.NAME.push]`, ...)."""
+    out = ["", f"[apps.{name}]"]
+    out += [f"{k} = {toml_value(v)}" for k, v in table.items() if not isinstance(v, dict)]
+    for sub, values in table.items():
+        if isinstance(values, dict):
+            out += ["", f"[apps.{name}.{sub}]"]
+            out += [f"{k} = {toml_value(v)}" for k, v in values.items()]
+    return out
 
 
 def tables(path: str) -> str:

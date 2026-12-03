@@ -90,6 +90,16 @@ removed) is an error: the plan stops there, and the node keeps running, still co
 (it answers 503). Run `oy leave` again once the other voters and the leader answer, or `oy remove NAME` on
 another node. Never restart it as if it had left.
 
+## apps
+
+`oy-deploy apps push [NODE ...] [--dry-run]`: the apps of the config onto every node, one after the other: each
+app's key files (`server.cert`, `zk.params` and the files its section names) from its local `keys` directory to
+`/etc/yo/NAME/` over SSH stdin, `hub.toml` with an `[apps.NAME]` per app (its `section` file, kept in the app's
+repo without secrets), then `oy reload`. A section that does not check is refused on the node, which keeps the apps
+it had; a node that does not know an app yet answers its requests "later" meanwhile. Each app's certificate is made
+where the trust root is (`oy trust-root server ROOT KEY_ID NAME/server.cert`, a key id per app), its zk params
+with `oy zk new NAME/zk.params`.
+
 ## status
 
 Per node: ping from here, reachable over SSH, hub healthy (HTTP), Raft role, lag, sync progress. Exit status 1

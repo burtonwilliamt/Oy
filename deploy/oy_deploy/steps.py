@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import shlex
 from dataclasses import dataclass
+from pathlib import Path
 
-from .config import KEYS, Node, Settings, hub_toml, murmur_toml, unit
+from .config import KEYS, App, Node, Settings, hub_toml, murmur_toml, unit
 
 SERVICE = "oy"
 
@@ -132,6 +133,18 @@ def keys(src: Node, n: Node) -> list[Step]:
     return out
 
 
+def app_keys(s: Settings, src: Node, n: Node) -> list[Step]:
+    """Each app's key files, from the existing node to the new one, as the hub's keys (in memory only)."""
+    out = []
+    for app in s.apps:
+        for name in app.files():
+            path = f"{app.name}/{name}"
+            out.append(Step("node", f"read {path}", src, f"base64 -w0 {q(src.etc + '/' + path)}", capture=f"key:{path}"))
+            out.append(Step("node", f"write {path}", n, f"base64 -d | {put(n.etc + '/' + path)}",
+                            stdin=("value", f"key:{path}")))
+    return out
+
+
 # A lost or restored node never comes back: it is removed (`oy remove NAME` on a member) and joins anew with a NEW
 # key and an EMPTY data dir. The hub refuses the rest at start (exit 78); the join refuses it before asking for anything.
 REFUSE_JOIN = "refused: {why}; remove the old member (oy remove {id} on another node), delete {state} entirely " \
@@ -179,8 +192,31 @@ def copies_no_data_dir(plan: list[Step], new: Node) -> list[Step]:
 
 def add_plan(s: Settings, src: Node, n: Node, binary: str) -> list[Step]:
     peers = [p for p in s.nodes if p.id != n.id] + [n]
-    plan = base(s, n) + tailscale(s, n) + node_files(s, n, peers, binary) + keys(src, n) + join(src, n)
+    plan = base(s, n) + tailscale(s, n) + node_files(s, n, peers, binary) + keys(src, n) + app_keys(s, src, n)
+    plan += join(src, n)
     return copies_no_data_dir(plan, n)
+
+
+# --- apps: their sections and keys on every node, then a reload, one node at a time -----------------------------
+
+def app_files(n: Node, app: App) -> list[Step]:
+    """An app's key files from the operator's key directory to the node (over SSH stdin, never a command line)."""
+    out = []
+    for name in app.files():
+        local = str(Path(app.keys).expanduser() / name)
+        out.append(Step("apps", f"{app.name}/{name}", n, put(f"{n.etc}/{app.name}/{name}"), stdin=("file", local)))
+    return out
+
+
+def apps_plan(s: Settings, n: Node) -> list[Step]:
+    """The apps of the config onto one node: their key files, hub.toml with their sections, then `oy reload` (a
+    section that does not check is refused there, and the node keeps serving the apps it had). Run node by node: a
+    node that does not know an app yet answers its requests "later" meanwhile."""
+    plan = [st for app in s.apps for st in app_files(n, app)]
+    plan.append(Step("apps", "hub.toml with the apps", n, put(f"{n.etc}/hub.toml"), stdin=("text", hub_toml(s, n))))
+    plan.append(Step("apps", "reload", n, mesh_cmd(n, "reload"), capture=f"digest:{n.id}"))
+    plan.append(Step("online", "wait healthy", n, wait="online"))
+    return plan
 
 
 # --- update: one node at a time ----------------------------------------------------------------------------------

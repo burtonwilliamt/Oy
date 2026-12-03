@@ -91,6 +91,17 @@ def cmd_update(s: config.Settings, a) -> int:
     return 0
 
 
+def cmd_apps(s: config.Settings, a) -> int:
+    """`apps push`: every node, one after the other, gets the apps' sections and keys and reloads."""
+    if not s.apps:
+        raise SystemExit("oy-deploy apps: no [[app]] in the config")
+    nodes = targets(s, a) if (a.all or a.nodes) else list(s.nodes)
+    runner = run.Runner(dry_run=a.dry_run, timeout=a.timeout)
+    for n in nodes:  # rolling: the next node only once this one reloaded and answers
+        runner.run(steps.apps_plan(s, n))
+    return 0
+
+
 def cmd_status(s: config.Settings, a) -> int:
     if not s.nodes:
         raise SystemExit("oy-deploy: no nodes in the config")
@@ -128,6 +139,12 @@ def parser() -> argparse.ArgumentParser:
     up.add_argument("--skip-leave", action="store_true", help="for a node that is down: no leave first")
     common(up)
 
+    ap = sub.add_parser("apps", help="the apps' sections and keys onto the nodes, then oy reload, one by one")
+    ap.add_argument("action", choices=["push"])
+    ap.add_argument("nodes", nargs="*", help="node ids (default: every node, in config order)")
+    ap.add_argument("--all", action="store_true", help="every node in the config")
+    common(ap)
+
     st = sub.add_parser("status", help="table of nodes: reachable, ping, Raft role, sync lag")
     st.add_argument("--json", action="store_true")
     st.add_argument("--watch", action="store_true", help="refresh in the TUI")
@@ -140,7 +157,7 @@ def main(argv: list[str] | None = None) -> int:
     a = parser().parse_args(argv)
     s = config.load(a.config)
     try:
-        return {"add": cmd_add, "update": cmd_update, "status": cmd_status}[a.command](s, a)
+        return {"add": cmd_add, "update": cmd_update, "apps": cmd_apps, "status": cmd_status}[a.command](s, a)
     except run.Failed as e:
         print(f"oy-deploy: failed: {e}", file=sys.stderr)
         return 1

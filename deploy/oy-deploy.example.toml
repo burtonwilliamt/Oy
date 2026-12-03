@@ -8,7 +8,7 @@ timezone = "UTC"
 tailscale_tags = ""              # e.g. "tag:oy-deploy"
 public_ssh = true                # false: SSH only over the tailnet once it is up
 
-# [limits] and module switches for every hub.toml (defaults: hub.example.toml)
+# [limits] and module switches for every hub.toml (defaults: server/oy.example.toml)
 [limits]
 accounts_per_ip_per_day = 10
 
@@ -27,3 +27,10 @@ ssh = "root@192.0.2.10"
 id = "hub-2"
 zone = "us"
 ssh = "admin@192.0.2.20"         # not root: steps run with sudo -n
+
+# The apps the network serves: each one's section (the body of [apps.NAME], kept in the app's repo, no secrets) and a
+# local directory with its keys (server.cert, zk.params, and the files the section names). `oy-deploy apps push`.
+# [[app]]
+# name = "yo"
+# section = "../yo/server/oy-app.yo.toml"
+# keys = "~/oy-keys/yo"
