@@ -454,6 +454,38 @@ async fn t11_minimum_builds_are_each_apps() {
     assert_eq!(get(&hub.url, &path, "alpha/android/1").await, 204, "another platform");
 }
 
+/// Spec 2.2: with attestation deciding the name minimum, a client without one (the CLI, old apps) needs 8 by
+/// default, and each app may set both minimums (`YO_NAME_MIN_UNATTESTED`, `[apps.NAME.names] min_unattested`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t11b_the_name_minimum_without_attestation_is_8_or_the_apps() {
+    let attesting = |name: &str, unattested: Option<usize>| {
+        let mut app = AppConfig::for_tests(name);
+        app.name_attest = true;
+        app.attest = true;
+        if let Some(n) = unattested {
+            app.name_min_unattested = n;
+        }
+        app
+    };
+    let hub = serve(vec![attesting("yo", None), attesting("alpha", Some(6))], |_| {}).await;
+    let check = |app: &str, name: &str| {
+        let req = reqwest::Client::new()
+            .get(format!("{}{}", hub.url, api::username_path(name)))
+            .header(api::HEADER_APP, named(app));
+        async move {
+            let answer = req.send().await.unwrap();
+            let min = answer.headers().get(api::HEADER_NAME_MIN).map(|v| v.to_str().unwrap().to_owned());
+            (answer.status().as_u16(), min)
+        }
+    };
+    assert_eq!(check("yo", "Abcdefg").await, (400, Some("8".into())), "7 without attestation: too short");
+    assert_eq!(check("yo", "Abcdefgh").await, (204, Some("8".into())));
+    assert_eq!(check("alpha", "Abcde").await, (400, Some("6".into())), "alpha's own minimum");
+    assert_eq!(check("alpha", "Abcdef").await, (204, Some("6".into())));
+    assert_eq!(register(&hub.url, Some("yo"), "Abcdefg", api::Push::none()).await.err(), Some(400));
+    assert!(register(&hub.url, Some("yo"), "Abcdefgh", api::Push::none()).await.is_ok());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t12_help_threads_are_each_apps() {
     let hub = serve(vec![alpha(), beta()], |_| {}).await;

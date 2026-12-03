@@ -11,7 +11,8 @@
 //!                         diagnostics are answered 204 and dropped; default Firebase Test Lab's (config::ROBOT_RANGES)
 //!   YO_APPLE_APP_IDS      TEAMID.bundle.id, comma-separated: apps that may make passkeys for this hub's domain
 //!   YO_ATTEST             1: measure device attestation; off by default
-//!   YO_NAME_ATTEST        on: new names 4+ with attestation in Register, 12+ without; off (default): YO_NAME_MIN
+//!   YO_NAME_ATTEST        on: new names YO_NAME_MIN_ATTESTED+ (default 4) with attestation in Register,
+//!                         YO_NAME_MIN_UNATTESTED+ (default 8) without; off (default): YO_NAME_MIN
 //!   YO_PLAY_INTEGRITY_DECRYPT_KEY, YO_PLAY_INTEGRITY_VERIFY_KEY, YO_PLAY_PACKAGE (see README)
 //!   YO_APNS_KEY_FILE, YO_APNS_KEY_ID, YO_APNS_TEAM_ID, YO_APNS_TOPIC
 //!   YO_FCM_SERVICE_ACCOUNT_FILE, YO_ASSET_LINKS_FILE
@@ -273,6 +274,14 @@ fn load_apps(
             min_app: parse_min_app(&min_app).map_err(what)?,
             name_min: section.names.min.unwrap_or(oy_hub::config::NAME_MIN),
             name_attest: section.names.attest,
+            name_min_attested: names_min(section.names.min_attested, oy_hub::config::NAME_MIN_ATTESTED, "min_attested")
+                .map_err(what)?,
+            name_min_unattested: names_min(
+                section.names.min_unattested,
+                oy_hub::config::NAME_MIN_UNATTESTED,
+                "min_unattested",
+            )
+            .map_err(what)?,
             add_devices: section.link,
             attest: attestation.enabled,
             play_keys,
@@ -290,6 +299,14 @@ fn load_apps(
         });
     }
     Ok(apps)
+}
+
+/// A name minimum of `[apps.NAME.names]`: 1 to 16 grapheme clusters, `default` when not set.
+fn names_min(value: Option<usize>, default: usize, key: &str) -> Result<usize, String> {
+    match value.unwrap_or(default) {
+        n @ 1..=16 => Ok(n),
+        n => Err(format!("names.{key} = {n}: 1 to 16")),
+    }
 }
 
 /// The Play Integrity keys, base64: the decryption key (32 bytes) and the verification key (DER SPKI, P-256).
@@ -373,6 +390,18 @@ fn legacy_app(
         min_app: var("YO_MIN_APP").map(|text| parse_min_app(&text)).transpose()?.unwrap_or_default(),
         name_min: parsed("YO_NAME_MIN", oy_hub::config::NAME_MIN, |n| (1..=16).contains(n), "1 to 16")?,
         name_attest: var("YO_NAME_ATTEST").as_deref() == Some("on"),
+        name_min_attested: parsed(
+            "YO_NAME_MIN_ATTESTED",
+            oy_hub::config::NAME_MIN_ATTESTED,
+            |n| (1..=16).contains(n),
+            "1 to 16",
+        )?,
+        name_min_unattested: parsed(
+            "YO_NAME_MIN_UNATTESTED",
+            oy_hub::config::NAME_MIN_UNATTESTED,
+            |n| (1..=16).contains(n),
+            "1 to 16",
+        )?,
         add_devices: var("YO_ADD_DEVICES").as_deref() == Some("1"),
         attest,
         play_keys,

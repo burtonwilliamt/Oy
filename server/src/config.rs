@@ -197,7 +197,7 @@ pub const NAME_MIN: usize = 3;
 /// The fewest characters of a new name with a valid attestation in `Register`, when `YO_NAME_ATTEST` is on.
 pub const NAME_MIN_ATTESTED: usize = 4;
 /// The fewest without one, when `YO_NAME_ATTEST` is on.
-pub const NAME_MIN_UNATTESTED: usize = 12;
+pub const NAME_MIN_UNATTESTED: usize = 8;
 
 /// Configuration of the embedded Murmur node.
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -252,8 +252,12 @@ pub struct AppSection {
 pub struct NamesSection {
     /// The fewest characters of a new username (default `NAME_MIN`).
     pub min: Option<usize>,
-    /// The fewest depend on attestation: `NAME_MIN_ATTESTED` with, `NAME_MIN_UNATTESTED` without.
+    /// The fewest depend on attestation: `min_attested` with, `min_unattested` without.
     pub attest: bool,
+    /// With `attest`: the fewest for a client with a valid attestation (default `NAME_MIN_ATTESTED`).
+    pub min_attested: Option<usize>,
+    /// With `attest`: the fewest for everyone else (default `NAME_MIN_UNATTESTED`).
+    pub min_unattested: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -367,6 +371,10 @@ pub struct AppConfig {
     pub min_app: Vec<(String, u64)>,
     pub name_min: usize,
     pub name_attest: bool,
+    /// With `name_attest`: the fewest for an attested client (`YO_NAME_MIN_ATTESTED`, `names.min_attested`).
+    pub name_min_attested: usize,
+    /// With `name_attest`: the fewest for everyone else (`YO_NAME_MIN_UNATTESTED`, `names.min_unattested`).
+    pub name_min_unattested: usize,
     /// Devices are added to an account (linking, spec 2.5) instead of replacing its one.
     pub add_devices: bool,
     pub attest: bool,
@@ -418,6 +426,8 @@ impl AppConfig {
             min_app: Vec::new(),
             name_min: NAME_MIN,
             name_attest: false,
+            name_min_attested: NAME_MIN_ATTESTED,
+            name_min_unattested: NAME_MIN_UNATTESTED,
             add_devices: false,
             attest: false,
             play_keys: None,

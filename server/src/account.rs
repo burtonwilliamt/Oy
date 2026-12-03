@@ -15,14 +15,13 @@ use oyip::{decode, encode, net::api, sha256, UserId};
 
 impl Hub {
     /// The fewest characters of a new name in `app` (spec 2.2): its `names.min` while `names.attest` is off; with it
-    /// on, `NAME_MIN_ATTESTED` for a client with a valid attestation, `NAME_MIN_UNATTESTED` for everyone else (old
+    /// on, `YO_NAME_MIN_ATTESTED` for a client with a valid attestation, `YO_NAME_MIN_UNATTESTED` for everyone else (old
     /// apps, F-Droid, CLI, bots; old apps just see `400` as for any name too short).
     pub(crate) fn name_min(app: &crate::apps::App, attested: bool) -> usize {
-        use crate::config::{NAME_MIN_ATTESTED, NAME_MIN_UNATTESTED};
         match (app.config.name_attest, attested) {
             (false, _) => app.config.name_min,
-            (true, true) => NAME_MIN_ATTESTED,
-            (true, false) => NAME_MIN_UNATTESTED,
+            (true, true) => app.config.name_min_attested,
+            (true, false) => app.config.name_min_unattested,
         }
     }
 

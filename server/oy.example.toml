@@ -33,7 +33,9 @@ link = false
 
 [apps.yo.names]
 min = 3
-attest = false
+attest = false                # true: min_attested with a valid attestation, min_unattested without (min unused)
+# min_attested = 4
+# min_unattested = 8
 
 [apps.yo.limits]          # any of the rates and quotas; group_size at most 20
 group_size = 20

@@ -129,7 +129,7 @@ fn digest(configs: &[AppConfig]) -> String {
     let hash = |bytes: &[u8]| oyip::b64(&oyip::sha256(bytes));
     for c in configs {
         text += &format!(
-            "{}|{}|{:?}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{:?}\n",
+            "{}|{}|{:?}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{:?}\n",
             c.name,
             c.disabled,
             c.limits,
@@ -139,6 +139,8 @@ fn digest(configs: &[AppConfig]) -> String {
             c.min_app,
             c.name_min,
             c.name_attest,
+            c.name_min_attested,
+            c.name_min_unattested,
             c.add_devices,
             c.attest,
             c.play_package,
