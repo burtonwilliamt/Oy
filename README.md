@@ -97,6 +97,20 @@ The code came from [YoAgain/yo](https://github.com/YoAgain/yo) with its history 
 [dev/yo-commit-map.txt](dev/yo-commit-map.txt) maps its commits to the ones here. The client core followed from
 Yo's `app/core` (merge of `client/`); [dev/yo-client-commit-map.txt](dev/yo-client-commit-map.txt) maps those.
 
+## Development
+
+<details>
+<summary><b>Lines of code</b></summary>
+
+<!-- loc -->
+![Lines of code: per day and by part](dev/loc-chart.png)
+<!-- /loc -->
+
+Shaded: the history imported from Yo (protocol, server, deploy), up to Oy's own first commit; the client core's
+history joins with its import from Yo. Redraw: `python3 -I dev/loc-chart.py`
+
+</details>
+
 ## License
 
 [AGPL-3.0-only](LICENSE.md). Oy links [libsignal](https://github.com/signalapp/libsignal) (AGPL-3.0);
