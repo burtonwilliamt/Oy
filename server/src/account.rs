@@ -164,8 +164,21 @@ async fn register(
     let spelling = std::str::from_utf8(handle.value.as_slice()).map_err(|_| bad())?;
     let skeleton = hub.stored_handle(&handle);
     let most = PREKEY_TARGET * 2;
-    let registered =
-        hub.db.register(&skeleton, spelling, &fresh, account_key, &new, &device.prekeys, most, replace, now).await?;
+    let registered = hub
+        .db
+        .register(
+            crate::config::DEFAULT_APP,
+            &skeleton,
+            spelling,
+            &fresh,
+            account_key,
+            &new,
+            &device.prekeys,
+            most,
+            replace,
+            now,
+        )
+        .await?;
     // Past the account's devices (a hub that adds them): `409 device_limit` with the devices, for the owner to
     // choose the one that goes (`RegisterReplacing`). Only the account key's holder gets here (its proof above).
     if let db::Write::Refused(db::Conflict::DeviceLimit) = registered {
@@ -202,7 +215,7 @@ pub(crate) async fn get_username(
         hub.limit_anonymous(peer, &headers)?;
         oyip::net::handle::check_username_form(&name)?;
         // Taken before too short: a name someone has from before a higher least is found, not refused.
-        if hub.db.username_taken(oyip::net::handle::skeleton(&name).as_bytes())? {
+        if hub.db.username_taken(crate::config::DEFAULT_APP, oyip::net::handle::skeleton(&name).as_bytes())? {
             return Err(refuse(StatusCode::CONFLICT));
         }
         Hub::long_enough(name.as_bytes(), least)?;
@@ -240,7 +253,13 @@ pub(crate) async fn post_lookup(
     }
     let found = hub
         .db
-        .lookup(request.handle.kind, &hub.stored_handle(&request.handle), take, &request.except)
+        .lookup(
+            crate::config::DEFAULT_APP,
+            request.handle.kind,
+            &hub.stored_handle(&request.handle),
+            take,
+            &request.except,
+        )
         .await?
         .ok_or_else(|| refuse(StatusCode::NOT_FOUND))?;
     let result = api::LookupResult {

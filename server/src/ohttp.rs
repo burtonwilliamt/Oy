@@ -476,7 +476,7 @@ mod tests {
             version: None,
         };
         let prekeys = api::Prekeys { signed: None, last_resort: None, one_time: Vec::new(), kyber: Vec::new() };
-        hub.db.register(b"ANN", "ANN", &[1; 16], &[1; 32], &device, &prekeys, 10, None, 0).wait().unwrap();
+        hub.db.register("yo", b"ANN", "ANN", &[1; 16], &[1; 32], &device, &prekeys, 10, None, 0).wait().unwrap();
         let signed = || {
             let time = crate::now_ms();
             let message = oyip::net::request::to_be_signed("GET", api::DEVICES, time, b"");

@@ -3,6 +3,10 @@
 use crate::db::{BlobQuota, Reserved};
 use std::path::PathBuf;
 
+/// The app of accounts, names, groups and help threads from before apps (schema 12, the Murmur import), and of
+/// requests that name none (a `Yo-App` of `PLATFORM/BUILD`).
+pub const DEFAULT_APP: &str = "yo";
+
 /// Limits (spec 4.1): five rates, each a token bucket of this many per window, refilled evenly; the rest are
 /// format limits and quotas. A rate's `u32::MAX` is no limit.
 #[derive(Debug, Clone)]

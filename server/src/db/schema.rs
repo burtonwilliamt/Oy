@@ -1,4 +1,4 @@
-//! The store's schema (`SCHEMA`, schema 11) and the way every older database a hub has written comes up to it.
+//! The store's schema (`SCHEMA`, schema 12) and the way every older database a hub has written comes up to it.
 //! A database of another schema is refused, never half migrated.
 
 use super::{diagnostic_signature, diagnostic_write, immediate, legacy_crash, newest_builds};
@@ -9,8 +9,11 @@ use rusqlite::{params, Connection};
 pub(super) fn upgrade(conn: &mut Connection) -> rusqlite::Result<()> {
     check_version(conn)?;
     if user_version(conn)? < SCHEMA_VERSION {
-        to_10(conn)?;
-        to_11(conn)?;
+        if user_version(conn)? < 11 {
+            to_10(conn)?;
+            to_11(conn)?;
+        }
+        to_12(conn)?;
     }
     conn.execute_batch(SCHEMA)?;
     // A column of its own, no schema step, so the hub before it still opens the store (#8).
@@ -118,6 +121,57 @@ fn to_11(conn: &mut Connection) -> rusqlite::Result<()> {
     })
 }
 
+/// Schema 12: every account, name, reserved name, group and help thread belongs to an app (`app`, the [apps.NAME]
+/// of oy.toml); what was there is the app `yo`'s. A name is unique within its app, so the names' tables get the app
+/// in their key and are made anew, rows and all.
+fn to_12(conn: &mut Connection) -> rusqlite::Result<()> {
+    immediate(conn, |tx| {
+        if user_version(tx)? != 11 {
+            return Ok(());
+        }
+        for table in ["account", "grp", "support"] {
+            if has_column(tx, table, "app")? {
+                continue;
+            }
+            tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN app TEXT NOT NULL DEFAULT 'yo'"))?;
+        }
+        if !has_column(tx, "account_name", "app")? {
+            tx.execute_batch(
+                "DROP INDEX IF EXISTS account_name_by_user;
+                 ALTER TABLE account_name RENAME TO account_name_11;
+                 CREATE TABLE account_name (
+                     app TEXT NOT NULL DEFAULT 'yo',
+                     kind INTEGER NOT NULL,
+                     value BLOB NOT NULL,
+                     user_id BLOB NOT NULL REFERENCES account(id),
+                     spelling TEXT,
+                     PRIMARY KEY (app, kind, value)
+                 ) WITHOUT ROWID;
+                 INSERT INTO account_name (app, kind, value, user_id, spelling)
+                     SELECT 'yo', kind, value, user_id, spelling FROM account_name_11;
+                 DROP TABLE account_name_11;",
+            )?;
+        }
+        if !has_column(tx, "name_reserved", "app")? {
+            tx.execute_batch(
+                "ALTER TABLE name_reserved RENAME TO name_reserved_11;
+                 CREATE TABLE name_reserved (
+                     app TEXT NOT NULL DEFAULT 'yo',
+                     skeleton TEXT NOT NULL,
+                     spelling TEXT NOT NULL,
+                     note TEXT,
+                     created_at INTEGER NOT NULL,
+                     PRIMARY KEY (app, skeleton)
+                 ) WITHOUT ROWID;
+                 INSERT INTO name_reserved (app, skeleton, spelling, note, created_at)
+                     SELECT 'yo', skeleton, spelling, note, created_at FROM name_reserved_11;
+                 DROP TABLE name_reserved_11;",
+            )?;
+        }
+        tx.execute_batch("PRAGMA user_version = 12")
+    })
+}
+
 /// Schema 10's table names and schema 11's.
 pub(super) const RENAMED: [(&str, &str); 26] = [
     ("users", "account"),
@@ -170,16 +224,21 @@ fn skeletons_of_today(conn: &mut Connection) -> rusqlite::Result<()> {
     })
 }
 
-/// The schema this hub writes; another is refused, never half migrated (1 and 2 are brought up: `from_1`, `from_2`).
-const SCHEMA_VERSION: i64 = 11;
+/// The schema this hub writes; another is refused, never half migrated (older ones are brought up: `to_10`, `to_11`,
+/// `to_12`).
+const SCHEMA_VERSION: i64 = 12;
 
 pub(super) const SCHEMA: &str = "
+-- `app`: the app the account belongs to ([apps.NAME] in oy.toml, schema 12): its names, groups and limits are that
+-- app's.
 CREATE TABLE IF NOT EXISTS account (
     id BLOB PRIMARY KEY,
     account_key BLOB NOT NULL UNIQUE,
     created_at INTEGER NOT NULL,
-    bot INTEGER NOT NULL DEFAULT 0
+    bot INTEGER NOT NULL DEFAULT 0,
+    app TEXT NOT NULL DEFAULT 'yo'
 ) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS account_by_app ON account(app);
 -- Every account key a user ever had: a key belongs to one user forever.
 CREATE TABLE IF NOT EXISTS account_key (
     key BLOB PRIMARY KEY,
@@ -190,19 +249,22 @@ CREATE INDEX IF NOT EXISTS account_key_by_user ON account_key(user_id);
 -- made. `spelling`: a username as its owner writes it (\"YoGPT\"); NULL for names from before spellings were kept,
 -- shown as their skeleton (`migrate` adds the column to such a database).
 CREATE TABLE IF NOT EXISTS account_name (
+    app TEXT NOT NULL DEFAULT 'yo',
     kind INTEGER NOT NULL,
     value BLOB NOT NULL,
     user_id BLOB NOT NULL REFERENCES account(id),
     spelling TEXT,
-    PRIMARY KEY (kind, value)
+    PRIMARY KEY (app, kind, value)
 ) WITHOUT ROWID;
 -- Usernames nobody may claim, by skeleton (spec 2.2): seeded from the operator's list at every start (INSERT OR
 -- IGNORE), never deleted by the hub. A user who has such a name keeps it.
 CREATE TABLE IF NOT EXISTS name_reserved (
-    skeleton TEXT PRIMARY KEY,
+    app TEXT NOT NULL DEFAULT 'yo',
+    skeleton TEXT NOT NULL,
     spelling TEXT NOT NULL,
     note TEXT,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (app, skeleton)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS account_name_by_user ON account_name(user_id, kind);
 CREATE TABLE IF NOT EXISTS account_device (
@@ -350,7 +412,9 @@ CREATE TABLE IF NOT EXISTS grp (
     state BLOB NOT NULL,
     updated_at INTEGER NOT NULL,
     -- When it was made (ms); NULL for groups made before hubs kept it.
-    created_at INTEGER
+    created_at INTEGER,
+    -- The app of the account that made it (schema 12): only that app's requests reach it.
+    app TEXT NOT NULL DEFAULT 'yo'
 ) WITHOUT ROWID;
 -- Groups ended (their last member left), by identifier: never made again (whoever has an old key cannot bring one
 -- back under its members' eyes). Kept for good, 32 bytes and a time each.
@@ -377,7 +441,8 @@ CREATE TABLE IF NOT EXISTS account_attestation (
 CREATE TABLE IF NOT EXISTS support (
     id INTEGER PRIMARY KEY AUTOINCREMENT, install BLOB NOT NULL,
     from_team INTEGER NOT NULL CHECK(from_team IN (0,1)), text TEXT NOT NULL,
-    created_at INTEGER NOT NULL, read_at INTEGER, app_version TEXT NOT NULL DEFAULT '', done_at INTEGER);
+    created_at INTEGER NOT NULL, read_at INTEGER, app_version TEXT NOT NULL DEFAULT '', done_at INTEGER,
+    app TEXT NOT NULL DEFAULT 'yo');
 CREATE INDEX IF NOT EXISTS support_by_install ON support(install, created_at, id);
 -- Crash and error groups (spec 4), one per problem; its builds, the uuids it was sent under and the installs per day.
 CREATE TABLE IF NOT EXISTS diag (
@@ -639,7 +704,7 @@ fn check_version(conn: &Connection) -> rusqlite::Result<()> {
     let tables: i64 =
         conn.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table'", [], |row| row.get(0))?;
     match version {
-        SCHEMA_VERSION | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 => Ok(()),
+        SCHEMA_VERSION | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 => Ok(()),
         // An empty database needs none of the legacy tables.
         0 if tables == 0 => conn.pragma_update(None, "user_version", SCHEMA_VERSION),
         _ => Err(rusqlite::Error::InvalidParameterName(format!(

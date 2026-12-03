@@ -121,7 +121,7 @@ async fn post_handled(State(hub): Hubs, Path(id): Path<String>, body: Bytes) -> 
         return Err(bad());
     }
     let id = install(&id)?;
-    hub.db.support_read(&id, false, through, now_ms())?;
+    hub.db.support_read(None, &id, false, through, now_ms())?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -202,7 +202,7 @@ async fn put_diagnostics(State(hub): Hubs, body: Bytes) -> Res<Json<Value>> {
 
 /// The names and the rules they are compared by.
 async fn get_reserved(State(hub): Hubs) -> Res<Json<Value>> {
-    let mut state = hub.db.reserved_state()?;
+    let mut state = hub.db.reserved_state(crate::config::DEFAULT_APP)?;
     state["name_min"] = json!(hub.config.name_min);
     state["name_max"] = json!(oyip::net::handle::USERNAME_MAX);
     state["name_comparison"] = json!("skeleton");
@@ -241,8 +241,8 @@ async fn post_reserved(State(hub): Hubs, body: Bytes) -> Res<Json<Value>> {
         }
         list.push(db::Reserved { spelling: name.trim().into(), note });
     }
-    hub.db.add_reserved(&plain, now_ms()).await?;
-    hub.db.set_reserved_notes(&noted, now_ms()).await?;
+    hub.db.add_reserved(crate::config::DEFAULT_APP, &plain, now_ms()).await?;
+    hub.db.set_reserved_notes(crate::config::DEFAULT_APP, &noted, now_ms()).await?;
     get_reserved(State(hub)).await
 }
 
@@ -250,6 +250,6 @@ async fn post_reserved(State(hub): Hubs, body: Bytes) -> Res<Json<Value>> {
 const RESERVED_NOTE_MAX: usize = 200;
 
 async fn delete_reserved(State(hub): Hubs, Path(name): Path<String>) -> Res<StatusCode> {
-    hub.db.remove_reserved(&name).await?;
+    hub.db.remove_reserved(crate::config::DEFAULT_APP, &name).await?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -1,4 +1,5 @@
-//! Import a schema-11 backup into a fresh first node, before inviting other hubs.
+//! Import a schema-11 or schema-12 backup into a fresh first node, before inviting other hubs. A schema-11 store
+//! knows no apps: every account, name, group and help thread it has becomes the app `yo`'s (the column's default).
 use crate::{blobs::hex, murmur::Store};
 use murmur::Value;
 use rusqlite::{params_from_iter, Connection, OpenFlags};
@@ -24,8 +25,8 @@ pub fn migrate(source: &Path, node_config: &Path, blob_dir: &Path) -> Result<()>
     }
     let source = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     source.execute_batch("BEGIN")?;
-    if source.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 11 {
-        return Err("expected a current schema-11 SQLite backup".into());
+    if !matches!(source.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?, 11 | 12) {
+        return Err("expected a schema-11 or schema-12 SQLite backup".into());
     }
     let parent = destination.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
@@ -130,7 +131,11 @@ fn copy(source: &Connection, store: &Store, table: &str, synced: bool) -> Result
     // Select by column name: ALTER TABLE upgrades can leave a different physical column order.
     let mut local = store.read()?;
     let destination = local.prepare(&format!("SELECT * FROM {table} LIMIT 0"))?;
-    let columns: Vec<_> = destination.column_names().filter(|&name| name != "home_node").collect();
+    // Only the columns both have: one the source lacks (`app` of a schema-11 store) takes its default.
+    let present: Vec<String> =
+        source.prepare(&format!("SELECT * FROM {table} LIMIT 0"))?.column_names().map(str::to_owned).collect();
+    let columns: Vec<_> =
+        destination.column_names().filter(|&name| name != "home_node" && present.iter().any(|p| p == name)).collect();
     let mut stmt = source.prepare(&format!("SELECT {} FROM {table}", columns.join(",")))?;
     let n = columns.len();
     let (home_col, home_arg) = if table == "account_device" { (",home_node", ",?") } else { ("", "") };

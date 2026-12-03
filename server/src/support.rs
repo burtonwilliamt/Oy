@@ -51,14 +51,14 @@ pub(crate) async fn post_message(State(hub): Hubs, peer: Peer, headers: HeaderMa
     let request: api::Feedback = decode(&body)?;
     let (text, app_version) = request.check().map_err(|_| bad())?;
     let install = limited(&hub, peer, &headers)?;
-    hub.db.support_message(&install, text, app_version, now_ms())?.done()?;
+    hub.db.support_message(crate::config::DEFAULT_APP, &install, text, app_version, now_ms())?.done()?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// `GET /v1/help/messages`: the install's thread with the operator, empty before its first message.
 pub(crate) async fn get_messages(State(hub): Hubs, peer: Peer, headers: HeaderMap) -> Res<Vec<u8>> {
     let install = limited(&hub, peer, &headers)?;
-    Ok(encode(&hub.db.support_thread(&install)?))
+    Ok(encode(&hub.db.support_thread(crate::config::DEFAULT_APP, &install)?))
 }
 
 /// `POST /v1/help/read`: the operator's answers read, up to an id.
@@ -69,7 +69,7 @@ pub(crate) async fn post_read(State(hub): Hubs, peer: Peer, headers: HeaderMap, 
         return Err(bad());
     }
     hub.limit_anonymous(peer.0, &headers)?;
-    hub.db.support_read(&install, true, request.through, now_ms())?;
+    hub.db.support_read(Some(crate::config::DEFAULT_APP), &install, true, request.through, now_ms())?;
     Ok(StatusCode::NO_CONTENT)
 }
 

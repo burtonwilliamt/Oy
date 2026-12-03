@@ -47,6 +47,7 @@ impl Store {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn register(
         &self,
+        app: &str,
         skeleton: &[u8],
         spelling: &str,
         fresh: &UserId,
@@ -60,9 +61,12 @@ impl Store {
     ) -> rusqlite::Result<(Write<(UserId, Option<String>, u8)>, Vec<super::cleanup::Owed>)> {
         let id = &device.device_id;
         let mut batch=vec![
-            statement("INSERT INTO account(id,account_key,created_at) SELECT ?1,?2,?3 WHERE NOT EXISTS(SELECT 1 FROM account WHERE account_key=?2)", params![fresh,account_key,now])?,
+            // An account belongs to one app: its key registering for another is taken (the key's row is there, so
+            // this insert fails on it and the batch with it: `KeyTaken`).
+            statement("INSERT INTO account_key(key,user_id) SELECT ?1,x'' WHERE EXISTS(SELECT 1 FROM account WHERE account_key=?1 AND app<>?2)", params![account_key,app])?,
+            statement("INSERT INTO account(id,account_key,created_at,app) SELECT ?1,?2,?3,?4 WHERE NOT EXISTS(SELECT 1 FROM account WHERE account_key=?2)", params![fresh,account_key,now,app])?,
             statement("INSERT INTO account_key SELECT account_key,id FROM account WHERE id=?",params![fresh])?,
-            statement("INSERT INTO account_name(kind,value,user_id,spelling) SELECT ?2,?3,id,?4 FROM account WHERE id=?1",params![fresh,KIND_USERNAME,skeleton,spelling])?,
+            statement("INSERT INTO account_name(app,kind,value,user_id,spelling) SELECT app,?2,?3,id,?4 FROM account WHERE id=?1",params![fresh,KIND_USERNAME,skeleton,spelling])?,
         ];
         let retiring =
             "FROM account_device WHERE user_id=(SELECT id FROM account WHERE account_key=?1) AND (?2 OR number=?3)";
@@ -112,7 +116,7 @@ impl Store {
                 // after all): the same device of the same account is there, so it answers as the first time did.
                 // Also when that device took the account's last place: then its second insert finds no free number
                 // (NOT NULL fails before the id's uniqueness), which is no device limit for it.
-                let conflict = if msg.contains("account_name.kind") || msg.contains("reserved username") {
+                let conflict = if msg.contains("account_name.") || msg.contains("reserved username") {
                     Conflict::UsernameTaken
                 } else if msg.contains("account_key.key") {
                     Conflict::KeyTaken
@@ -139,9 +143,9 @@ impl Store {
                 return Ok((Write::Refused(conflict), Vec::new()));
             }
         };
-        let device_row = &result[6].rows[0];
+        let device_row = &result[7].rows[0];
         // Their envelopes are the caller's to clear now (`Db::register`); noted for later either way.
-        let retired = super::cleanup::noted(&result[4].rows)?;
+        let retired = super::cleanup::noted(&result[5].rows)?;
         let name = result.last().unwrap().rows.first().map(|r| field(r, 0)).transpose()?;
         Ok((Write::Done((field(device_row, 0)?, name, field(device_row, 1)?)), retired))
     }

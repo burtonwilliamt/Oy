@@ -319,7 +319,7 @@ impl Hub {
         db.add_devices = config.add_devices;
         let db = Arc::new(db);
         if !config.reserved.is_empty() {
-            let reserve = db.add_reserved(&config.reserved, now_ms());
+            let reserve = db.add_reserved(crate::config::DEFAULT_APP, &config.reserved, now_ms());
             match &db.murm {
                 Some(store) => store.wait(reserve),
                 None => futures_executor::block_on(reserve),
@@ -926,7 +926,7 @@ mod tests {
         let prekeys = api::Prekeys { signed: None, last_resort: None, one_time: Vec::new(), kyber: Vec::new() };
         assert!(matches!(
             hub.db
-                .register(b"deletable", "Deletable", &user, &[7; 32], &device, &prekeys, 100, None, 1)
+                .register("yo", b"deletable", "Deletable", &user, &[7; 32], &device, &prekeys, 100, None, 1)
                 .wait()
                 .unwrap(),
             Write::Done(_)
@@ -947,7 +947,7 @@ mod tests {
             }
         }
         assert!(hub.db.account_key(&user).unwrap().is_none());
-        assert!(!hub.db.username_taken(b"deletable").unwrap());
+        assert!(!hub.db.username_taken("yo", b"deletable").unwrap());
         hub.flush_events(120_000).unwrap();
         let gone: i64 = hub
             .db
@@ -1027,7 +1027,7 @@ mod tests {
             }
             if enabled {
                 assert_eq!(
-                    hub.db.reserved_state().unwrap(),
+                    hub.db.reserved_state("yo").unwrap(),
                     serde_json::json!({"names":["Support"],"notes":{"Support":"role"}}),
                 );
             }
@@ -1280,8 +1280,11 @@ mod tests {
                 assert_eq!(status, expected, "{ip} {path}");
             }
         }
-        assert!(hub.db.support_thread(&[0xaa; 16]).unwrap().messages.is_empty(), "the robot's message is dropped");
-        assert_eq!(hub.db.support_thread(&[0xbb; 16]).unwrap().messages.len(), 1);
+        assert!(
+            hub.db.support_thread("yo", &[0xaa; 16]).unwrap().messages.is_empty(),
+            "the robot's message is dropped"
+        );
+        assert_eq!(hub.db.support_thread("yo", &[0xbb; 16]).unwrap().messages.len(), 1);
         assert_eq!(counted(&hub).into_iter().find(|(kind, _)| kind == "crash"), Some(("crash".to_owned(), 1)));
     }
 
@@ -1391,7 +1394,7 @@ mod tests {
             version: None,
         };
         let prekeys = api::Prekeys { signed: None, last_resort: None, one_time: Vec::new(), kyber: Vec::new() };
-        hub.db.register(b"LEO", "LEO", &[1; 16], &[1; 32], &device, &prekeys, 10, None, 0).wait().unwrap();
+        hub.db.register("yo", b"LEO", "LEO", &[1; 16], &[1; 32], &device, &prekeys, 10, None, 0).wait().unwrap();
         let (quota, blob) = (config.limits.blob_quota(), ([7; 16], 5));
         assert_eq!(hub.db.put_blob(&[1; 16], &blob.0, 16, 1, blob.1, &quota).unwrap(), db::BlobPut::Stored);
         let (file, incoming) = hub.blobs.incoming().unwrap();
@@ -1432,7 +1435,7 @@ mod tests {
             version: None,
         };
         let prekeys = api::Prekeys { signed: None, last_resort: None, one_time: Vec::new(), kyber: Vec::new() };
-        hub.db.register(b"LEO", "LEO", &[1; 16], &[1; 32], &device, &prekeys, 10, None, 0).wait().unwrap();
+        hub.db.register("yo", b"LEO", "LEO", &[1; 16], &[1; 32], &device, &prekeys, 10, None, 0).wait().unwrap();
         let waiter = hub.waiter([1; 16]);
         let notified = waiter.notify.notified();
         tokio::pin!(notified);
@@ -1550,7 +1553,7 @@ mod tests {
             version: None,
         };
         let prekeys = api::Prekeys { signed: None, last_resort: None, one_time: Vec::new(), kyber: Vec::new() };
-        hub.db.register(b"LEO", "LEO", &[1; 16], &[1; 32], &device, &prekeys, 10, None, 0).wait().unwrap();
+        hub.db.register("yo", b"LEO", "LEO", &[1; 16], &[1; 32], &device, &prekeys, 10, None, 0).wait().unwrap();
         oyip::net::devices::hash(&[1; 32], &[[1; 32]])
     }
 

@@ -173,12 +173,16 @@ impl Hub {
         }
         let state = GroupState { revision: 1, title: request.title.clone(), members };
         let made = encode(&state);
-        if !self.db.create_group(id, request.public_params.as_slice(), &made, now_ms()).await? {
+        if !self
+            .db
+            .create_group(crate::config::DEFAULT_APP, id, request.public_params.as_slice(), &made, now_ms())
+            .await?
+        {
             // Taken; or this very group, made by this request sent before (its answer lost, or "later" with the
             // outcome unknown, committed after all): that one is done.
             let ours = self
                 .db
-                .group(id)?
+                .group(crate::config::DEFAULT_APP, id)?
                 .is_some_and(|(params, stored)| params == request.public_params.as_slice() && stored == made);
             if !ours {
                 return Err(refuse(StatusCode::CONFLICT));
@@ -245,7 +249,8 @@ impl Hub {
 
     /// A group as stored: its params and state (`404` none).
     fn group(&self, id: &[u8]) -> Res<(GroupPublicParams, GroupState)> {
-        let (params, state) = self.db.group(id)?.ok_or_else(|| refuse(StatusCode::NOT_FOUND))?;
+        let (params, state) =
+            self.db.group(crate::config::DEFAULT_APP, id)?.ok_or_else(|| refuse(StatusCode::NOT_FOUND))?;
         let broken = || refuse(StatusCode::INTERNAL_SERVER_ERROR);
         Ok((zkgroup::deserialize(&params).map_err(|_| broken())?, decode(&state).map_err(|_| broken())?))
     }
@@ -685,7 +690,7 @@ mod tests {
             version: None,
         };
         let prekeys = api::Prekeys { signed: None, last_resort: None, one_time: Vec::new(), kyber: Vec::new() };
-        hub.db.register(b"ANN", "ANN", &ann, &[1; 32], &device, &prekeys, 10, None, 0).wait().unwrap();
+        hub.db.register("yo", b"ANN", "ANN", &ann, &[1; 32], &device, &prekeys, 10, None, 0).wait().unwrap();
         let send = |method: &str, path: String, body: Vec<u8>, ip: [u8; 4], signed: bool| {
             let mut request = Request::builder().method(method).uri(&path);
             if signed {

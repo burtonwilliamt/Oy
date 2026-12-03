@@ -1,27 +1,33 @@
+-- `app`: the app the account belongs to ([apps.NAME] in oy.toml): its names, groups and limits are that app's.
 CREATE TABLE IF NOT EXISTS account (
     id BLOB PRIMARY KEY,
     account_key BLOB NOT NULL UNIQUE,
     created_at INTEGER NOT NULL,
-    bot INTEGER NOT NULL DEFAULT 0
+    bot INTEGER NOT NULL DEFAULT 0,
+    app TEXT NOT NULL DEFAULT 'yo'
 ) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS account_by_app ON account(app);
 CREATE TABLE IF NOT EXISTS account_key (
     key BLOB PRIMARY KEY,
     user_id BLOB NOT NULL REFERENCES account(id) ON DELETE CASCADE
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS account_key_by_user ON account_key(user_id);
 CREATE TABLE IF NOT EXISTS account_name (
+    app TEXT NOT NULL DEFAULT 'yo',
     kind INTEGER NOT NULL,
     value BLOB NOT NULL,
     user_id BLOB NOT NULL REFERENCES account(id) ON DELETE CASCADE,
     spelling TEXT,
-    PRIMARY KEY (kind, value)
+    PRIMARY KEY (app, kind, value)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS account_name_by_user ON account_name(user_id, kind);
 CREATE TABLE IF NOT EXISTS name_reserved (
-    skeleton TEXT PRIMARY KEY,
+    app TEXT NOT NULL DEFAULT 'yo',
+    skeleton TEXT NOT NULL,
     spelling TEXT NOT NULL,
     note TEXT,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (app, skeleton)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS account_device (
     id BLOB PRIMARY KEY,
@@ -91,7 +97,8 @@ CREATE TABLE IF NOT EXISTS grp (
     revision INTEGER NOT NULL,
     state BLOB NOT NULL,
     updated_at INTEGER NOT NULL,
-    created_at INTEGER
+    created_at INTEGER,
+    app TEXT NOT NULL DEFAULT 'yo'
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS grp_gone (
     id BLOB PRIMARY KEY,
@@ -120,7 +127,7 @@ CREATE TABLE IF NOT EXISTS account_contact_key (
     requests_open INTEGER NOT NULL DEFAULT 1
 ) WITHOUT ROWID;
 CREATE TRIGGER IF NOT EXISTS reserved_username BEFORE INSERT ON account_name
-WHEN NEW.kind=2 AND EXISTS (SELECT 1 FROM name_reserved WHERE skeleton=CAST(NEW.value AS TEXT))
+WHEN NEW.kind=2 AND EXISTS (SELECT 1 FROM name_reserved WHERE app=NEW.app AND skeleton=CAST(NEW.value AS TEXT))
 BEGIN SELECT RAISE(ABORT,'reserved username'); END;
 CREATE TRIGGER IF NOT EXISTS retired_device BEFORE INSERT ON account_device
 WHEN EXISTS (SELECT 1 FROM account_device_gone WHERE id=NEW.id)

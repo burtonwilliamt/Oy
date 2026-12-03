@@ -34,7 +34,9 @@ CREATE TABLE IF NOT EXISTS local.support (
     created_at INTEGER NOT NULL,
     read_at INTEGER,
     app_version TEXT NOT NULL DEFAULT '',
-    done_at INTEGER
+    done_at INTEGER,
+    -- The app whose help thread it is ([apps.NAME]): an install id is an app's, threads never mix.
+    app TEXT NOT NULL DEFAULT 'yo'
 );
 CREATE INDEX IF NOT EXISTS local.support_by_install ON support(install, created_at, id);
 CREATE TABLE IF NOT EXISTS local.diag (

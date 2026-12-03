@@ -60,6 +60,8 @@ pub struct Device {
     pub version: Option<String>,
     /// When it last made a request inside OHTTP, to the day (`touch`); none before it did.
     pub ohttp_at: Option<u64>,
+    /// The app its account belongs to ([apps.NAME]): what its requests are counted, limited and answered as.
+    pub account_app: String,
 }
 
 pub struct NewDevice {
@@ -489,9 +491,10 @@ fn username_of(tx: &Connection, user: &UserId) -> rusqlite::Result<Option<String
     )
 }
 
-/// Whether a skeleton is reserved, in a transaction.
-fn is_reserved(tx: &Transaction<'_>, skeleton: &[u8]) -> rusqlite::Result<bool> {
-    tx.prepare_cached("SELECT 1 FROM name_reserved WHERE skeleton = CAST(?1 AS TEXT)")?.exists([skeleton])
+/// Whether a skeleton is reserved in `app`, in a transaction.
+fn is_reserved(tx: &Transaction<'_>, app: &str, skeleton: &[u8]) -> rusqlite::Result<bool> {
+    tx.prepare_cached("SELECT 1 FROM name_reserved WHERE app = ?1 AND skeleton = CAST(?2 AS TEXT)")?
+        .exists(params![app, skeleton])
 }
 
 /// The network's own errors (domain, code), which are not the app's: a lost, timed-out or refused connection, a
@@ -807,12 +810,12 @@ impl Db {
 
     // ---- reserved names (spec 2.2) ----
 
-    /// Stored names and their notes for the admin API.
-    pub fn reserved_state(&self) -> rusqlite::Result<serde_json::Value> {
+    /// An app's stored names and their notes for the admin API.
+    pub fn reserved_state(&self, app: &str) -> rusqlite::Result<serde_json::Value> {
         let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT spelling, note FROM name_reserved ORDER BY skeleton")?;
+        let mut stmt = conn.prepare("SELECT spelling, note FROM name_reserved WHERE app = ?1 ORDER BY skeleton")?;
         let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?
+            .query_map([app], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let notes: serde_json::Map<_, _> =
             rows.iter().filter_map(|(name, note)| Some((name.clone(), note.clone()?.into()))).collect();
@@ -820,40 +823,40 @@ impl Db {
         Ok(serde_json::json!({"names": names, "notes": notes}))
     }
 
-    pub async fn remove_reserved(&self, name: &str) -> rusqlite::Result<()> {
+    pub async fn remove_reserved(&self, app: &str, name: &str) -> rusqlite::Result<()> {
         let skeleton = oyip::net::handle::skeleton(name);
         if let Some(m) = &self.murm {
-            let stmt = statement("DELETE FROM name_reserved WHERE skeleton=?", params![skeleton])?;
+            let stmt = statement("DELETE FROM name_reserved WHERE app=? AND skeleton=?", params![app, skeleton])?;
             m.execute(stmt).await?;
             return Ok(());
         }
-        self.run("DELETE FROM name_reserved WHERE skeleton=?1", [skeleton])
+        self.run("DELETE FROM name_reserved WHERE app=?1 AND skeleton=?2", params![app, skeleton])
     }
 
-    /// Add names by skeleton, preserving existing spellings and notes. Returns how many were new.
-    pub async fn add_reserved(&self, names: &[Reserved], now: u64) -> rusqlite::Result<usize> {
-        self.reserve(names, false, now).await
+    /// Add names to `app`'s by skeleton, preserving existing spellings and notes. Returns how many were new.
+    pub async fn add_reserved(&self, app: &str, names: &[Reserved], now: u64) -> rusqlite::Result<usize> {
+        self.reserve(app, names, false, now).await
     }
 
-    /// Add names by skeleton or, for names already reserved, replace their note (`None` clears it); existing
-    /// spellings stay. Returns how many were new.
-    pub async fn set_reserved_notes(&self, names: &[Reserved], now: u64) -> rusqlite::Result<usize> {
-        self.reserve(names, true, now).await
+    /// Add names to `app`'s by skeleton or, for names already reserved, replace their note (`None` clears it);
+    /// existing spellings stay. Returns how many were new.
+    pub async fn set_reserved_notes(&self, app: &str, names: &[Reserved], now: u64) -> rusqlite::Result<usize> {
+        self.reserve(app, names, true, now).await
     }
 
-    async fn reserve(&self, names: &[Reserved], notes: bool, now: u64) -> rusqlite::Result<usize> {
+    async fn reserve(&self, app: &str, names: &[Reserved], notes: bool, now: u64) -> rusqlite::Result<usize> {
         if let Some(m) = &self.murm {
             let mut batch = Vec::new();
             for name in names {
                 let skeleton = oyip::net::handle::skeleton(&name.spelling);
                 batch.push(statement(
-                    "INSERT OR IGNORE INTO name_reserved(skeleton,spelling,note,created_at) VALUES(?,?,?,?)",
-                    params![skeleton, name.spelling, name.note, now],
+                    "INSERT OR IGNORE INTO name_reserved(app,skeleton,spelling,note,created_at) VALUES(?,?,?,?,?)",
+                    params![app, skeleton, name.spelling, name.note, now],
                 )?);
                 if notes {
                     batch.push(statement(
-                        "UPDATE name_reserved SET note=? WHERE skeleton=?",
-                        params![name.note, skeleton],
+                        "UPDATE name_reserved SET note=? WHERE app=? AND skeleton=?",
+                        params![name.note, app, skeleton],
                     )?);
                 }
             }
@@ -870,15 +873,16 @@ impl Db {
         }
         self.write(|tx| {
             let mut insert = tx.prepare_cached(
-                "INSERT OR IGNORE INTO name_reserved (skeleton, spelling, note, created_at) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT OR IGNORE INTO name_reserved (app, skeleton, spelling, note, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
-            let mut note = tx.prepare_cached("UPDATE name_reserved SET note=?2 WHERE skeleton=?1")?;
+            let mut note = tx.prepare_cached("UPDATE name_reserved SET note=?3 WHERE app=?1 AND skeleton=?2")?;
             let mut added = 0;
             for name in names {
                 let skeleton = oyip::net::handle::skeleton(&name.spelling);
-                let new = insert.execute(params![skeleton, name.spelling, name.note, now])?;
+                let new = insert.execute(params![app, skeleton, name.spelling, name.note, now])?;
                 if new == 0 && notes {
-                    note.execute(params![skeleton, name.note])?;
+                    note.execute(params![app, skeleton, name.note])?;
                 }
                 added += new;
             }
@@ -889,7 +893,8 @@ impl Db {
     // ---- users and devices ----
 
     pub fn device(&self, device: &DeviceId) -> rusqlite::Result<Option<Device>> {
-        let sql = "SELECT user_id, auth_key, last_seen_at, app, version, ohttp_at FROM account_device WHERE id = ?1";
+        let sql = "SELECT d.user_id, d.auth_key, d.last_seen_at, d.app, d.version, d.ohttp_at, coalesce(a.app, 'yo')
+             FROM account_device d LEFT JOIN account a ON a.id = d.user_id WHERE d.id = ?1";
         row(&self.conn(), sql, [device], |row| {
             Ok(Device {
                 user_id: array(row.get(0)?)?,
@@ -898,6 +903,7 @@ impl Db {
                 app: row.get(3)?,
                 version: row.get(4)?,
                 ohttp_at: row.get::<_, Option<i64>>(5)?.map(|at| at as u64),
+                account_app: row.get(6)?,
             })
         })
     }
@@ -1002,12 +1008,12 @@ impl Db {
         row(&self.conn(), "SELECT id FROM account WHERE account_key = ?1", [account_key], |row| array(row.get(0)?))
     }
 
-    /// Who has a username (by its skeleton), if anyone.
-    pub fn username_owner(&self, skeleton: &[u8]) -> rusqlite::Result<Option<UserId>> {
+    /// Who has a username (by its skeleton) in `app`, if anyone.
+    pub fn username_owner(&self, app: &str, skeleton: &[u8]) -> rusqlite::Result<Option<UserId>> {
         row(
             &self.conn(),
-            "SELECT user_id FROM account_name WHERE kind = ?1 AND value = ?2",
-            params![KIND_USERNAME, skeleton],
+            "SELECT user_id FROM account_name WHERE app = ?3 AND kind = ?1 AND value = ?2",
+            params![KIND_USERNAME, skeleton, app],
             |row| array(row.get(0)?),
         )
     }
@@ -1016,10 +1022,12 @@ impl Db {
         row(&self.conn(), "SELECT account_key FROM account WHERE id = ?1", [user], |row| array(row.get(0)?))
     }
 
-    /// Registers a device (spec 4.2): the current account key's user again, else a new user by a free name.
+    /// Registers a device (spec 4.2): the current account key's user again, else a new user of `app` by a name free in
+    /// it. An account key of another app's account is taken (`KeyTaken`): an account belongs to one app.
     #[allow(clippy::too_many_arguments)]
     pub async fn register(
         &self,
+        app: &str,
         skeleton: &[u8],
         spelling: &str,
         fresh: &UserId,
@@ -1032,7 +1040,19 @@ impl Db {
     ) -> rusqlite::Result<Write<(UserId, Option<String>, u8)>> {
         if let Some(murm) = &self.murm {
             let (registered, retired) = murm
-                .register(skeleton, spelling, fresh, account_key, device, prekeys, most, self.add_devices, replace, now)
+                .register(
+                    app,
+                    skeleton,
+                    spelling,
+                    fresh,
+                    account_key,
+                    device,
+                    prekeys,
+                    most,
+                    self.add_devices,
+                    replace,
+                    now,
+                )
                 .await?;
             self.settle(&retired).await;
             return Ok(registered);
@@ -1046,28 +1066,31 @@ impl Db {
             if taken {
                 return Ok(Write::Refused(Conflict::DeviceTaken));
             }
-            let restored: Option<UserId> =
-                row(tx, "SELECT id FROM account WHERE account_key = ?1", [account_key], |row| array(row.get(0)?))?;
+            let restored: Option<(UserId, String)> =
+                row(tx, "SELECT id, app FROM account WHERE account_key = ?1", [account_key], |row| {
+                    Ok((array(row.get(0)?)?, row.get(1)?))
+                })?;
             let user = match restored {
-                Some(user) => user,
+                Some((_, other)) if other != app => return Ok(Write::Refused(Conflict::KeyTaken)),
+                Some((user, _)) => user,
                 None => {
                     if tx.prepare_cached("SELECT 1 FROM account_key WHERE key = ?1")?.exists([account_key])? {
                         return Ok(Write::Refused(Conflict::KeyTaken));
                     }
                     let holder = tx
-                        .prepare_cached("SELECT 1 FROM account_name WHERE kind = ?1 AND value = ?2")?
-                        .exists(params![KIND_USERNAME, skeleton])?;
-                    if holder || is_reserved(tx, skeleton)? {
+                        .prepare_cached("SELECT 1 FROM account_name WHERE app = ?3 AND kind = ?1 AND value = ?2")?
+                        .exists(params![KIND_USERNAME, skeleton, app])?;
+                    if holder || is_reserved(tx, app, skeleton)? {
                         return Ok(Write::Refused(Conflict::UsernameTaken));
                     }
                     tx.execute(
-                        "INSERT INTO account (id, account_key, created_at) VALUES (?1, ?2, ?3)",
-                        params![fresh, account_key, now],
+                        "INSERT INTO account (id, account_key, created_at, app) VALUES (?1, ?2, ?3, ?4)",
+                        params![fresh, account_key, now, app],
                     )?;
                     tx.execute("INSERT INTO account_key (key, user_id) VALUES (?1, ?2)", params![account_key, fresh])?;
                     tx.execute(
-                        "INSERT INTO account_name (kind, value, user_id, spelling) VALUES (?1, ?2, ?3, ?4)",
-                        params![KIND_USERNAME, skeleton, fresh, spelling],
+                        "INSERT INTO account_name (app, kind, value, user_id, spelling) VALUES (?5, ?1, ?2, ?3, ?4)",
+                        params![KIND_USERNAME, skeleton, fresh, spelling, app],
                     )?;
                     *fresh
                 }
@@ -1244,18 +1267,27 @@ impl Db {
         }
     }
 
-    /// Whether a username (by its skeleton) belongs to anyone or is reserved: what registration would find taken.
-    pub fn username_taken(&self, skeleton: &[u8]) -> rusqlite::Result<bool> {
+    /// Whether a username (by its skeleton) belongs to anyone in `app` or is reserved there: what registration would
+    /// find taken.
+    pub fn username_taken(&self, app: &str, skeleton: &[u8]) -> rusqlite::Result<bool> {
         self.conn()
             .prepare_cached(
-                "SELECT 1 FROM account_name WHERE kind = ?1 AND value = ?2
-                 UNION ALL SELECT 1 FROM name_reserved WHERE skeleton = CAST(?2 AS TEXT)",
+                "SELECT 1 FROM account_name WHERE app = ?3 AND kind = ?1 AND value = ?2
+                 UNION ALL SELECT 1 FROM name_reserved WHERE app = ?3 AND skeleton = CAST(?2 AS TEXT)",
             )?
-            .exists(params![KIND_USERNAME, skeleton])
+            .exists(params![KIND_USERNAME, skeleton, app])
     }
 
-    /// A user by a handle as stored: id, account key, devices and, if `take`, a bundle per device (spec 3.1).
-    pub async fn lookup(&self, kind: u8, value: &[u8], take: bool, except: &[Key]) -> rusqlite::Result<Option<Found>> {
+    /// A user of `app` by a handle as stored: id, account key, devices and, if `take`, a bundle per device (spec
+    /// 3.1). Another app's account is not found: apps never see each other's.
+    pub async fn lookup(
+        &self,
+        app: &str,
+        kind: u8,
+        value: &[u8],
+        take: bool,
+        except: &[Key],
+    ) -> rusqlite::Result<Option<Found>> {
         if let Some(murm) = &self.murm {
             // Account metadata is read here, after a read barrier: a copy behind the others (a follower lagging,
             // a leader cut off, a hub back from a split) would answer "not on Yo" for a new account, or the old
@@ -1267,12 +1299,19 @@ impl Db {
                 let conn = conn.transaction()?;
                 let id = |row: &rusqlite::Row<'_>| array(row.get(0)?);
                 let user: Option<UserId> = match kind {
-                    KIND_USER => row(&conn, "SELECT id FROM account WHERE id = ?1", [value], id)?,
-                    KIND_ACCOUNT_KEY => row(&conn, "SELECT id FROM account WHERE account_key = ?1", [value], id)?,
+                    KIND_USER => {
+                        row(&conn, "SELECT id FROM account WHERE id = ?1 AND app = ?2", params![value, app], id)?
+                    }
+                    KIND_ACCOUNT_KEY => row(
+                        &conn,
+                        "SELECT id FROM account WHERE account_key = ?1 AND app = ?2",
+                        params![value, app],
+                        id,
+                    )?,
                     _ => row(
                         &conn,
-                        "SELECT user_id FROM account_name WHERE kind = ?1 AND value = ?2",
-                        params![kind, value],
+                        "SELECT user_id FROM account_name WHERE app = ?3 AND kind = ?1 AND value = ?2",
+                        params![kind, value, app],
                         id,
                     )?,
                 };
@@ -1308,9 +1347,16 @@ impl Db {
         self.write(|tx| {
             let id = |row: &rusqlite::Row<'_>| array(row.get(0)?);
             let user: Option<UserId> = match kind {
-                KIND_USER => row(tx, "SELECT id FROM account WHERE id = ?1", [value], id)?,
-                KIND_ACCOUNT_KEY => row(tx, "SELECT id FROM account WHERE account_key = ?1", [value], id)?,
-                _ => row(tx, "SELECT user_id FROM account_name WHERE kind = ?1 AND value = ?2", params![kind, value], id)?,
+                KIND_USER => row(tx, "SELECT id FROM account WHERE id = ?1 AND app = ?2", params![value, app], id)?,
+                KIND_ACCOUNT_KEY => {
+                    row(tx, "SELECT id FROM account WHERE account_key = ?1 AND app = ?2", params![value, app], id)?
+                }
+                _ => row(
+                    tx,
+                    "SELECT user_id FROM account_name WHERE app = ?3 AND kind = ?1 AND value = ?2",
+                    params![kind, value, app],
+                    id,
+                )?,
             };
             let Some(user) = user else { return Ok(None) };
             let Some(Roster { account_key, devices: roster_devices }) = roster(tx, &user)? else { return Ok(None) };
@@ -1413,20 +1459,29 @@ impl Db {
 
     // ---- groups (spec 3.4) ----
 
-    /// A new group at revision 1; false if its id is taken, or was a group that ended.
-    pub async fn create_group(&self, id: &[u8], params: &[u8], state: &[u8], now: u64) -> rusqlite::Result<bool> {
-        const SQL: &str = "INSERT OR IGNORE INTO grp (id, params, revision, state, updated_at, created_at)
-             SELECT ?1, ?2, 1, ?3, ?4, ?4 WHERE NOT EXISTS (SELECT 1 FROM grp_gone WHERE id = ?1)";
+    /// A new group of `app` at revision 1; false if its id is taken (in any app), or was a group that ended.
+    pub async fn create_group(
+        &self,
+        app: &str,
+        id: &[u8],
+        params: &[u8],
+        state: &[u8],
+        now: u64,
+    ) -> rusqlite::Result<bool> {
+        const SQL: &str = "INSERT OR IGNORE INTO grp (id, params, revision, state, updated_at, created_at, app)
+             SELECT ?1, ?2, 1, ?3, ?4, ?4, ?5 WHERE NOT EXISTS (SELECT 1 FROM grp_gone WHERE id = ?1)";
         if let Some(m) = &self.murm {
-            let stmt = statement(SQL, params![id, params, state, now as i64])?;
+            let stmt = statement(SQL, params![id, params, state, now as i64, app])?;
             return Ok(m.execute(stmt).await?.changes == 1);
         }
-        self.one_changed(SQL, params![id, params, state, now as i64])
+        self.one_changed(SQL, params![id, params, state, now as i64, app])
     }
 
-    /// A group's params and state.
-    pub fn group(&self, id: &[u8]) -> rusqlite::Result<Option<(Vec<u8>, Vec<u8>)>> {
-        row(&self.conn(), "SELECT params, state FROM grp WHERE id = ?1", [id], |row| Ok((row.get(0)?, row.get(1)?)))
+    /// A group's params and state, if it is `app`'s: another app's group is none to it.
+    pub fn group(&self, app: &str, id: &[u8]) -> rusqlite::Result<Option<(Vec<u8>, Vec<u8>)>> {
+        row(&self.conn(), "SELECT params, state FROM grp WHERE id = ?1 AND app = ?2", params![id, app], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
     }
 
     /// A group's next revision, only if it is still at `revision` (compare and swap). With Murmur, `digest` (the
@@ -1506,9 +1561,10 @@ impl Db {
         Ok(stored == 1)
     }
 
-    /// Stores an install's message to the operator, up to 1000 messages a thread.
+    /// Stores an install's message to the operator of `app`, up to 1000 messages a thread.
     pub fn support_message(
         &self,
+        app: &str,
         install: &Install,
         text: &str,
         app_version: &str,
@@ -1516,24 +1572,28 @@ impl Db {
     ) -> rusqlite::Result<Write<()>> {
         self.local_write(|tx| {
             // A full thread is retained, never silently trimmed.
-            let count: i64 =
-                tx.query_row("SELECT count(*) FROM support WHERE install = ?1", [install], |r| r.get(0))?;
+            let count: i64 = tx.query_row(
+                "SELECT count(*) FROM support WHERE install = ?1 AND app = ?2",
+                params![install, app],
+                |r| r.get(0),
+            )?;
             if count >= 1000 {
                 return Ok(Write::Refused(Conflict::SupportFull));
             }
             tx.execute(
-                "INSERT INTO support(install,from_team,text,created_at,app_version) VALUES (?1,0,?2,?3,?4)",
-                params![install, text, now, app_version],
+                "INSERT INTO support(install,from_team,text,created_at,app_version,app) VALUES (?1,0,?2,?3,?4,?5)",
+                params![install, text, now, app_version, app],
             )?;
             Ok(Write::Done(()))
         })
     }
 
-    pub fn support_thread(&self, install: &Install) -> rusqlite::Result<oyip::net::api::SupportThread> {
+    /// An install's thread with the operator of `app`.
+    pub fn support_thread(&self, app: &str, install: &Install) -> rusqlite::Result<oyip::net::api::SupportThread> {
         let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT id,from_team,text,created_at,coalesce(read_at,0) FROM support WHERE install=?1 ORDER BY created_at,id")?;
+        let mut stmt = conn.prepare("SELECT id,from_team,text,created_at,coalesce(read_at,0) FROM support WHERE install=?1 AND app=?2 ORDER BY created_at,id")?;
         let messages = stmt
-            .query_map([install], |r| {
+            .query_map(params![install, app], |r| {
                 Ok(oyip::net::api::SupportMessage {
                     id: r.get(0)?,
                     from_team: r.get(1)?,
@@ -1548,17 +1608,25 @@ impl Db {
     }
 
     /// The team's answers read by the install (`from_team`), or the install's messages handled by the operator.
-    pub fn support_read(&self, install: &Install, from_team: bool, through: u64, now: u64) -> rusqlite::Result<()> {
-        const SQL: &str = "UPDATE support SET read_at=CASE WHEN ?3 THEN coalesce(read_at,?1) ELSE read_at END, done_at=CASE WHEN ?3 THEN done_at ELSE ?1 END WHERE install=?2 AND from_team=?3 AND id<=?4";
+    pub fn support_read(
+        &self,
+        app: Option<&str>,
+        install: &Install,
+        from_team: bool,
+        through: u64,
+        now: u64,
+    ) -> rusqlite::Result<()> {
+        const SQL: &str = "UPDATE support SET read_at=CASE WHEN ?3 THEN coalesce(read_at,?1) ELSE read_at END, done_at=CASE WHEN ?3 THEN done_at ELSE ?1 END WHERE install=?2 AND from_team=?3 AND id<=?4 AND (?5 IS NULL OR app=?5)";
 
-        self.conn().execute(SQL, params![now, install, from_team, through])?;
+        self.conn().execute(SQL, params![now, install, from_team, through, app])?;
         Ok(())
     }
 
     /// The operator's answer, to a thread the install began; false for none, or a full one.
     pub fn support_reply(&self, install: &Install, text: &str, now: u64) -> rusqlite::Result<bool> {
-        const SQL: &str = "INSERT INTO support(install,from_team,text,created_at)
-            SELECT ?1,1,?2,?3 WHERE EXISTS (SELECT 1 FROM support WHERE install=?1)
+        const SQL: &str = "INSERT INTO support(install,from_team,text,created_at,app)
+            SELECT ?1,1,?2,?3,(SELECT app FROM support WHERE install=?1 LIMIT 1)
+            WHERE EXISTS (SELECT 1 FROM support WHERE install=?1)
             AND (SELECT count(*) FROM support WHERE install=?1)<1000";
 
         let conn = self.conn();
@@ -1569,11 +1637,11 @@ impl Db {
     pub fn support_threads(&self) -> rusqlite::Result<serde_json::Value> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT lower(hex(s.install)),max(s.created_at),sum(s.from_team=0 AND s.done_at IS NULL)
+            "SELECT lower(hex(s.install)),max(s.created_at),sum(s.from_team=0 AND s.done_at IS NULL),min(s.app)
             FROM support s GROUP BY s.install
             ORDER BY (sum(s.from_team=0 AND s.done_at IS NULL)>0) DESC,max(s.created_at) DESC LIMIT 999",
         )?;
-        let rows: Vec<_> = stmt.query_map([], |r| Ok(serde_json::json!({"install":r.get::<_,String>(0)?,"at":r.get::<_,i64>(1)?,"unread":r.get::<_,i64>(2)?})))?.collect::<rusqlite::Result<_>>()?;
+        let rows: Vec<_> = stmt.query_map([], |r| Ok(serde_json::json!({"install":r.get::<_,String>(0)?,"at":r.get::<_,i64>(1)?,"unread":r.get::<_,i64>(2)?,"app":r.get::<_,String>(3)?})))?.collect::<rusqlite::Result<_>>()?;
         Ok(serde_json::json!(rows))
     }
 
@@ -2543,7 +2611,7 @@ mod tests {
     fn register(db: &Db, name: &[u8], key: u8, n: u8, now: u64) -> Write<(UserId, Option<String>, u8)> {
         let spelling = std::str::from_utf8(name).unwrap();
         let skeleton = oyip::net::handle::skeleton(spelling);
-        db.register(skeleton.as_bytes(), spelling, &[n; 16], &[key; 32], &device(n), &prekeys(0), 100, None, now)
+        db.register("yo", skeleton.as_bytes(), spelling, &[n; 16], &[key; 32], &device(n), &prekeys(0), 100, None, now)
             .wait()
             .unwrap()
     }
@@ -2640,7 +2708,7 @@ mod tests {
             for _ in 0..2 {
                 let db = Db::open(path.to_str().unwrap()).unwrap();
                 let conn = db.conn();
-                assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 11);
+                assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 12);
                 let message: (String, String, i64) = conn
                     .query_row("SELECT text,app_version,created_at FROM support WHERE id=10", [], |r| {
                         Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -2723,19 +2791,22 @@ mod tests {
         let db = Db::open(":memory:").unwrap();
         let phone = [7; 16];
         assert!(!db.support_reply(&phone, "nobody wrote", 1).unwrap(), "no thread, no answer");
-        db.support_message(&phone, "hi", "1", 1).unwrap();
+        db.support_message("yo", &phone, "hi", "1", 1).unwrap();
         assert!(db.support_reply(&phone, "reply", 2).unwrap());
-        db.support_read(&phone, false, 100, 3).unwrap();
-        assert_eq!(db.support_thread(&phone).unwrap().unread, 1);
-        assert!(db.support_thread(&[8; 16]).unwrap().messages.is_empty(), "another install sees nothing of it");
-        db.support_read(&phone, true, 2, 4).unwrap();
-        assert_eq!(db.support_thread(&phone).unwrap().unread, 0);
+        db.support_read(Some("yo"), &phone, false, 100, 3).unwrap();
+        assert_eq!(db.support_thread("yo", &phone).unwrap().unread, 1);
+        assert!(db.support_thread("yo", &[8; 16]).unwrap().messages.is_empty(), "another install sees nothing of it");
+        db.support_read(Some("yo"), &phone, true, 2, 4).unwrap();
+        assert_eq!(db.support_thread("yo", &phone).unwrap().unread, 0);
         for _ in 2..1000 {
-            db.support_message(&phone, "hi", "1", 5).unwrap();
+            db.support_message("yo", &phone, "hi", "1", 5).unwrap();
         }
-        assert!(matches!(db.support_message(&phone, "full", "1", 6).unwrap(), Write::Refused(Conflict::SupportFull)));
+        assert!(matches!(
+            db.support_message("yo", &phone, "full", "1", 6).unwrap(),
+            Write::Refused(Conflict::SupportFull)
+        ));
         assert!(!db.support_reply(&phone, "full", 6).unwrap());
-        assert_eq!(db.support_thread(&phone).unwrap().messages.len(), 1000);
+        assert_eq!(db.support_thread("yo", &phone).unwrap().messages.len(), 1000);
         let threads = db.support_threads().unwrap();
         assert_eq!(threads[0]["install"], "07".repeat(16));
     }
@@ -3009,7 +3080,7 @@ mod tests {
         for _ in 0..2 {
             let db = Db::open(path.to_str().unwrap()).unwrap();
             let conn = db.conn();
-            assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 11);
+            assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 12);
             let rows: Vec<(String, String, i64, i64)> = conn
                 .prepare("SELECT metric, key, hour, value FROM stat ORDER BY metric, key, hour")
                 .unwrap()
@@ -3069,7 +3140,7 @@ mod tests {
         for _ in 0..2 {
             let db = Db::open(path).unwrap();
             let conn = db.conn();
-            assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 11);
+            assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 12);
             let threads: Vec<(Vec<u8>, i64)> = conn
                 .prepare("SELECT install, count(*) FROM support GROUP BY install ORDER BY min(id)")
                 .unwrap()
@@ -3102,7 +3173,7 @@ mod tests {
         assert!(matches!(db.add_prekeys(&[1; 16], &more, 3).wait().unwrap(), Write::Done(())));
         assert!(matches!(db.add_prekeys(&[1; 16], &more, 3).wait().unwrap(), Write::Done(())));
         assert_eq!(db.prekeys_left(&[1; 16]).unwrap(), 2);
-        let bundle = |db: &Db| db.lookup(KIND_USER, &leo, true, &[]).wait().unwrap().unwrap().bundles.remove(0);
+        let bundle = |db: &Db| db.lookup("yo", KIND_USER, &leo, true, &[]).wait().unwrap().unwrap().bundles.remove(0);
         let first = bundle(&db);
         assert_eq!((first.registration_id, first.signed.id, first.kyber.id), (1, 1, 100));
         assert_eq!(first.one_time.map(|p| p.id), Some(10));
@@ -3114,21 +3185,21 @@ mod tests {
         let last = bundle(&db);
         assert_eq!((last.kyber.id, last.one_time), (2, None), "the last resort, no one-time key left");
         // Of a device asked not to hand out, nothing; and nothing taken by a lookup without prekeys.
-        assert!(db.lookup(KIND_USER, &leo, true, &[[1; 32]]).wait().unwrap().unwrap().bundles.is_empty());
+        assert!(db.lookup("yo", KIND_USER, &leo, true, &[[1; 32]]).wait().unwrap().unwrap().bundles.is_empty());
         db.conn().execute("DELETE FROM account_prekey", []).unwrap();
-        let found = db.lookup(KIND_USER, &leo, true, &[]).wait().unwrap().unwrap();
+        let found = db.lookup("yo", KIND_USER, &leo, true, &[]).wait().unwrap().unwrap();
         assert_eq!((found.devices.len(), found.bundles.len()), (1, 0), "a device without prekeys: no bundle");
     }
 
     fn reserve(db: &Db, names: &[&str]) -> usize {
         let names: Vec<Reserved> = names.iter().map(|n| Reserved { spelling: n.to_string(), note: None }).collect();
-        db.add_reserved(&names, 0).wait().unwrap()
+        db.add_reserved("yo", &names, 0).wait().unwrap()
     }
 
     /// The spelling a lookup by any spelling of the name answers.
     fn spelling(db: &Db, name: &str) -> Option<String> {
         let skeleton = oyip::net::handle::skeleton(name);
-        db.lookup(KIND_USERNAME, skeleton.as_bytes(), false, &[]).wait().unwrap().and_then(|found| found.username)
+        db.lookup("yo", KIND_USERNAME, skeleton.as_bytes(), false, &[]).wait().unwrap().and_then(|found| found.username)
     }
 
     #[test]
@@ -3138,9 +3209,12 @@ mod tests {
         for other in ["yogpt", "YOGPT", "Y0GPT", "yoGpt"] {
             assert!(matches!(register(&db, other.as_bytes(), 2, 2, 0), Write::Refused(Conflict::UsernameTaken)));
             assert_eq!(spelling(&db, other).as_deref(), Some("YoGPT"), "{other}");
-            assert!(db.username_taken(oyip::net::handle::skeleton(other).as_bytes()).unwrap());
+            assert!(db.username_taken("yo", oyip::net::handle::skeleton(other).as_bytes()).unwrap());
         }
-        assert_eq!(db.lookup(KIND_USER, &gpt, false, &[]).wait().unwrap().unwrap().username.as_deref(), Some("YoGPT"));
+        assert_eq!(
+            db.lookup("yo", KIND_USER, &gpt, false, &[]).wait().unwrap().unwrap().username.as_deref(),
+            Some("YoGPT")
+        );
         // A new phone registering the name in another spelling keeps the spelling the user has.
         assert_eq!(user(register(&db, b"yogpt", 1, 3, 0)), gpt);
         assert_eq!(spelling(&db, "YoGPT").as_deref(), Some("YoGPT"));
@@ -3150,11 +3224,11 @@ mod tests {
     fn a_reserved_name_cannot_be_claimed() {
         let db = Db::open(":memory:").unwrap();
         reserve(&db, &["Admin", "Support"]);
-        assert!(db.username_taken(b"ADMIN").unwrap());
+        assert!(db.username_taken("yo", b"ADMIN").unwrap());
         assert!(matches!(register(&db, b"Admin", 2, 2, 0), Write::Refused(Conflict::UsernameTaken)));
-        db.remove_reserved("Adm1n").wait().unwrap();
-        assert!(!db.username_taken(b"ADMIN").unwrap());
-        assert_eq!(db.reserved_state().unwrap()["names"], serde_json::json!(["Support"]));
+        db.remove_reserved("yo", "Adm1n").wait().unwrap();
+        assert!(!db.username_taken("yo", b"ADMIN").unwrap());
+        assert_eq!(db.reserved_state("yo").unwrap()["names"], serde_json::json!(["Support"]));
     }
 
     #[test]
@@ -3418,7 +3492,7 @@ mod tests {
                 .unwrap();
         }
         let db = Db::open(path).unwrap();
-        assert!(db.create_group(&[2], &[], &[], 7).wait().unwrap());
+        assert!(db.create_group("yo", &[2], &[], &[], 7).wait().unwrap());
         let made: Vec<Option<i64>> = db
             .conn()
             .prepare("SELECT created_at FROM grp ORDER BY id")
@@ -3438,15 +3512,19 @@ mod tests {
         let noted = |name: &str, note: Option<&str>| Reserved { spelling: name.into(), note: note.map(str::to_owned) };
         reserve(&db, &["Admin"]);
         assert_eq!(
-            db.set_reserved_notes(&[noted("ADM1N", Some("role")), noted("Open", Some("app"))], 0).wait().unwrap(),
+            db.set_reserved_notes("yo", &[noted("ADM1N", Some("role")), noted("Open", Some("app"))], 0).wait().unwrap(),
             1
         );
-        assert_eq!(db.reserved_state().unwrap()["notes"], serde_json::json!({"Admin": "role", "Open": "app"}));
-        assert_eq!(db.add_reserved(&[noted("admin", Some("ignored"))], 0).wait().unwrap(), 0, "plain adds keep notes");
-        db.set_reserved_notes(&[noted("open", None)], 0).wait().unwrap();
-        assert_eq!(db.reserved_state().unwrap()["names"], serde_json::json!(["Admin", "Open"]));
-        assert_eq!(db.reserved_state().unwrap()["notes"], serde_json::json!({"Admin": "role"}));
-        assert!(db.username_taken(oyip::net::handle::skeleton("open").as_bytes()).unwrap());
+        assert_eq!(db.reserved_state("yo").unwrap()["notes"], serde_json::json!({"Admin": "role", "Open": "app"}));
+        assert_eq!(
+            db.add_reserved("yo", &[noted("admin", Some("ignored"))], 0).wait().unwrap(),
+            0,
+            "plain adds keep notes"
+        );
+        db.set_reserved_notes("yo", &[noted("open", None)], 0).wait().unwrap();
+        assert_eq!(db.reserved_state("yo").unwrap()["names"], serde_json::json!(["Admin", "Open"]));
+        assert_eq!(db.reserved_state("yo").unwrap()["notes"], serde_json::json!({"Admin": "role"}));
+        assert!(db.username_taken("yo", oyip::net::handle::skeleton("open").as_bytes()).unwrap());
     }
 
     #[test]
@@ -3462,7 +3540,7 @@ mod tests {
                 matches!(register(&db, name.as_bytes(), 2, 2, 0), Write::Refused(Conflict::UsernameTaken)),
                 "{name}"
             );
-            assert!(db.username_taken(oyip::net::handle::skeleton(name).as_bytes()).unwrap(), "{name}");
+            assert!(db.username_taken("yo", oyip::net::handle::skeleton(name).as_bytes()).unwrap(), "{name}");
         }
         // Who had the name before it was reserved keeps it: found, registered again on a new phone.
         assert_eq!(spelling(&db, "moderator").as_deref(), Some("Moderator"));
@@ -3526,7 +3604,7 @@ mod tests {
         assert!(db.backup(&[1; 16]).unwrap().is_none(), "the words' backups are gone");
         assert_eq!(db.account_key(&[1; 16]).unwrap(), Some(curve), "its Curve25519 form");
         assert_eq!(spelling(&db, "Christopher").as_deref(), Some("CHRISTOPHER"));
-        let found = db.lookup(KIND_USER, &[1; 16], true, &[]).wait().unwrap().unwrap();
+        let found = db.lookup("yo", KIND_USER, &[1; 16], true, &[]).wait().unwrap().unwrap();
         assert_eq!(found.devices, vec![api::Device { key: [1; 32], id: 1 }], "the device, number 1");
         assert!(found.bundles.is_empty(), "without prekeys");
         assert!(db.fetch(&[1; 16], 10).wait().unwrap().is_empty(), "the envelopes of then are gone");
@@ -3545,10 +3623,10 @@ mod tests {
         let db = Db::open(&path).unwrap();
         let skeleton = oyip::net::handle::skeleton("Christopher");
         let again = db
-            .register(skeleton.as_bytes(), "Christopher", &[9; 16], &curve, &device(9), &prekeys(0), 100, None, 0)
+            .register("yo", skeleton.as_bytes(), "Christopher", &[9; 16], &curve, &device(9), &prekeys(0), 100, None, 0)
             .wait();
         assert_eq!(user(again.unwrap()), [1; 16]);
-        assert_eq!(db.lookup(KIND_USER, &[1; 16], true, &[]).wait().unwrap().unwrap().bundles.len(), 1);
+        assert_eq!(db.lookup("yo", KIND_USER, &[1; 16], true, &[]).wait().unwrap().unwrap().bundles.len(), 1);
         assert_eq!(db.audit().unwrap(), []);
         drop(db);
         for suffix in ["", "-wal", "-shm"] {
@@ -3568,7 +3646,9 @@ mod tests {
         let mut db = Db::open(":memory:").unwrap();
         db.add_devices = true;
         let add = |n, now| {
-            db.register(b"test", "Test", &[1; 16], &[2; 32], &device(n), &prekeys(0), 100, None, now).wait().unwrap()
+            db.register("yo", b"test", "Test", &[1; 16], &[2; 32], &device(n), &prekeys(0), 100, None, now)
+                .wait()
+                .unwrap()
         };
         for n in 1..=16 {
             assert!(matches!(add(n, 0), Write::Done((_, _, slot)) if slot == n));
@@ -3581,7 +3661,7 @@ mod tests {
         // The 17th: refused, nothing retired, every device keeps its mail.
         assert!(matches!(add(17, 7_200_000), Write::Refused(Conflict::DeviceLimit)));
         assert!(matches!(add(2, 7_200_001), Write::Refused(Conflict::DeviceTaken)));
-        let found = db.lookup(KIND_USER, &[1; 16], true, &[]).wait().unwrap().unwrap();
+        let found = db.lookup("yo", KIND_USER, &[1; 16], true, &[]).wait().unwrap().unwrap();
         assert_eq!(found.devices.len(), 16);
         assert_eq!(found.bundles.len(), 16);
         for n in 1..=16 {
@@ -3593,7 +3673,7 @@ mod tests {
 
         // The owner's choice: the 17th in place of number 5, which is gone (410) with its mail.
         let replacing = db
-            .register(b"test", "Test", &[1; 16], &[2; 32], &device(17), &prekeys(0), 100, Some(5), 7_200_002)
+            .register("yo", b"test", "Test", &[1; 16], &[2; 32], &device(17), &prekeys(0), 100, Some(5), 7_200_002)
             .wait()
             .unwrap();
         assert!(matches!(replacing, Write::Done((_, _, 5))));
@@ -3603,17 +3683,17 @@ mod tests {
 
         db.add_devices = false;
         let replaced = db
-            .register(b"test", "Test", &[1; 16], &[2; 32], &device(18), &prekeys(0), 100, None, 8_000_000)
+            .register("yo", b"test", "Test", &[1; 16], &[2; 32], &device(18), &prekeys(0), 100, None, 8_000_000)
             .wait()
             .unwrap();
         assert!(matches!(replaced, Write::Done((_, _, 1))));
-        assert_eq!(db.lookup(KIND_USER, &[1; 16], false, &[]).wait().unwrap().unwrap().devices.len(), 1);
+        assert_eq!(db.lookup("yo", KIND_USER, &[1; 16], false, &[]).wait().unwrap().unwrap().devices.len(), 1);
     }
 
     #[test]
     fn one_failed_delivery_does_not_undo_other_items() {
         let db = Db::open(":memory:").unwrap();
-        db.register(b"test", "Test", &[1; 16], &[2; 32], &device(1), &prekeys(0), 100, None, 0).wait().unwrap();
+        db.register("yo", b"test", "Test", &[1; 16], &[2; 32], &device(1), &prekeys(0), 100, None, 0).wait().unwrap();
         db.conn()
             .execute_batch(
                 "CREATE TRIGGER refuse_envelope BEFORE INSERT ON message
@@ -3644,7 +3724,9 @@ mod tests {
         let mut db = Db::open(":memory:").unwrap();
         db.add_devices = true;
         for n in 1..=3 {
-            db.register(b"test", "Test", &[1; 16], &[2; 32], &device(n), &prekeys(0), 100, None, 0).wait().unwrap();
+            db.register("yo", b"test", "Test", &[1; 16], &[2; 32], &device(n), &prekeys(0), 100, None, 0)
+                .wait()
+                .unwrap();
         }
         let keys = |ns: &[u8]| ns.iter().map(|n| device(*n).device_key).collect::<Vec<_>>();
         let hash = |ns: &[u8]| oyip::net::devices::hash(&[2; 32], &keys(ns));
@@ -3713,7 +3795,7 @@ mod tests {
         assert!(
             matches!(register(&db, b"MIA", 1, 4, 0), Write::Done((user, Some(name), _)) if user == first && name == "LEO")
         );
-        assert!(db.username_taken(b"LEO").unwrap() && !db.username_taken(b"MIA").unwrap());
+        assert!(db.username_taken("yo", b"LEO").unwrap() && !db.username_taken("yo", b"MIA").unwrap());
     }
 
     /// U1: a name kept under the skeleton of before (with U+200D or tags in it) gets today's at the next start and is
@@ -3746,7 +3828,7 @@ mod tests {
             )
             .unwrap();
         schema::upgrade(&mut db.conn()).unwrap();
-        let owner = |name: &str| db.username_owner(oyip::net::handle::skeleton(name).as_bytes()).unwrap();
+        let owner = |name: &str| db.username_owner("yo", oyip::net::handle::skeleton(name).as_bytes()).unwrap();
         assert_eq!(owner(second), Some(other), "today's skeleton: found");
         assert_eq!(owner(apart), Some(taken), "the name that had it keeps it");
         assert_eq!(owner(joined), Some(taken), "one skeleton, one name");
@@ -3766,7 +3848,7 @@ mod tests {
         assert!(
             matches!(register(&db, b"LEO", 1, 2, 0), Write::Done((user, Some(name), _)) if user == leo && name == "Leon")
         );
-        assert!(!db.username_taken(b"LEO").unwrap());
+        assert!(!db.username_taken("yo", b"LEO").unwrap());
         // The old name someone else's now: still Leon.
         let mia = user(register(&db, b"LEO", 3, 3, 0));
         assert_ne!(mia, leo);
@@ -3868,7 +3950,9 @@ mod tests {
         let mut dan = device(4);
         (dan.push_platform, dan.push_token) = (1, b"phone".to_vec());
         let skeleton = oyip::net::handle::skeleton("DAN");
-        db.register(skeleton.as_bytes(), "DAN", &[4; 16], &[4; 32], &dan, &prekeys(0), 100, None, 0).wait().unwrap();
+        db.register("yo", skeleton.as_bytes(), "DAN", &[4; 16], &[4; 32], &dan, &prekeys(0), 100, None, 0)
+            .wait()
+            .unwrap();
         assert_eq!(token(2), (0, Vec::new()));
         assert_eq!(token(4), (1, b"phone".to_vec()));
         // Signing out sets no token: nobody else's is cleared.
@@ -3890,8 +3974,8 @@ mod tests {
         // Deleted: nothing is written for a user that is no more.
         assert!(matches!(db.delete_account(&[2; 16], 1).wait().unwrap(), Write::Done(())));
         assert!(gone(db.add_prekeys(&[2; 16], &prekeys(1), 100).wait().unwrap()));
-        assert!(db.lookup(KIND_USER, &leo, false, &[]).wait().unwrap().is_none());
-        assert!(!db.username_taken(b"LEO").unwrap());
+        assert!(db.lookup("yo", KIND_USER, &leo, false, &[]).wait().unwrap().is_none());
+        assert!(!db.username_taken("yo", b"LEO").unwrap());
         assert_eq!(db.audit().unwrap(), []);
     }
 
@@ -4132,13 +4216,13 @@ mod tests {
             };
             db.deliver(&[incoming], 0, 10).wait().unwrap();
             db.report(&[5; 16], &leo, 1, 0).wait().unwrap();
-            db.support_message(&[5; 16], "hi", "1", 0).unwrap();
+            db.support_message("yo", &[5; 16], "hi", "1", 0).unwrap();
             db.diagnostic("crash", &legacy_crash("trace", "1"), Some(&[5; 16]), 7).unwrap();
             reserve(&db, &["Admin"]);
             db.count_events(crate::now_ms(), &[("yo-in", 1)]).unwrap();
             let quota = BlobQuota { per_day: 10, bytes_per_day: 1 << 20, stored: 1 << 20 };
             db.put_blob(&leo, &[9; 16], 100, 2, 5, &quota).unwrap();
-            assert!(db.create_group(&[2], &[], &[], 7).wait().unwrap());
+            assert!(db.create_group("yo", &[2], &[], &[], 7).wait().unwrap());
             let conn = db.conn();
             conn.execute_batch(
                 "INSERT INTO account_device_gone VALUES (X'02', 1);
@@ -4162,7 +4246,7 @@ mod tests {
         for _ in 0..2 {
             let db = Db::open(&path).unwrap();
             let conn = db.conn();
-            assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 11);
+            assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 12);
             for (n, (old, new)) in before.iter().zip(schema::RENAMED) {
                 assert_eq!(count(&conn, new), *n, "{new}");
                 assert!(!conn.prepare("SELECT 1 FROM sqlite_master WHERE name = ?1").unwrap().exists([old]).unwrap());
@@ -4177,6 +4261,7 @@ mod tests {
             assert_eq!(
                 names,
                 [
+                    "account_by_app",
                     "account_device_by_user",
                     "account_key_by_user",
                     "account_name_by_user",
@@ -4216,7 +4301,7 @@ mod tests {
             }
             drop(conn);
             assert_eq!(db.audit().unwrap(), []);
-            assert_eq!(db.support_thread(&[5; 16]).unwrap().messages.len(), 1);
+            assert_eq!(db.support_thread("yo", &[5; 16]).unwrap().messages.len(), 1);
         }
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{path}{suffix}"));
@@ -4239,7 +4324,10 @@ mod tests {
             db.deliver(&[incoming], 0, 10).wait().unwrap();
             let reported = |install: &Install, whom: &UserId| db.report(install, whom, 1, 0).wait().unwrap();
             assert_eq!((reported(&[5; 16], &mia), reported(&[6; 16], &leo)), (true, true));
-            assert!(matches!(db.support_message(&[5; 16], "more colors", "1.0 (1)", 0).unwrap(), Write::Done(())));
+            assert!(matches!(
+                db.support_message("yo", &[5; 16], "more colors", "1.0 (1)", 0).unwrap(),
+                Write::Done(())
+            ));
             if admin {
                 assert_eq!(db.admin_delete_user(&leo, 1).wait().unwrap(), Some(Vec::new()));
                 assert_eq!(db.admin_delete_user(&leo, 1).wait().unwrap(), None);
@@ -4247,7 +4335,7 @@ mod tests {
                 assert!(matches!(db.delete_account(&[1; 16], 1).wait().unwrap(), Write::Done(())));
             }
             assert!(db.is_gone(&[1; 16]).unwrap(), "its device learns that the account is gone");
-            assert!(db.lookup(KIND_USER, &leo, false, &[]).wait().unwrap().is_none());
+            assert!(db.lookup("yo", KIND_USER, &leo, false, &[]).wait().unwrap().is_none());
             assert!(db.backup(&leo).unwrap().is_none() && db.backup(&[9; 16]).unwrap().is_none());
             assert!(db.fetch(&[1; 16], 10).wait().unwrap().is_empty());
             let left = |table: &str| -> i64 {
@@ -4271,8 +4359,11 @@ mod tests {
     fn support_is_kept_as_written_with_install_and_when() {
         let db = Db::open(":memory:").unwrap();
         let phone = [3; 16];
-        assert!(matches!(db.support_message(&phone, "Mehr Farben, bitte 🎨", "1.2 (34)", 5).unwrap(), Write::Done(())));
-        assert!(matches!(db.support_message(&phone, "again", "1.2 (35)", 6).unwrap(), Write::Done(())));
+        assert!(matches!(
+            db.support_message("yo", &phone, "Mehr Farben, bitte 🎨", "1.2 (34)", 5).unwrap(),
+            Write::Done(())
+        ));
+        assert!(matches!(db.support_message("yo", &phone, "again", "1.2 (35)", 6).unwrap(), Write::Done(())));
         let rows: Vec<(i64, Vec<u8>, String, String, i64)> = db
             .conn()
             .prepare("SELECT id, install, text, app_version, created_at FROM support ORDER BY id")
@@ -4318,7 +4409,7 @@ mod tests {
         for _ in 0..2 {
             let db = Db::open(path).unwrap();
             let conn = db.conn();
-            assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 11);
+            assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 12);
             assert!(!conn
                 .prepare("SELECT 1 FROM sqlite_master WHERE name LIKE 'feedback%'")
                 .unwrap()
