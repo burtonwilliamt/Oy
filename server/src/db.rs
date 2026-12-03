@@ -514,7 +514,7 @@ fn is_reserved(tx: &Transaction<'_>, app: &str, skeleton: &[u8]) -> rusqlite::Re
 
 /// The network's own errors (domain, code), which are not the app's: a lost, timed-out or refused connection, a
 /// busy or failing server, a slow request. They never count against a phone in the error-free share (levels
-/// `problem-installs-24h`); the operator page keeps the same list (`NETWORK_ERRORS` in server/admin/users.py).
+/// `problem-installs-24h`); the operator page keeps the same list (`NETWORK_ERRORS` in ops/admin/users.py).
 const NETWORK_ERRORS: [(&str, &str); 11] = [
     ("NSURLErrorDomain", "-1001"),
     ("NSURLErrorDomain", "-1004"),

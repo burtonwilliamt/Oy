@@ -13,7 +13,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 # The repo's table list (server/murmur.toml); only its [tables.*] part is used.
-TABLES = HERE.parents[1] / "server" / "murmur.toml"
+TABLES = HERE.parents[2] / "server" / "murmur.toml"
 
 # oy.example.toml's defaults; the local config overrides any of them.
 LIMITS = {"accounts_per_ip_per_day": 10, "new_contacts_per_day": 20, "storage_per_user": 1 << 30}
@@ -110,7 +110,7 @@ class Node:
 
 @dataclass
 class Backup:
-    """[backup]: where each node's hourly backup goes (deploy/backup/README.md). Nothing secret in here: the remote's
+    """[backup]: where each node's hourly backup goes (ops/deploy/backup/README.md). Nothing secret in here: the remote's
     credentials are in `rclone_conf` (a local file, sent over SSH stdin), the private age key never leaves the operator."""
     remote: str  # an rclone remote path; each node writes REMOTE/<node id>/
     recipients: str  # local file: the age public key(s) the backups are encrypted to

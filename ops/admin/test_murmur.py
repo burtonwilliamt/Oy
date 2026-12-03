@@ -7,8 +7,8 @@ import unittest
 import users
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SRC = os.path.join(HERE, "..", "src", "db")
-TABLES = os.path.join(HERE, "..", "murmur.toml")
+SRC = os.path.join(HERE, "..", "..", "server", "src", "db")
+TABLES = os.path.join(HERE, "..", "..", "server", "murmur.toml")
 
 
 def stray_schemas() -> str:

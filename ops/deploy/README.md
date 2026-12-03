@@ -127,7 +127,7 @@ with `oy zk new NAME/zk.params`.
 
 ## admin
 
-`oy-deploy admin NODE [--dry-run]`: the admin page ([`server/admin`](../server/admin)) on that node, reading its Oy
+`oy-deploy admin NODE [--dry-run]`: the admin page ([`ops/admin`](../admin)) on that node, reading its Oy
 instead of a legacy hub's `yo-hub.sqlite`. Needs the operator's `/etc/yo/admin.env` on the node (login, session key,
 Cloudflare Access, `YO_ADMIN_TOKEN`; refused without, never written by oy-deploy). It installs:
 

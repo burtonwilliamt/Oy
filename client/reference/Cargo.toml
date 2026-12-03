@@ -11,8 +11,8 @@ name = "oy-client"
 path = "src/main.rs"
 
 [dependencies]
-oy-client = { path = "../client" }
-oyip = { path = "../protocol" }
+oy-client = { path = ".." }
+oyip = { path = "../../protocol" }
 reqwest = { workspace = true, features = ["blocking"] }
 serde_json = { workspace = true }
 getrandom = { workspace = true }

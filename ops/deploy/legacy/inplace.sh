@@ -84,7 +84,7 @@ print(json.dumps(p))' "$OPERATOR_KEYS")
     [[ $MESH =~ ^[a-z0-9][a-z0-9.-]*$ ]] || { echo "MESH: lowercase letters, digits, dots and dashes" >&2; exit 2; }
     ssh_ "$host" "cat > $BIN.new && chmod 0755 $BIN.new && mv -f $BIN.new $BIN" <"$bin"
     # The mesh's tables, from the checkout this script is in (the binary's own commit).
-    sed -n '/^\[tables\./,$p' "$here/../../server/murmur.toml" | ssh_ "$host" "cat > /root/$OY-tables.toml"
+    sed -n '/^\[tables\./,$p' "$here/../../../server/murmur.toml" | ssh_ "$host" "cat > /root/$OY-tables.toml"
     for kv in ${EXTRA_ENV:-}; do [[ $kv =~ ^YO_[A-Z0-9_]+=[^\'\"]*$ ]] || { echo "EXTRA_ENV: $kv: NAME=VALUE" >&2; exit 2; }; done
     ssh_ "$host" "$vars FILES='$FILES' ID='$id' ZONE='$zone' LISTEN_='$listen' MESH='$MESH' PINS='$pins' EXTRA_ENV='${EXTRA_ENV:-}' bash -s" <<'EOF'
 set -euo pipefail

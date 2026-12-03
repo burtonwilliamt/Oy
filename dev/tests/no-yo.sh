@@ -2,7 +2,7 @@
 # Nothing in Oy depends on an app built on it: no package of Yo in the dependency graph, no git source of YoAgain,
 # no path out of this repository, no import of Yo's crates. Run from anywhere; CI runs it on every push.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 fail=0
 meta=$(cargo metadata --format-version 1 --locked)
 bad=$(python3 -c '
@@ -18,7 +18,7 @@ for p in m["packages"]:
 ' <<<"$meta")
 if [ -n "$bad" ]; then echo "$bad"; fail=1; fi
 if grep -rnE '\b(yo_core|yo-core|yo_ui|yo-ui|yo_bindings|yo-bindings|yo_cli|yo-cli)\b' \
-    --include='*.rs' --include='*.toml' --include='*.py' protocol server deploy client cli tests 2>/dev/null; then
+    --include='*.rs' --include='*.toml' --include='*.py' protocol client server ops dev 2>/dev/null; then
   echo "a Yo crate is named above"; fail=1
 fi
 [ $fail = 0 ] && echo "no-yo: nothing in Oy depends on Yo"

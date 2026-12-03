@@ -155,7 +155,7 @@ def cmd_admin(s: config.Settings, a) -> int:
 
 
 def cmd_backup(s: config.Settings, a) -> int:
-    """`backup install|now|status|fetch`: the hourly backup of every node (deploy/backup/README.md)."""
+    """`backup install|now|status|fetch`: the hourly backup of every node (ops/deploy/backup/README.md)."""
     if s.backup is None:
         raise SystemExit("oy-deploy backup: no [backup] in the config")
     if a.action == "fetch":

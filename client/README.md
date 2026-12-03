@@ -10,7 +10,7 @@ profile key, probe, sync) are the core's and handled alike for every app; everyt
 asks only whether a person sent it, the media it names and how it is encoded. Its serde form is what the core saves
 (events not yet handed out), so an app keeps it stable. `Client<C>`, `Event<C>`, `Message<C>`, `state::State<C>`.
 
-- `demo.rs`: the demo app's content (app id `demo`): the reference client `oy-client` (`cli/`) and this crate's tests.
+- `demo.rs`: the demo app's content (app id `demo`): the reference client `oy-client` (`reference/`) and this crate's tests.
 - Feature `ffi`: Swift and Kotlin through UniFFI, namespace `oy` (`src/bindings/`: the HTTP transport the app
   implements, the synced keychain item, recovery key, install id). An app builds ONE library from its own bindings
   crate plus this one, so the core is linked once (Yo: libyo with the namespaces `oy` and `yo`).

@@ -57,7 +57,7 @@
 //!                                                       YO_OHTTP_SPARE_FILE; prints its key config, base64url, to pin
 //!   oy ohttp public FILE KEY_ID                     prints it again
 //!
-//! Backups (deploy/backup/README.md):
+//! Backups (ops/deploy/backup/README.md):
 //!   oy backup snapshot DIR                          a consistent copy of the running node's data (MURMUR_CONFIG or
 //!                                                       YO_CONFIG) into a new DIR: never a data dir
 //!   oy backup export SNAPSHOT_DIR OUT_DIR           a snapshot as a schema-12 store, OUT_DIR/yo-hub.sqlite and blobs/,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Backup round trip: a running Oy node under load, backed up by deploy/backup/oy-backup (snapshot, zstd, age, rclone,
+"""Backup round trip: a running Oy node under load, backed up by ops/deploy/backup/oy-backup (snapshot, zstd, age, rclone,
 retention), then restored the only way there is: decrypt, `oy backup export`, `oy migrate` into a NEW node (new id,
 new key, new mesh) with the keys from the backup, compared row by row with the original, and used by Yo main's CLI.
 

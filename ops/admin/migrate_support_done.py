@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Owner-run, offline only: import old dashboard done flags after the hub schema migration.
-Usage: python3 server/admin/migrate_support_done.py HUB DB FEEDBACK_DONE_JSON
+Usage: python3 ops/admin/migrate_support_done.py HUB DB FEEDBACK_DONE_JSON
 Stop that hub and back up its DB and admin state first. Safe to repeat; leaves the JSON untouched.
 """
 import json

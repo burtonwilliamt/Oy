@@ -1,7 +1,7 @@
 // Login: a word on why the last try did not work. Dashboard: the server every three seconds, the hubs every ten.
 const $ = (id) => document.getElementById(id);
 
-// <support-list> The support chat's list, pure (server/admin/test_support.py runs it in node): the installs that wrote to
+// <support-list> The support chat's list, pure (ops/admin/test_support.py runs it in node): the installs that wrote to
 // the team, "open" (something of theirs not handled yet, the default) or "answered" (nothing open); newest first.
 // A thread is a random install id (32 hex, hub schema 9), never an account: shown by its first 6 hex characters.
 const installShort = (hex) => String(hex || "").slice(0, 6).toLowerCase();
@@ -14,7 +14,7 @@ const supportList = ({ threads, filter = "open" }) => threads
 // older hub) or without phones.
 const crashFree = (installs, users) => (installs == null || !users ? null : Math.max(0, 100 - (100 * installs) / users));
 // </support-list>
-// <report-groups> The Reports view's grouping, pure (server/admin/test_reports.py runs it in node): one row per REPORTED user
+// <report-groups> The Reports view's grouping, pure (ops/admin/test_reports.py runs it in node): one row per REPORTED user
 // (the hub's per-pair reports: who is reported, by how many installs, why), most reports first. Reporters are random
 // install ids and stay that: never matched to an account. "open" = a report of theirs is not ticked handled yet.
 const REASON_LABELS = { spam: "Spam", abuse: "Abuse", other: "Other" };
@@ -39,7 +39,7 @@ const reportGroups = ({ reports, users = [], isDone = () => false }) => {
   }).sort((a, b) => b.count - a.count || b.last - a.last);
 };
 // </report-groups>
-// <mesh-view> The Mesh card, pure (server/admin/test_nodes.py runs it in node): yo-mesh's status on this server (its
+// <mesh-view> The Mesh card, pure (ops/admin/test_nodes.py runs it in node): yo-mesh's status on this server (its
 // heartbeat to the other servers, with each peer's own view of its peers, rewritten every second) as three nodes and
 // the lines between them: each line the round trip of both directions, green when both answer, red when one does
 // not, grey when nothing is known. A status older than 10 s: yo-mesh here is down, all red.

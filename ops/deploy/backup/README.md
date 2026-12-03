@@ -110,5 +110,5 @@ every backup taken under load restores too.
 ```sh
 cargo build -p oy-hub --bin oy
 python3 -I dev/backup/roundtrip.py /tmp/oy-rt target/debug/oy ../yo-main/target/debug/yo server/murmur.toml \
-  deploy/backup/oy-backup DIR_WITH_AGE_AND_RCLONE
+  ops/deploy/backup/oy-backup DIR_WITH_AGE_AND_RCLONE
 ```

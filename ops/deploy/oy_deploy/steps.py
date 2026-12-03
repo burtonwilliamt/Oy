@@ -359,7 +359,7 @@ install -d -m 0750 -o yo -g yo {q(n.data)}
     return plan
 
 
-# --- backup: hourly, encrypted to the operator, off the server (deploy/backup/README.md) -------------------------
+# --- backup: hourly, encrypted to the operator, off the server (ops/deploy/backup/README.md) -------------------------
 
 # Files of a backup's etc/ that a restored node gets anew instead: written for the new node (hub.toml, murmur.toml)
 # or by `backup install` from the config.
@@ -501,7 +501,7 @@ def apps_plan(s: Settings, n: Node) -> list[Step]:
 
 # --- admin: the admin page on a node, reading Oy -----------------------------------------------------------------
 
-ADMIN_SRC = Path(__file__).resolve().parents[2] / "server" / "admin"
+ADMIN_SRC = Path(__file__).resolve().parents[2] / "admin"
 ADMIN_DIR = "/opt/yo/admin"
 # What the node runs (tests, docs and dev tools stay in the repo).
 ADMIN_FILES = ("admin.py", "users.py", "oy_status.py", "dashboard.html", "login.html", "app.css", "app.js", "icon.svg")

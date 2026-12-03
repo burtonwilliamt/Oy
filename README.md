@@ -15,11 +15,11 @@ configuration only, never by code. What an app's messages mean lives on its devi
 | | |
 |---|---|
 | [`protocol/`](protocol) | OyIP v1 ([SPEC.md](protocol/SPEC.md)), the crate `oyip`: what clients and the server exchange (`net/`) and what only devices read, end to end (`seal/`). Verifies, never signs; no I/O |
-| [`server/`](server) | the crate `oy-hub`, binary `oy`: mailboxes, prekeys, sender certificates, groups (zkgroup), blobs, push; its tables in Murmur. With its admin dashboard (`server/admin/`) and systemd units (`server/systemd/`) |
-| [`deploy/`](deploy) | `oy-deploy`: provisions, joins, updates and watches servers over SSH |
+| [`server/`](server) | the crate `oy-hub`, binary `oy`: mailboxes, prekeys, sender certificates, groups (zkgroup), blobs, push; its tables in Murmur. Its systemd units: `server/systemd/` |
+| [`ops/`](ops) | operating the network: [`ops/deploy/`](ops/deploy) `oy-deploy` (provisions, joins, updates and watches servers over SSH), [`ops/admin/`](ops/admin) the admin page (a viewer) |
 | [`client/`](client) | the crate `oy-client`: the client core every app links (transport, accounts, sessions, groups, inbox, media, store), generic over the app's content (`AppContent`); Swift and Kotlin bindings with feature `ffi` (UniFFI namespace `oy`) |
-| [`cli/`](cli) | the reference app, binary `oy-client`, app id `demo`: the smallest client on oy-client, for trying a server |
-| [`tests/`](tests) | the crate `oy-tests`: oy-client against oy-hub over HTTP (two apps on one hub); `no-yo.sh` |
+| [`client/reference/`](client/reference) | the reference implementation, binary `oy-client`, app id `demo`: the smallest client on oy-client, for trying a server |
+| [`dev/`](dev) | tools, CI scripts and docs: [`dev/tests/`](dev/tests) (crate `oy-tests`: oy-client against oy-hub over HTTP, two apps on one hub; `no-yo.sh`), go-live and backup rehearsals, commit maps (`dev/docs/`) |
 
 ## Apps
 
@@ -37,8 +37,8 @@ mesh. See [SPEC.md §4.4](protocol/SPEC.md#44-apps).
 cargo test --workspace --locked          # protoc must be installed (libsignal and Murmur build protobufs)
 cargo run -p oy-hub --bin oy -- --version
 cargo run -p oy-cli --bin oy-client -- --hub http://127.0.0.1:8080 register ALICEALICE   # the demo app
-(cd deploy && uv run --with pytest --with textual pytest)
-(cd server/admin && python3 -m unittest discover -p 'test_*.py')
+(cd ops/deploy && uv run --with pytest --with textual pytest)
+(cd ops/admin && python3 -m unittest discover -p 'test_*.py')
 ```
 
 Murmur and libsignal come by git; Cargo.lock pins their commits.
@@ -56,14 +56,14 @@ oy authorize --operator-key - --node-pub KEYID --name hub-2 --mesh NAME --via HO
 YO_MURMUR_JOIN=<authorization> oy  # on the new server, once
 ```
 
-`oy-deploy add` does these steps over SSH ([deploy/README.md](deploy/README.md)). A key that was ever a member never
+`oy-deploy add` does these steps over SSH ([ops/deploy/README.md](ops/deploy/README.md)). A key that was ever a member never
 joins again: a lost or removed server comes back with a new key and an empty data dir.
 
 ## History
 
 The code came from [YoAgain/yo](https://github.com/YoAgain/yo) with its history (tag `import/yo-2e56caf`);
-[docs/yo-commit-map.txt](docs/yo-commit-map.txt) maps its commits to the ones here. The client core followed from
-Yo's `app/core` (merge of `client/`); [docs/yo-client-commit-map.txt](docs/yo-client-commit-map.txt) maps those.
+[dev/docs/yo-commit-map.txt](dev/docs/yo-commit-map.txt) maps its commits to the ones here. The client core followed from
+Yo's `app/core` (merge of `client/`); [dev/docs/yo-client-commit-map.txt](dev/docs/yo-client-commit-map.txt) maps those.
 
 ## License
 

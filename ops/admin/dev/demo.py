@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A local demo of the admin page with a made-up world, for working on its design. Python's standard library only.
 
-    python3 server/admin/dev/demo.py --demo            # http://127.0.0.1:8099
+    python3 ops/admin/dev/demo.py --demo            # http://127.0.0.1:8099
 
 Builds two fake hub databases (live ~120 users, dev a few) with the hub's schema in a temporary directory, writes
 users.json from them with the real collector (users.hub), and serves the real admin.py on 127.0.0.1 only, with:

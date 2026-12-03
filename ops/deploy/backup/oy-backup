@@ -1,6 +1,6 @@
 #!/bin/bash
 # oy-backup: one backup of this Oy node, off the server, encrypted for the operator only. Run by oy-backup.timer
-# (hourly), installed by `oy-deploy backup install`. See deploy/backup/README.md.
+# (hourly), installed by `oy-deploy backup install`. See ops/deploy/backup/README.md.
 #
 #   1. `oy backup snapshot`: a consistent copy of the node's databases (SQLite's VACUUM INTO, read only, while the node
 #      runs) and the photo files they name; never node.key or the Raft state.
