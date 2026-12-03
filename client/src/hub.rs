@@ -150,7 +150,7 @@ impl<C: AppContent> Client<C> {
         };
         match response.status {
             status::OK => {}
-            status::NOT_FOUND => return Err(Error::NotOnYo),
+            status::NOT_FOUND => return Err(Error::NoSuchAccount),
             _ => return Err(refused(&response)),
         }
         let answer = hub_signed(&self.hub_keys, nonce.as_ref(), api::LOOKUP, &body, &response.body)?;

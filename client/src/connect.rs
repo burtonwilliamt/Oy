@@ -165,7 +165,7 @@ impl<C: AppContent> Client<C> {
             connection.ending = ending;
         };
         match self.check_sendable(Some(user)) {
-            Err(Error::NotOnYo) => {
+            Err(Error::NoSuchAccount) => {
                 self.set_connection(user, |connection| end(connection, None));
                 return self.persist();
             }

@@ -4,10 +4,15 @@
 /// Version of the client core.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+#[cfg(feature = "ffi")]
+uniffi::setup_scaffolding!("oy");
+
 mod aead;
 pub mod app;
 pub mod demo;
 pub mod backup;
+#[cfg(feature = "ffi")]
+pub mod bindings;
 pub mod connect;
 mod contacts;
 #[cfg(test)]
@@ -49,6 +54,8 @@ pub use oyip::net::api::{
     Backup, OwnDevice, Push, SupportThread, BACKUP_VERSION, REPORT_ABUSE, REPORT_OTHER, REPORT_SPAM,
 };
 pub use app::{AppContent, Message};
+/// The account's item in the synced keychain (`keychain::Item`), by the name the apps know it.
+pub use keychain::Item as SyncedItem;
 pub use oyip::seal::media::Media;
 /// Usernames as the hub takes and compares them (spec 2.2), for the apps.
 pub use oyip::{net::handle, unb64};
@@ -314,7 +321,7 @@ impl Whois {
             self.transport.request("POST", api::LOOKUP, &self.headers, &self.body).map_err(Error::Network)?;
         match response.status {
             status::OK => {}
-            status::NOT_FOUND => return Err(Error::NotOnYo),
+            status::NOT_FOUND => return Err(Error::NoSuchAccount),
             _ => return Err(refused(&response)),
         }
         let answer = hub_signed(&self.hub_keys, self.nonce.as_ref(), api::LOOKUP, &self.body, &response.body)?;
@@ -859,7 +866,7 @@ impl<C: AppContent> Client<C> {
                         answered = false;
                         break;
                     }
-                    Ok(_) | Err(Error::Refused(status::UNAUTHORIZED) | Error::Clock | Error::NotOnYo) => {}
+                    Ok(_) | Err(Error::Refused(status::UNAUTHORIZED) | Error::Clock | Error::NoSuchAccount) => {}
                     Err(error) => return Err(error),
                 }
             } else if let Some(pending) = self.state.registering.as_mut() {
@@ -2022,7 +2029,7 @@ impl<C: AppContent> Client<C> {
 
     // ---- what the app calls ----
 
-    pub fn send_yo(&mut self, to: &str) -> Result<Vec<Event<C>>> {
+    pub fn send_ping(&mut self, to: &str) -> Result<Vec<Event<C>>> {
         self.send(to, C::default())
     }
 
@@ -2070,7 +2077,7 @@ impl<C: AppContent> Client<C> {
     }
 
     /// Answers a Yo just received by sync, before its deferred maintenance. No inbox fetch.
-    pub fn echo_yo(&mut self, user: &str) -> Result<Vec<Event<C>>> {
+    pub fn echo_ping(&mut self, user: &str) -> Result<Vec<Event<C>>> {
         if Handle::parse(user)?.kind != KIND_USER {
             return Err(Error::Protocol("echo requires a user id"));
         }
@@ -2155,7 +2162,7 @@ impl<C: AppContent> Client<C> {
     /// Whether a message may go to a contact: not blocked, not waiting for a confirmation, not gone.
     fn check_sendable(&self, user: Option<&str>) -> Result<()> {
         match user.and_then(|u| self.state.contacts.get(u)) {
-            Some(contact) if contact.gone => Err(Error::NotOnYo),
+            Some(contact) if contact.gone => Err(Error::NoSuchAccount),
             Some(contact) if contact.blocked => Err(Error::Blocked),
             Some(contact) if contact.unconfirmed => Err(Error::Unconfirmed),
             _ => Ok(()),

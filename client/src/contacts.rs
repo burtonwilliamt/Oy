@@ -126,7 +126,7 @@ impl<C: AppContent> Client<C> {
 
     /// The contact a handle names, as this device knows it.
     pub(super) fn contact_user(&self, who: &str) -> Result<String> {
-        self.known_user(&Handle::parse(who)?).ok_or(Error::NotOnYo)
+        self.known_user(&Handle::parse(who)?).ok_or(Error::NoSuchAccount)
     }
 
     /// Who a name is, asked without holding the client: `whois_begin` (locked) signs the lookup (no prekey spent),
@@ -212,7 +212,7 @@ impl<C: AppContent> Client<C> {
     /// Both sides of the safety number with a contact: this user's id and key, and theirs as pinned here.
     fn safety_sides(&self, who: &str) -> Result<(Side, Side)> {
         let user = self.contact_user(who)?;
-        let key = self.state.contacts.get(&user).ok_or(Error::NotOnYo)?.account_key;
+        let key = self.state.contacts.get(&user).ok_or(Error::NoSuchAccount)?.account_key;
         let (mine, theirs) = (unhex(&self.state.user_id).unwrap_or_default(), unhex(&user).unwrap_or_default());
         Ok(((mine, self.my_account_key()), (theirs, key)))
     }
@@ -234,7 +234,7 @@ impl<C: AppContent> Client<C> {
         let user = self.contact_user(who)?;
         // Saved, or not made at all: a change kept only in memory would hold until a restart undid it.
         self.atomic(|c| {
-            let contact = c.state.contacts.get_mut(&user).ok_or(Error::NotOnYo)?;
+            let contact = c.state.contacts.get_mut(&user).ok_or(Error::NoSuchAccount)?;
             contact.verified = verified;
             c.persist()
         })
@@ -244,7 +244,7 @@ impl<C: AppContent> Client<C> {
     pub fn confirm_identity(&mut self, who: &str) -> Result<()> {
         let user = self.contact_user(who)?;
         self.atomic(|c| {
-            c.state.contacts.get_mut(&user).ok_or(Error::NotOnYo)?.unconfirmed = false;
+            c.state.contacts.get_mut(&user).ok_or(Error::NoSuchAccount)?.unconfirmed = false;
             c.persist()
         })
     }

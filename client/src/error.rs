@@ -10,9 +10,9 @@ pub enum Error {
     /// The hub refused with this status.
     #[error("refused: {0}")]
     Refused(u16),
-    /// No one on Yo has this handle.
-    #[error("not on Yo")]
-    NotOnYo,
+    /// No account of this app has this handle.
+    #[error("no such account")]
+    NoSuchAccount,
     #[error("blocked")]
     Blocked,
     /// A Yo to a group with no other member left: nobody to send it to (leave it instead).

@@ -240,7 +240,7 @@ impl<C: AppContent> Client<C> {
     pub(super) fn hub_lists(&mut self, user: &str, payload: &Payload, unpinned: Option<&Unpinned>) -> Result<bool> {
         let (found, username) = match self.lookup(&Handle::user(&user_bytes(user)?), 0, Vec::new()) {
             Ok(found) => found,
-            Err(Error::NotOnYo) => return Ok(false),
+            Err(Error::NoSuchAccount) => return Ok(false),
             Err(error) => return Err(error),
         };
         let listed = found.account_key == payload.account_key
@@ -324,7 +324,7 @@ impl<C: AppContent> Client<C> {
                 let user = hex(&found.user_id);
                 Ok(Some((user, Some(Unpinned { account_key, username, roster: found.devices }))))
             }
-            Ok(_) | Err(Error::NotOnYo) => Ok(None),
+            Ok(_) | Err(Error::NoSuchAccount) => Ok(None),
             Err(error) => Err(error),
         }
     }

@@ -173,7 +173,7 @@ impl<C: AppContent> Client<C> {
                 }
                 Err(error) if retryable(&error) || error == Error::Unconfirmed => {}
                 Err(error @ (Error::Save(_) | Error::Replaced)) => return Err(error),
-                Err(Error::NotOnYo) => self.user_gone(&user),
+                Err(Error::NoSuchAccount) => self.user_gone(&user),
                 // Kept (an answer that does not verify must not lose a message), asked again in a while only.
                 Err(error) => {
                     self.lookup_wait.insert(user, mono + OUTDATED_RETRY_MS);

@@ -52,7 +52,7 @@ pub fn report(transport: &dyn Transport, install: &str, user: UserId, reason: u8
     let response = send(transport, install, "POST", api::HELP_REPORT, &body)?;
     match response.status {
         status::NO_CONTENT => Ok(()),
-        status::NOT_FOUND => Err(Error::NotOnYo),
+        status::NOT_FOUND => Err(Error::NoSuchAccount),
         _ => Err(refused(&response)),
     }
 }
