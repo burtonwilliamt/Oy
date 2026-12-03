@@ -292,6 +292,8 @@ secret_access_key = …
 endpoint = https://ACCOUNT_ID.r2.cloudflarestorage.com
 acl = private
 no_check_bucket = true
+# R2 has no HEAD ?versionId, which rclone 1.60 (Ubuntu's) sends after each upload (501); the upload's ETag check stays
+no_head = true
 ```
 
 ### Setup (once, on the operator's machine)
