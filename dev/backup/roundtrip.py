@@ -3,8 +3,10 @@
 retention), then restored the only way there is: decrypt, `oy backup export`, `oy migrate` into a NEW node (new id,
 new key, new mesh) with the keys from the backup, compared row by row with the original, and used by Yo main's CLI.
 
-Usage: roundtrip.py WORKDIR OY_BIN YO_CLI_BIN OY_MURMUR_TOML BACKUP_SCRIPT TOOLS_BIN
+Usage: roundtrip.py WORKDIR OY_BIN YO_CLI_BIN OY_MURMUR_TOML BACKUP_SCRIPT TOOLS_BIN [REMOTE RCLONE_CONFIG]
   TOOLS_BIN: a directory with age, age-keygen and rclone (zstd and tar from the system).
+  REMOTE: an rclone remote path to test against (e.g. "vultr:BUCKET/roundtrip-test", emptied at the end); default a
+  local directory in WORKDIR.
 One line per check, a JSON summary at the end; exit 1 at the first failed check."""
 
 import base64
@@ -24,6 +26,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 W, OY, YO, MURMUR_TOML, SCRIPT, TOOLS = (Path(a).resolve() for a in sys.argv[1:7])
+REMOTE = sys.argv[7] if len(sys.argv) > 7 else f":local:{W / 'remote'}"
+RCLONE_CONFIG = sys.argv[8] if len(sys.argv) > 8 else "/dev/null"
 SUMMARY = {"checks": 0}
 PATH = f"{TOOLS}:{os.environ.get('PATH', '/usr/bin')}"
 JPEG = bytes.fromhex(
@@ -139,11 +143,26 @@ def stop(proc):
     proc.wait(timeout=60)
 
 
+def rclone(*args, input=None):
+    return run(["rclone", *args], env={"PATH": PATH, "RCLONE_CONFIG": RCLONE_CONFIG}, input=input).stdout
+
+
+def remote_names(node="hub-1"):
+    r = run(["rclone", "lsf", "--files-only", f"{REMOTE}/{node}"], env={"PATH": PATH, "RCLONE_CONFIG": RCLONE_CONFIG},
+            ok=False)
+    if r.returncode != 0 and "directory not found" in r.stderr:
+        return []  # a local remote without the directory yet; an S3 prefix lists empty
+    if r.returncode != 0:
+        print(f"rclone lsf failed: {r.stderr}", flush=True)
+        sys.exit(1)
+    return sorted(r.stdout.split())
+
+
 def backup(etc, spool, remote, recipients, extra=None):
     env = {"PATH": PATH, "OY_BIN": str(OY), "OY_ETC": str(etc), "OY_USER": "", "OY_BACKUP_SPOOL": str(spool),
            "OY_BACKUP_LOCK": str(W / "backup.lock"), "OY_BACKUP_ENV": str(W / "no-backup.env"),
-           "OY_BACKUP_REMOTE": f":local:{remote}", "OY_BACKUP_RECIPIENTS": str(recipients),
-           "RCLONE_CONFIG": "/dev/null", **(extra or {})}
+           "OY_BACKUP_REMOTE": remote, "OY_BACKUP_RECIPIENTS": str(recipients),
+           "RCLONE_CONFIG": RCLONE_CONFIG, **(extra or {})}
     r = run(["bash", SCRIPT], env=env)
     return json.loads(r.stdout.strip().splitlines()[-1]), r.stdout
 
@@ -159,7 +178,7 @@ def rows(db, table, order, skip=()):
 def restore(name, remote, identity, dest):
     """What the operator does: fetch, decrypt with the key only they have, unpack."""
     dest.mkdir(parents=True)
-    run(["rclone", "copyto", f":local:{remote}/hub-1/{name}", dest / name], env={"PATH": PATH, "RCLONE_CONFIG": "/dev/null"})
+    rclone("copyto", f"{remote}/hub-1/{name}", str(dest / name))
     plain = subprocess.run(f"age -d -i {identity} {dest / name} | zstd -d -q | tar -x -C {dest}", shell=True,
                            env={"PATH": PATH}, capture_output=True, text=True)
     check(plain.returncode == 0, f"{name}: decrypted with the operator's key and unpacked {plain.stderr.strip()}")
@@ -215,7 +234,8 @@ def main():
     check(bool(alice_key), "alice has a recovery key (her backup record is on the node)")
 
     step("3. backups while the node is under load (Yos, photos, group Yos from two senders at once)")
-    remote, spool = W / "remote", W / "var" / "backup"
+    remote, spool = REMOTE, W / "var" / "backup"
+    check(not remote_names(), f"{REMOTE}/hub-1 is empty at the start")
     stop_load = threading.Event()
     sent = {"n": 0}
 
@@ -250,16 +270,18 @@ def main():
 
     step("4. retention: hourly for 24 h, then the last of each day for 14 days")
     now = datetime.now(timezone.utc)
-    fake = remote / "hub-1"
+    fakes = W / "fakes"
+    fakes.mkdir()
     made = []
     for h in range(1, 20 * 24, 5):  # every 5 hours for 20 days
         t = now - timedelta(hours=h)
-        f = fake / f"oy-hub-1-{t:%Y%m%dT%H%M%SZ}.tar.zst.age"
+        f = fakes / f"oy-hub-1-{t:%Y%m%dT%H%M%SZ}.tar.zst.age"
         f.write_bytes(b"old")
         made.append(t)
-    (fake / "unrelated-file").write_bytes(b"keep")
+    (fakes / "unrelated-file").write_bytes(b"keep")
+    rclone("copy", str(fakes), f"{REMOTE}/hub-1")
     final, out = backup(etc, spool, remote, recipients)
-    left = sorted(p.name for p in fake.iterdir())
+    left = remote_names()
     kept = [t for t in made if f"oy-hub-1-{t:%Y%m%dT%H%M%SZ}.tar.zst.age" in left]
     recent = [t for t in made if now - t < timedelta(hours=24)]
     check(all(t in kept for t in recent), f"every backup of the last 24 h kept ({len(recent)})")
@@ -390,6 +412,9 @@ def main():
         run([OY, "migrate", "--from", e / "yo-hub.sqlite"], env={**node_env(m), "MURMUR_CONFIG": str(m / "murmur.toml")},
             cwd=m)
         check(True, f"under-load backup {i + 1}: exported {r.stdout.strip()} and migrated")
+    if len(sys.argv) > 7:
+        rclone("purge", f"{REMOTE}/hub-1")
+        check(not remote_names(), f"the test's objects deleted from {REMOTE}")
     print(json.dumps(SUMMARY), flush=True)
 
 

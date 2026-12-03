@@ -42,12 +42,16 @@ identity = "~/.config/oy-deploy/backup-key.txt"          # never sent: `backup f
 
 [rclone.vultr.conf.example](rclone.vultr.conf.example) is the remote: S3 (`provider = Other`), the subscription's
 endpoint `https://<location>.vultrobjects.com`, its two keys filled in only in the copy outside the repo. Make the
-bucket once in the console (`no_check_bucket`: the nodes never create one), then `remote = "vultr:BUCKET/oy"`. Check
-from the operator's machine before `backup install`:
+bucket once, in the console or from the operator's machine (`no_check_bucket` keeps the nodes, and a plain
+`rclone mkdir`, from creating one), then `remote = "vultr:BUCKET/oy"`:
 
 ```sh
-rclone --config ~/.config/oy-deploy/rclone.conf lsf vultr:BUCKET     # the bucket answers (empty at first)
+rclone --config ~/.config/oy-deploy/rclone.conf --s3-no-check-bucket=false mkdir vultr:BUCKET   # once
+rclone --config ~/.config/oy-deploy/rclone.conf lsd vultr:                                      # it is there
 ```
+
+The round trip against the real remote (its objects deleted at the end):
+`roundtrip.py … TOOLS_BIN vultr:BUCKET/roundtrip-test ~/.config/oy-deploy/rclone.conf`.
 
 The keys a node holds can delete what they wrote (retention needs that). Against a compromised node deleting the
 backups, keep a second copy elsewhere, e.g. now and then `rclone copy vultr:BUCKET/oy OTHER:oy` from the operator's
