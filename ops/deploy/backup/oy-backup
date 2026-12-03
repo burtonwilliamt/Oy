@@ -10,12 +10,17 @@
 #      default 2; `oy-deploy backup pull` copies, checks and keeps them on the operator's machine), or rclone to
 #      $OY_BACKUP_REMOTE/<node id>/, then retention there: every backup of the last OY_BACKUP_KEEP_HOURS hours, the last
 #      of each day for OY_BACKUP_KEEP_DAYS days, nothing older. This node's directory only.
+#   4. off site too, beside 3 (OY_BACKUP_OFFSITE, an rclone remote path): each photo once (age-encrypted, by its
+#      SHA-256) under <node>/blobs/, then the snapshot without photos under <node>/db/ with the retention of 3; a photo
+#      is deleted there OY_BACKUP_BLOB_GONE_DAYS (7) days after it left the node.
 # Before anything, the free space beside the spool is checked against the last backup's size (OY_BACKUP_MIN_FREE_MB
 # on top, default 2048): a full disk would stop the node, a missed backup does not.
 #
 # Settings: $OY_ETC/backup.env (root, 0600; oy-deploy writes it beside the node's hub.toml), or the environment:
 #   OY_BACKUP_REMOTE      required: "local:/var/lib/oy/backup/out" (kept here, pulled by the operator) or an rclone
 #                         remote path, e.g. "storagebox:oy"
+#   OY_BACKUP_OFFSITE     optional: an rclone remote path for the copy off site, e.g. "r2:yo-backups/oy"
+#   OY_BACKUP_BLOB_GONE_DAYS  7
 #   OY_BACKUP_RECIPIENTS  file of age public keys (default /etc/yo/backup.age-recipients)
 #   RCLONE_CONFIG         rclone's config with the remote's credentials (default /etc/yo/rclone.conf if present)
 #   OY_BACKUP_KEEP_HOURS  24;  OY_BACKUP_KEEP_DAYS  14
@@ -47,6 +52,11 @@ case "$OY_BACKUP_REMOTE" in
   *) tools="$tools rclone"
      if [ -z "${RCLONE_CONFIG:-}" ] && [ -f "$OY_ETC/rclone.conf" ]; then export RCLONE_CONFIG=$OY_ETC/rclone.conf; fi ;;
 esac
+if [ -n "${OY_BACKUP_OFFSITE:-}" ]; then
+  case " $tools " in *" rclone "*) ;; *) tools="$tools rclone" ;; esac
+  tools="$tools python3"
+  if [ -z "${RCLONE_CONFIG:-}" ] && [ -f "$OY_ETC/rclone.conf" ]; then export RCLONE_CONFIG=$OY_ETC/rclone.conf; fi
+fi
 [ -s "$RECIPIENTS" ] || { echo "oy-backup: $RECIPIENTS: no age public key; a backup is never written unencrypted" >&2; exit 1; }
 for tool in $tools; do
   command -v "$tool" >/dev/null || { echo "oy-backup: $tool: not installed" >&2; exit 1; }
@@ -86,6 +96,36 @@ tar -C "$work" -cf - snapshot etc \
   | age -R "$RECIPIENTS" -o "$work/$name"
 size=$(stat -c %s "$work/$name")
 
+# Retention in an rclone directory: names carry their UTC time; keep the last KEEP_HOURS hours, then the newest of
+# each day for KEEP_DAYS; the one just written always stays.
+retention() {  # DIR NEWEST
+  local dir=$1 keep=$2 now days="$work/days.$RANDOM"
+  now=$(date -u +%s)
+  : > "$days"
+  rclone lsf --files-only --include "oy-$node-*.tar.zst.age" "$dir" | sort -r | while read -r f; do
+    t=${f#oy-"$node"-}; t=${t%.tar.zst.age}
+    ts=$(date -u -d "${t:0:4}-${t:4:2}-${t:6:2} ${t:9:2}:${t:11:2}:${t:13:2}" +%s 2>/dev/null) || continue
+    age_h=$(( (now - ts) / 3600 ))
+    day=${t:0:8}
+    if [ "$f" = "$keep" ] || [ "$age_h" -lt "$KEEP_HOURS" ]; then
+      echo "$day" >> "$days"; continue
+    fi
+    if [ "$age_h" -lt $(( KEEP_DAYS * 24 )) ] && ! grep -qx "$day" "$days"; then
+      echo "$day" >> "$days"; continue  # the newest of its day (the list runs newest first)
+    fi
+    rclone deletefile "$dir/$f" && echo "oy-backup: deleted $f (retention)"
+  done
+}
+
+# An upload, checked by its size on the far side before anything there is deleted.
+upload() {  # FILE DIR NAME
+  local size there
+  size=$(stat -c %s "$1")
+  rclone copyto --retries 5 --low-level-retries 10 "$1" "$2/$3"
+  there=$(rclone lsf --format sp --separator ' ' --files-only --include "$3" "$2" | awk '{print $1}')
+  [ "$there" = "$size" ] || { echo "oy-backup: $2/$3: $there bytes there, $size here" >&2; exit 1; }
+}
+
 if [ -n "$OUT" ]; then
   install -d -m 0700 "$OUT"
   # The newest KEEP_LOCAL stay, this one among them: the older ones go before it is moved in (less room needed).
@@ -93,38 +133,83 @@ if [ -n "$OUT" ]; then
     | while read -r f; do rm -f "$OUT/$f" && echo "oy-backup: deleted $f (keeps the newest $KEEP_LOCAL)"; done
   mv "$work/$name" "$OUT/$name"
   rm -f "$SPOOL"/oy-*.tar.zst.age  # the spool's copy of the rclone way, if any
-  printf '{"name":"%s","remote":"%s","bytes":%s,"at":"%s","snapshot":%s}\n' \
-    "$name" "local:$OUT" "$size" "$stamp" "$(cat "$work/summary.json")" > "$SPOOL/last.json.new"
-  mv "$SPOOL/last.json.new" "$SPOOL/last.json"
-  cat "$SPOOL/last.json"
-  exit 0
+  where="local:$OUT"
+else
+  upload "$work/$name" "$remote" "$name"
+  retention "$remote" "$name"
+  # The last one stays here too (encrypted), for a restore without the remote.
+  rm -f "$SPOOL"/oy-*.tar.zst.age
+  mv "$work/$name" "$SPOOL/$name"
+  where=$remote
 fi
 
-rclone copyto --retries 5 --low-level-retries 10 "$work/$name" "$remote/$name"
-# The upload is checked by size on the far side before anything there is deleted.
-there=$(rclone lsf --format sp --separator ' ' --files-only --include "$name" "$remote" | awk '{print $1}')
-[ "$there" = "$size" ] || { echo "oy-backup: $remote/$name: $there bytes there, $size here" >&2; exit 1; }
-
-# Retention: names carry their UTC time; keep the last KEEP_HOURS hours, then the newest of each day for KEEP_DAYS.
-now=$(date -u +%s)
-rclone lsf --files-only --include "oy-$node-*.tar.zst.age" "$remote" | sort -r | while read -r f; do
-  t=${f#oy-"$node"-}; t=${t%.tar.zst.age}
-  ts=$(date -u -d "${t:0:4}-${t:4:2}-${t:6:2} ${t:9:2}:${t:11:2}:${t:13:2}" +%s 2>/dev/null) || continue
-  age_h=$(( (now - ts) / 3600 ))
-  day=${t:0:8}
-  if [ "$f" = "$name" ] || [ "$age_h" -lt "$KEEP_HOURS" ]; then
-    echo "$day" >> "$work/days"; continue
+# Off site (OY_BACKUP_OFFSITE, an rclone remote path), beside the copy above, without the photos in every archive:
+#   OFFSITE/<node>/blobs/<sha256>.age  each photo file once, age-encrypted, named by its SHA-256 (Murmur's digest; a
+#       photo never changes); deleted there OY_BACKUP_BLOB_GONE_DAYS (7) days after it left the node
+#   OFFSITE/<node>/db/oy-<node>-<time>.tar.zst.age  the snapshot without its photos, and the etc; retention as above
+# A restore takes a db archive and the photos its stray.db names (records.digest): so the photos go up first.
+offsite_json=null
+if [ -n "${OY_BACKUP_OFFSITE:-}" ]; then
+  off="${OY_BACKUP_OFFSITE%/}/$node"
+  gone_days=${OY_BACKUP_BLOB_GONE_DAYS:-7}
+  python3 -I -c '
+import sqlite3, sys
+db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+for slot, digest in db.execute(
+        "SELECT r.slot, lower(hex(r.digest)) FROM message_blob b JOIN records r "
+        "ON r.id = '"'"'message_blob'"'"' || char(0) || b.id "
+        "WHERE r.blob = 1 AND r.deleted IS NULL AND r.digest IS NOT NULL"):
+    print(slot, digest)
+' "$work/snapshot/stray.db" > "$work/blobs.txt"
+  # The photos here (with their file in the snapshot), and those already there.
+  while read -r slot digest; do
+    if [ -f "$work/snapshot/blobs/$slot" ]; then echo "$digest $slot"; fi
+  done < "$work/blobs.txt" | sort -u -k1,1 > "$work/here.txt"
+  cut -d' ' -f1 "$work/here.txt" > "$work/here.ids"
+  # A listing that fails stops the run (nothing is deleted on a listing we could not read).
+  rclone mkdir -q "$off/blobs"
+  list_there() { rclone lsf --files-only "$off/blobs" > "$work/there.raw" && sed -n 's/\.age$//p' "$work/there.raw" | sort -u; }
+  list_there > "$work/there.ids"
+  comm -23 "$work/here.ids" "$work/there.ids" > "$work/new.ids"
+  install -d -m 0700 "$work/up"
+  join "$work/new.ids" "$work/here.txt" | while read -r digest slot; do
+    age -R "$RECIPIENTS" -o "$work/up/$digest.age" "$work/snapshot/blobs/$slot"
+  done
+  uploaded=$(wc -l < "$work/new.ids")
+  if [ "$uploaded" -gt 0 ]; then
+    rclone copy --retries 5 --low-level-retries 10 --transfers 8 "$work/up" "$off/blobs"
+    list_there > "$work/there.ids"
+    missing=$(comm -23 "$work/new.ids" "$work/there.ids" | wc -l)
+    [ "$missing" -eq 0 ] || { echo "oy-backup: $missing photos not there after the upload" >&2; exit 1; }
   fi
-  if [ "$age_h" -lt $(( KEEP_DAYS * 24 )) ] && ! grep -qx "$day" "$work/days" 2>/dev/null; then
-    echo "$day" >> "$work/days"; continue  # the newest of its day (the list runs newest first)
+  rm -rf "$work/up"
+  # Photos there but no longer here: deleted there once gone from the node for gone_days (the first sighting is kept).
+  gone_state="$SPOOL/offsite-gone.txt"
+  now=$(date -u +%s)
+  cut=$(( now - gone_days * 86400 ))
+  [ -f "$gone_state" ] || : > "$gone_state"
+  comm -13 "$work/here.ids" "$work/there.ids" > "$work/gone.ids"
+  awk -v now="$now" 'FILENAME == ARGV[1] { since[$1] = $2; next } { print $1, ($1 in since) ? since[$1] : now }' \
+    "$gone_state" "$work/gone.ids" > "$work/gone.txt"
+  awk -v cut="$cut" '$2 <= cut { print $1 ".age" }' "$work/gone.txt" > "$work/expired.txt"
+  expired=$(wc -l < "$work/expired.txt")
+  if [ "$expired" -gt 0 ]; then
+    rclone delete --files-from "$work/expired.txt" "$off/blobs"
+    echo "oy-backup: deleted $expired photos off site (gone from the node for $gone_days days)"
   fi
-  rclone deletefile "$remote/$f" && echo "oy-backup: deleted $f (retention)"
-done
+  awk -v cut="$cut" '$2 > cut' "$work/gone.txt" > "$gone_state.new"
+  mv "$gone_state.new" "$gone_state"
+  # The databases and etc, without the photos (they are above).
+  tar -C "$work" -cf - --exclude=snapshot/blobs snapshot etc | zstd -q -T0 -6 | age -R "$RECIPIENTS" -o "$work/db-$name"
+  dbsize=$(stat -c %s "$work/db-$name")
+  upload "$work/db-$name" "$off/db" "$name"
+  retention "$off/db" "$name"
+  rm -f "$work/db-$name"
+  offsite_json=$(printf '{"remote":"%s","db":"%s","db_bytes":%s,"photos":%s,"photos_uploaded":%s,"photos_deleted":%s,"photos_gone":%s}' \
+    "$off" "$name" "$dbsize" "$(wc -l < "$work/here.ids")" "$uploaded" "$expired" "$(wc -l < "$gone_state")")
+fi
 
-# The last one stays here too (encrypted), for a restore without the remote.
-rm -f "$SPOOL"/oy-*.tar.zst.age
-mv "$work/$name" "$SPOOL/$name"
-printf '{"name":"%s","remote":"%s","bytes":%s,"at":"%s","snapshot":%s}\n' \
-  "$name" "$remote" "$size" "$stamp" "$(cat "$work/summary.json")" > "$SPOOL/last.json.new"
+printf '{"name":"%s","remote":"%s","bytes":%s,"at":"%s","snapshot":%s,"offsite":%s}\n' \
+  "$name" "$where" "$size" "$stamp" "$(cat "$work/summary.json")" "$offsite_json" > "$SPOOL/last.json.new"
 mv "$SPOOL/last.json.new" "$SPOOL/last.json"
 cat "$SPOOL/last.json"

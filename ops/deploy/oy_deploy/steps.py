@@ -366,6 +366,9 @@ install -d -m 0750 -o yo -g yo {q(n.data)}
 RESTORE_SKIP = {"hub.toml", "murmur.toml", "backup.env", "backup.age-recipients", "rclone.conf"}
 
 
+OFFSITE_CONF = "offsite-rclone-conf"
+
+
 def backup_plan(s: Settings, n: Node) -> list[Step]:
     """oy-backup on a node: age, zstd and rclone, the script, the operator's public key, the remote's settings and
     credentials (over SSH stdin), the service and its timer (enabled). The node's private data never leaves it
@@ -375,7 +378,7 @@ def backup_plan(s: Settings, n: Node) -> list[Step]:
         raise SystemExit("oy-deploy backup: no [backup] in the config")
     service, timer = backup_units(n, b)
     bin_dir = n.bin.rsplit("/", 1)[0]
-    tools = "age zstd" if b.local else "age zstd rclone"
+    tools = "age zstd" + ("" if b.local and not b.offsite else " rclone") + (" python3" if b.offsite else "")
     plan = [
         Step("backup", f"packages: {tools.replace(' ', ', ')}", n,
              "export DEBIAN_FRONTEND=noninteractive\n"
@@ -386,7 +389,10 @@ def backup_plan(s: Settings, n: Node) -> list[Step]:
         Step("backup", "the operator's public key", n, put(f"{n.etc}/backup.age-recipients", "0644", "root"),
              stdin=("file", str(Path(b.recipients).expanduser()))),
     ]
-    if b.local:  # kept on the node for the pull: no remote, no credentials on the node
+    if b.offsite:  # the off-site remote's credentials: from the operator's command, over SSH stdin, root only
+        plan.append(Step("backup", "the off-site remote's credentials (rclone.conf)", n,
+                         put(f"{n.etc}/rclone.conf", "0600", "root"), stdin=("secret", OFFSITE_CONF)))
+    elif b.local:  # kept on the node for the pull: no remote, no credentials on the node
         plan.append(Step("backup", "no remote credentials on the node", n, f"rm -f {q(n.etc + '/rclone.conf')}\n"))
     elif b.rclone_conf:
         plan.append(Step("backup", "the remote's credentials (rclone.conf)", n, put(f"{n.etc}/rclone.conf", "0600", "root"),

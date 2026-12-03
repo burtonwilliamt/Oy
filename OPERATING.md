@@ -250,6 +250,50 @@ journalctl --user -u oy-backup-pull                                 # what each 
 The unit pulls the oy-deploy configs its ExecStart lists (each with a `[backup]`). Two configs whose nodes share an id
 need their own `local_dir` (e.g. `~/oy-backups` and `~/oy-backups/dev`).
 
+### Off site (`offsite`), beside the copy above
+
+`[backup] offsite = "r2:BUCKET/oy"` (any rclone remote path) adds a second copy off site in the same run, without
+sending every photo every hour:
+
+- `oy/<node>/blobs/<sha256>.age`: each photo file once, encrypted with `age` to the same key, named by its SHA-256
+  (Murmur's digest: a photo never changes, so a name is never written twice). Photos go up first, then the databases.
+  A photo is deleted there `blob_gone_days` (7) days after it left the node (the node keeps the first sighting in
+  `<data>/backup/offsite-gone.txt`). Whatever is missing there and still on the node goes up at the next run, also
+  after a bucket lifecycle rule took it.
+- `oy/<node>/db/oy-<node>-<time>.tar.zst.age`: the snapshot without its photos, and the node's etc; every one of the
+  last `keep_hours` hours, then the newest of each day for `keep_days`.
+
+Why the photos are encrypted again although they are end-to-end ciphertext already: the second layer costs ~200
+bytes a file and keeps the backup readable only with the operator's key, whatever the apps' encryption becomes. What
+the bucket shows: the number of photos, their sizes (to a few bytes) and upload times; the SHA-256 lets only someone
+who holds that very ciphertext (its sender, recipients, the node) confirm it is backed up. Who sent what to whom is
+in the database archive, encrypted.
+
+The off-site credentials never touch the operator's disk: `offsite_conf_command` prints the remote's rclone.conf
+(e.g. `["op", "read", "op://Vault/Item/rclone.conf"]`); `backup install` sends it over SSH stdin to the node
+(`/etc/yo/rclone.conf`, root 0600), `backup fetch --offsite` keeps it in a private temporary file while it runs.
+
+```sh
+oy-deploy backup fetch NODE --offsite --to DIR   # newest db archive (or --name) and the photos it names: DIR/etc,
+                                                  # DIR/snapshot with blobs/, each photo checked against its SHA-256
+```
+
+A Cloudflare R2 bucket for it: a bucket (location hint EU), a lifecycle rule as a safety net (delete objects under
+`oy/` older than 35 days: longer than a photo lives on a node, 30 days by default, and than the 7-day retention), and
+an R2 API token with Object Read & Write for that bucket only. Its S3 access key id is the token's id, the secret the
+SHA-256 of the token's value, the endpoint `https://ACCOUNT_ID.r2.cloudflarestorage.com`:
+
+```ini
+[r2]
+type = s3
+provider = Cloudflare
+access_key_id = …
+secret_access_key = …
+endpoint = https://ACCOUNT_ID.r2.cloudflarestorage.com
+acl = private
+no_check_bucket = true
+```
+
 ### Setup (once, on the operator's machine)
 
 ```sh
@@ -268,6 +312,8 @@ identity = "~/.config/oy-deploy/backup-key.txt"          # never sent: pull chec
 local_dir = "~/oy-backups"                               # the pulled copies, one directory per node id
 # keep_hours = 24, keep_days = 14 (here, or on the remote), keep_server = 2, min_free_gb = 20, calendar = "hourly"
 # rclone_conf = "~/.config/oy-deploy/rclone.conf"        # an rclone remote only: sent to the nodes (root 0600)
+# offsite = "r2:BUCKET/oy"                               # a second copy off site (below); blob_gone_days = 7
+# offsite_conf_command = ["op", "read", "op://Vault/Item/rclone.conf"]   # prints its rclone.conf
 ```
 
 #### Vultr Object Storage
@@ -297,6 +343,7 @@ oy-deploy backup now NODE              # one backup now; prints last.json
 oy-deploy backup pull [NODE ...]       # remote = "local": the new ones here, checked; retention here
 oy-deploy backup status                # each node's last backup (and the newest copy here); exit 1 if older than 2 h
 oy-deploy backup fetch NODE --to DIR   # the latest (or --name FILE; here or from the remote), decrypted: etc/, snapshot/
+oy-deploy backup fetch NODE --offsite --to DIR   # the same from the off-site copy (db archive and its photos)
 oy-deploy restore --backup DIR --ssh root@NEW --id hub-N --zone eu --binary target/release/oy
 ```
 

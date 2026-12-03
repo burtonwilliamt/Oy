@@ -167,7 +167,14 @@ def cmd_backup(s: config.Settings, a) -> int:
         return backup_status(s, nodes, a)
     if a.action == "pull":
         return backup_pull(s, nodes)
-    runner = run.Runner(dry_run=a.dry_run, timeout=a.timeout)
+    secrets = {}
+    if a.action == "install" and s.backup.offsite and not a.dry_run:
+        from . import offsite
+        try:
+            secrets[steps.OFFSITE_CONF] = offsite.conf(s.backup)  # in memory, to the node over SSH stdin
+        except offsite.Failed as e:
+            raise SystemExit(f"oy-deploy backup install: {e}") from None
+    runner = run.Runner(secrets, dry_run=a.dry_run, timeout=a.timeout)
     for n in nodes:
         runner.run(steps.backup_plan(s, n) if a.action == "install" else steps.backup_now(n))
     return 0
@@ -211,10 +218,13 @@ def backup_status(s: config.Settings, nodes: list[config.Node], a) -> int:
             here = pull.local_state(s.backup, n)
         newest = here["hours_ago"] if here else age
         stale = newest is None or newest > a.max_age
+        off = last.get("offsite")
+        if s.backup.offsite:  # the off-site copy is made in the same run: missing there is stale too
+            stale = stale or not off or age is None or age > a.max_age
         ok &= not stale
         rows.append({"id": n.id, "last": last.get("name"), "hours_ago": None if age is None else round(age, 1),
                      "bytes": last.get("bytes"), "remote": last.get("remote"), "stale": stale,
-                     "snapshot": last.get("snapshot"), "local": here})
+                     "snapshot": last.get("snapshot"), "local": here, "offsite": off})
     if a.json:
         print(json.dumps(rows, indent=2))
     else:
@@ -222,6 +232,11 @@ def backup_status(s: config.Settings, nodes: list[config.Node], a) -> int:
             when = "never" if r["hours_ago"] is None else f"{r['hours_ago']} h ago"
             print(f"{r['id']}  {'STALE' if r['stale'] else 'ok':5}  node: {when:>12}  {r['bytes'] or '-':>12}  "
                   f"{r['last'] or '-'}  {r['remote'] or ''}")
+            if r["offsite"]:
+                o = r["offsite"]
+                print(f"{'':<{len(r['id'])}}  {'':5}  off site: db {o['db_bytes']} bytes, {o['photos']} photos "
+                      f"(+{o['photos_uploaded']} new, -{o['photos_deleted']} deleted, {o['photos_gone']} gone from "
+                      f"the node) in {o['remote']}")
             if r["local"] is not None:
                 h = r["local"]
                 age = "none" if h["hours_ago"] is None else f"{h['hours_ago']} h ago"
@@ -231,6 +246,39 @@ def backup_status(s: config.Settings, nodes: list[config.Node], a) -> int:
 
 
 def backup_fetch(s: config.Settings, a) -> int:
+    if getattr(a, "offsite", False):
+        return backup_fetch_offsite(s, a)
+    return backup_fetch_here(s, a)
+
+
+def backup_fetch_offsite(s: config.Settings, a) -> int:
+    """`backup fetch NODE --offsite --to DIR`: the newest (or --name) db archive off site and the photos it names,
+    decrypted here into DIR/etc and DIR/snapshot (with blobs/): what `oy-deploy restore --backup DIR` takes."""
+    import shutil
+
+    from . import offsite
+    b = s.backup
+    if not b.offsite:
+        raise SystemExit("oy-deploy backup fetch --offsite: no [backup] offsite")
+    if not a.nodes or len(a.nodes) != 1 or not a.to:
+        raise SystemExit("oy-deploy backup fetch: one node id and --to DIR")
+    for tool in ("rclone", "age", "zstd", "tar"):
+        if not shutil.which(tool):
+            raise SystemExit(f"oy-deploy backup fetch: {tool}: not installed here")
+    dest = Path(a.to).expanduser()
+    if dest.exists() and any(dest.iterdir()):
+        raise SystemExit(f"oy-deploy backup fetch: {dest}: not empty")
+    dest.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        offsite.fetch(b, a.nodes[0], dest, a.name)
+    except offsite.Failed as e:
+        print(f"oy-deploy backup fetch: {e}", file=sys.stderr)
+        return 1
+    print((dest / "snapshot" / "manifest.json").read_text())
+    return 0
+
+
+def backup_fetch_here(s: config.Settings, a) -> int:
     """A node's backup (the latest, or --name) from the remote, decrypted here with the operator's key into --to:
     `etc/` and `snapshot/`, for `oy-deploy restore --backup DIR`. Needs rclone, age and zstd on this machine."""
     import shutil
@@ -364,6 +412,7 @@ def parser() -> argparse.ArgumentParser:
     bk.add_argument("nodes", nargs="*", help="node ids (default: every node; fetch: exactly one)")
     bk.add_argument("--to", help="fetch: an empty local directory for the decrypted backup")
     bk.add_argument("--name", help="fetch: this backup file instead of the latest")
+    bk.add_argument("--offsite", action="store_true", help="fetch: from the off-site copy (db archive and its photos)")
     bk.add_argument("--json", action="store_true", help="status: JSON")
     bk.add_argument("--max-age", type=float, default=2.0, help="status: hours after which a backup is stale (2)")
     common(bk)
