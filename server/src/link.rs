@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
-use yoip::net::{api, limits};
+use oyip::net::{api, limits};
 
 /// The most links open at once: beyond, `503`.
 const MOST_OPEN: usize = 10_000;
@@ -61,7 +61,7 @@ pub(crate) async fn post_link(
         return Err(refuse(StatusCode::SERVICE_UNAVAILABLE));
     }
     links.insert(id, Link { until: now + api::LINK_MS, bundle: None, arrived: Arc::new(Notify::new()) });
-    Ok(yoip::b64(&id).into_response())
+    Ok(oyip::b64(&id).into_response())
 }
 
 /// `PUT /v1/link/{id}`, signed: the sealed bundle, once.

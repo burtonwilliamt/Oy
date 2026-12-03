@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
-use yoip::{net::limits, sha256, UserId};
+use oyip::{net::limits, sha256, UserId};
 
 pub(crate) fn routes(hub: &Arc<Hub>) -> Router<Arc<Hub>> {
     let mut routes = Router::new().route("/v1/admin/users/{user}", delete(delete_user));
@@ -204,7 +204,7 @@ async fn put_diagnostics(State(hub): Hubs, body: Bytes) -> Res<Json<Value>> {
 async fn get_reserved(State(hub): Hubs) -> Res<Json<Value>> {
     let mut state = hub.db.reserved_state()?;
     state["name_min"] = json!(hub.config.name_min);
-    state["name_max"] = json!(yoip::net::handle::USERNAME_MAX);
+    state["name_max"] = json!(oyip::net::handle::USERNAME_MAX);
     state["name_comparison"] = json!("skeleton");
     state["name_form"] =
         json!("NFC Latin letters, digits, underscore or emoji; no _ first, at least one letter or emoji");

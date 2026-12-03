@@ -10,7 +10,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
 };
 use bytes::Bytes;
-use yoip::net::api;
+use oyip::net::api;
 
 const MAX_DIAGNOSTIC: usize = 60 * 1024;
 

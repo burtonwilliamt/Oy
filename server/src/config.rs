@@ -300,16 +300,16 @@ pub struct Config {
     /// (`YO_OHTTP_KEY_FILE` with `YO_OHTTP_KEY_ID`, default 1; `YO_OHTTP_SPARE_FILE` with `YO_OHTTP_SPARE_KEY_ID`,
     /// default 2). None: `/v1/ohttp` and `/.well-known/yo-ohttp` answer `404`.
     pub ohttp_keys: Vec<(u8, [u8; 32])>,
-    /// `YO_DIRECT_GONE=1`, after the cutoff (spec 4.1, migration): the direct YoIP routes answer `426`, so apps
+    /// `YO_DIRECT_GONE=1`, after the cutoff (spec 4.1, migration): the direct OyIP routes answer `426`, so apps
     /// before OHTTP learn they are outdated; discovery, `/v1/ohttp`, tickets, admin and support stay. Off by default.
     pub direct_gone: bool,
     /// The operator's bot accounts (`YO_BOT_ACCOUNTS` "YoGPT:USERHEX,PING:USERHEX"), a stopgap: no rate limits per
     /// device or user, and what they send counted apart (`bot-yo`, `bot-media`, `bot-media:LABEL`), out of the Yo counts.
-    pub bots: Vec<(String, yoip::UserId)>,
+    pub bots: Vec<(String, oyip::UserId)>,
 }
 
 /// `YO_BOT_ACCOUNTS`: comma separated `LABEL:USER`, the label letters and digits (at most 16), the user id 32 hex.
-pub fn parse_bots(text: &str) -> Result<Vec<(String, yoip::UserId)>, String> {
+pub fn parse_bots(text: &str) -> Result<Vec<(String, oyip::UserId)>, String> {
     text.split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())

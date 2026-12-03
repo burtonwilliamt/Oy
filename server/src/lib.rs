@@ -46,7 +46,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{Notify, Semaphore};
-use yoip::{net::api, net::hubsig, net::limits, DeviceId, UserId};
+use oyip::{net::api, net::hubsig, net::limits, DeviceId, UserId};
 
 pub use mail::INBOX_AT_ONCE;
 pub use request::READING_AT_ONCE;
@@ -1007,7 +1007,7 @@ mod tests {
                         let body = to_bytes(response.into_body(), 65536).await.unwrap();
                         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
                         assert_eq!(value["name_min"], 3);
-                        assert_eq!(value["name_max"], yoip::net::handle::USERNAME_MAX);
+                        assert_eq!(value["name_max"], oyip::net::handle::USERNAME_MAX);
                         assert_eq!(value["name_comparison"], "skeleton");
                         assert!(value["name_form"].as_str().unwrap().contains("NFC"));
                         continue;
@@ -1256,8 +1256,8 @@ mod tests {
         assert!(config::in_ranges(&hub.config.robot_ranges, "2001:4860:1008:1:2::3".parse().unwrap()));
         assert!(!config::in_ranges(&hub.config.robot_ranges, "108.177.8.1".parse().unwrap()));
         let message =
-            yoip::encode(&api::Feedback { text: b"Hello".to_vec().into(), app_version: b"1".to_vec().into() });
-        let report = yoip::encode(&api::Report { user_id: [9; 16], reason: api::REPORT_SPAM });
+            oyip::encode(&api::Feedback { text: b"Hello".to_vec().into(), app_version: b"1".to_vec().into() });
+        let report = oyip::encode(&api::Report { user_id: [9; 16], reason: api::REPORT_SPAM });
         let crash = r#"{"app":"android/1","os":"o","model":"m","exception":"E","frames":"f","termination":"t"}"#;
         for (ip, install) in
             [("108.177.7.200", [0xaa; 16]), ("::ffff:34.68.194.65", [0xaa; 16]), ("192.0.2.1", [0xbb; 16])]
@@ -1440,9 +1440,9 @@ mod tests {
         let (stored, outcome) = tokio::sync::oneshot::channel();
         drop(outcome);
         let mut sealed = vec![0; 1024];
-        sealed[0] = yoip::seal::envelope::SEALED;
+        sealed[0] = oyip::seal::envelope::SEALED;
         let envelope = Bytes::from(sealed);
-        let devices_hash = yoip::net::devices::hash(&[1; 32], &[[1; 32]]);
+        let devices_hash = oyip::net::devices::hash(&[1; 32], &[[1; 32]]);
         let runtime = tokio::runtime::Handle::current();
         hub.delivery_queue(&[1; 16])
             .send(Delivery {
@@ -1471,7 +1471,7 @@ mod tests {
         // One from the operator's bots: stored the same, counted as `bot-yo`, not `yo-in`.
         let (stored, outcome) = tokio::sync::oneshot::channel();
         let mut sealed = vec![1; 1024];
-        sealed[0] = yoip::seal::envelope::SEALED;
+        sealed[0] = oyip::seal::envelope::SEALED;
         let (envelope, runtime) = (Bytes::from(sealed), tokio::runtime::Handle::current());
         hub.delivery_queue(&[1; 16])
             .send(Delivery {
@@ -1551,7 +1551,7 @@ mod tests {
         };
         let prekeys = api::Prekeys { signed: None, last_resort: None, one_time: Vec::new(), kyber: Vec::new() };
         hub.db.register(b"LEO", "LEO", &[1; 16], &[1; 32], &device, &prekeys, 10, None, 0).wait().unwrap();
-        yoip::net::devices::hash(&[1; 32], &[[1; 32]])
+        oyip::net::devices::hash(&[1; 32], &[[1; 32]])
     }
 
     fn pushes(recorder: &push::Recorder) -> usize {
@@ -1679,9 +1679,9 @@ mod tests {
             let hash = leo(&hub, None);
             let deliver = |i: u8, size: usize| {
                 let mut sealed = vec![i; size];
-                sealed[0] = yoip::seal::envelope::SEALED;
+                sealed[0] = oyip::seal::envelope::SEALED;
                 let mut request = Request::post(api::deliver_path(&[1; 16]))
-                    .header(api::HEADER_DEVICES, yoip::b64(&hash))
+                    .header(api::HEADER_DEVICES, oyip::b64(&hash))
                     .body(Body::from(sealed))
                     .unwrap();
                 request.extensions_mut().insert(ConnectInfo(SocketAddr::from(([192, 0, 2, i], 1))));

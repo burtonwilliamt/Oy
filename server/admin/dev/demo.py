@@ -93,7 +93,7 @@ EMOJI = ["🌸", "🦊", "😎", "🍕", "🐼", "🚀", "🌊", "🔥", "✨", 
 
 
 def skeleton(name: str) -> str:
-    """Close to the hub's (yoip::net::handle::skeleton): upper case, accents and variation selectors dropped."""
+    """Close to the hub's (oyip::net::handle::skeleton): upper case, accents and variation selectors dropped."""
     s = "".join(c for c in unicodedata.normalize("NFKD", name.upper())
                 if unicodedata.category(c) != "Mn" and c not in "︎️")
     return s.replace("0", "O").replace("1", "I").replace("VV", "W")

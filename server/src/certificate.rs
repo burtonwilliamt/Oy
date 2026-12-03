@@ -3,7 +3,7 @@
 use libsignal_protocol::{
     Aci, DeviceId, KeyPair, PrivateKey, PublicKey, SenderCertificate, ServerCertificate, Timestamp,
 };
-use yoip::{UserId, KEY_LEN};
+use oyip::{UserId, KEY_LEN};
 
 /// How long a sender certificate holds (Signal's: a day).
 pub const LIFETIME_MS: u64 = 24 * 3600 * 1000;
@@ -84,9 +84,9 @@ pub fn new_root() -> (Vec<u8>, [u8; 32]) {
     (pair.private_key.serialize().to_vec(), public)
 }
 
-/// The signer file of the test hubs: a server key under the test trust root (`yoip::seal::envelope::TEST_TRUST_ROOT`).
+/// The signer file of the test hubs: a server key under the test trust root (`oyip::seal::envelope::TEST_TRUST_ROOT`).
 pub fn test_file() -> Vec<u8> {
-    server_file(&yoip::seal::envelope::TEST_TRUST_ROOT, 1).expect("the test trust root")
+    server_file(&oyip::seal::envelope::TEST_TRUST_ROOT, 1).expect("the test trust root")
 }
 
 #[cfg(test)]

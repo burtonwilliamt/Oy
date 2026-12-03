@@ -25,7 +25,7 @@
 //!   YO_OHTTP_KEY_FILE     optional: 32 bytes of key material for the OHTTP key (spec 4.1), key id
 //!                         YO_OHTTP_KEY_ID (default 1); YO_OHTTP_SPARE_FILE and YO_OHTTP_SPARE_KEY_ID (default 2)
 //!                         the spare. Without, /v1/ohttp is off. Its key config is pinned in the apps.
-//!   YO_DIRECT_GONE        1: after the OHTTP cutoff the direct YoIP routes answer 426 (apps before it update)
+//!   YO_DIRECT_GONE        1: after the OHTTP cutoff the direct OyIP routes answer 426 (apps before it update)
 //!   YO_ZK_PARAMS_FILE     required: the zkgroup ServerSecretParams of its groups (spec 3.4); their public half is
 //!                         pinned in the apps
 //!
@@ -55,7 +55,7 @@ use yo_hub::config::{
     parse_min_app, parse_ranges, read_hub_key, ApnsConfig, BlobConfig, Config, FcmConfig, Limits, ROBOT_RANGES,
 };
 use yo_hub::{push, Hub};
-use yoip::b64;
+use oyip::b64;
 
 fn var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())

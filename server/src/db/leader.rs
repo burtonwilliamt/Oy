@@ -93,7 +93,7 @@ impl Store {
                 device.app,
                 device.registration_id,
                 device.version,
-                yoip::net::limits::MAX_DEVICES,
+                oyip::net::limits::MAX_DEVICES,
                 self.node_id(),
                 now.saturating_sub(super::SLOT_KEPT_MS)
             ],

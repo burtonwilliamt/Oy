@@ -17,7 +17,7 @@ use std::io::Cursor;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use tower::ServiceExt;
-use yoip::net::{api, limits};
+use oyip::net::{api, limits};
 
 /// The one suite (spec 4.1): DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-128-GCM.
 const SUITE: SymmetricSuite = SymmetricSuite::new(Kdf::HkdfSha256, Aead::Aes128Gcm);
@@ -111,12 +111,12 @@ impl Gateway {
             }
         }
         tickets.insert(id, ticket);
-        Ok(yoip::b64(&id))
+        Ok(oyip::b64(&id))
     }
 
     /// Takes a ticket (once), if it is open and for this direction.
     fn redeem(&self, ticket: &str, method: &Method, now: u64) -> Option<Ticket> {
-        let id: [u8; 16] = yoip::unb64(ticket).ok()?.try_into().ok()?;
+        let id: [u8; 16] = oyip::unb64(ticket).ok()?.try_into().ok()?;
         let ticket = self.tickets.lock().unwrap_or_else(PoisonError::into_inner).remove(&id)?;
         (ticket.until > now && ticket.method == method).then_some(ticket)
     }
@@ -128,7 +128,7 @@ impl Gateway {
     }
 }
 
-/// The inner routes OHTTP serves (spec 4.1): YoIP's, not admin, support, discovery, tickets or OHTTP itself.
+/// The inner routes OHTTP serves (spec 4.1): OyIP's, not admin, support, discovery, tickets or OHTTP itself.
 pub fn served_inside(path: &str) -> bool {
     let path = path.split('?').next().unwrap_or(path);
     path.starts_with("/v1/")
@@ -143,7 +143,7 @@ pub fn served_inside(path: &str) -> bool {
 #[derive(Clone, Copy)]
 struct Inside;
 
-/// After the cutoff (`Config::direct_gone`): a direct YoIP request is answered `426`, as an app below the minimum,
+/// After the cutoff (`Config::direct_gone`): a direct OyIP request is answered `426`, as an app below the minimum,
 /// so an app before OHTTP learns it must update. Discovery, admin and support stay direct.
 pub(crate) async fn direct_gone(
     axum::extract::State(hub): crate::request::Hubs,
@@ -479,12 +479,12 @@ mod tests {
         hub.db.register(b"ANN", "ANN", &[1; 16], &[1; 32], &device, &prekeys, 10, None, 0).wait().unwrap();
         let signed = || {
             let time = crate::now_ms();
-            let message = yoip::net::request::to_be_signed("GET", api::DEVICES, time, b"");
+            let message = oyip::net::request::to_be_signed("GET", api::DEVICES, time, b"");
             let signature = pair.private_key.calculate_signature(&message, &mut rand::rng()).unwrap();
             [
-                (yoip::net::request::HEADER_DEVICE, yoip::b64(&[1; 16])),
-                (yoip::net::request::HEADER_TIME, time.to_string()),
-                (yoip::net::request::HEADER_SIGNATURE, yoip::b64(&signature)),
+                (oyip::net::request::HEADER_DEVICE, oyip::b64(&[1; 16])),
+                (oyip::net::request::HEADER_TIME, time.to_string()),
+                (oyip::net::request::HEADER_SIGNATURE, oyip::b64(&signature)),
             ]
         };
         let ohttp_at = || hub.db.device(&[1; 16]).unwrap().unwrap().ohttp_at;

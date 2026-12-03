@@ -17,7 +17,7 @@ path = "src/main.rs"
 murmur = { workspace = true }
 toml = { workspace = true }
 tempfile = "=3.27.0"
-yoip = { path = "../protocol" }
+oyip = { path = "../protocol" }
 curve25519-dalek = { workspace = true }
 sha2 = { workspace = true }
 getrandom = { workspace = true }

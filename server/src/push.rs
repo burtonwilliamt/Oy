@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 /// An urgent APNs push's text, shown as it is when the notification extension cannot read what came.
 pub const ALERT: &str = "You may have received a Yo";
-use yoip::net::api::{PUSH_APNS, PUSH_APNS_SANDBOX, PUSH_FCM};
+use oyip::net::api::{PUSH_APNS, PUSH_APNS_SANDBOX, PUSH_FCM};
 
 pub type Fut<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 

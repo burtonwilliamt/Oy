@@ -13,8 +13,8 @@
 use super::{array, Db};
 use crate::murmur::statement;
 use rusqlite::params;
-use yoip::seal::content::BlobId;
-use yoip::{DeviceId, UserId};
+use oyip::seal::content::BlobId;
+use oyip::{DeviceId, UserId};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Owed {

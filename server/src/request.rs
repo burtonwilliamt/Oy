@@ -12,8 +12,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
-use yoip::net::request::{HEADER_DEVICE, HEADER_SIGNATURE, HEADER_TIME};
-use yoip::{b64, net::api, net::hubsig, net::limits, sha256, unb64, DeviceId, UserId};
+use oyip::net::request::{HEADER_DEVICE, HEADER_SIGNATURE, HEADER_TIME};
+use oyip::{b64, net::api, net::hubsig, net::limits, sha256, unb64, DeviceId, UserId};
 
 pub(crate) type Hubs = State<Arc<Hub>>;
 pub(crate) type Peer = ConnectInfo<SocketAddr>;
@@ -180,7 +180,7 @@ pub(crate) fn signature_of(headers: &HeaderMap, now: u64) -> Option<(u64, [u8; 6
 fn out_of_window(headers: &HeaderMap, now: u64) -> Refusal {
     match header(headers, HEADER_TIME).and_then(|t| t.parse::<u64>().ok()) {
         Some(time) if now.abs_diff(time) > limits::MAX_SKEW_MS => {
-            Refusal(StatusCode::UNAUTHORIZED, yoip::net::request::clock_body(now))
+            Refusal(StatusCode::UNAUTHORIZED, oyip::net::request::clock_body(now))
         }
         _ => refuse(StatusCode::UNAUTHORIZED),
     }
@@ -240,7 +240,7 @@ impl Hub {
             });
         };
         let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
-        yoip::net::request::verify_hash(&device.auth_key, method.as_str(), path, time, body_hash, &signature)
+        oyip::net::request::verify_hash(&device.auth_key, method.as_str(), path, time, body_hash, &signature)
             .map_err(|_| unauthorized())?;
         // A replay is refused before it is counted: whoever repeats a device's request must not spend its budget.
         if !self.first_time(&device_id, &signature, time, now) {

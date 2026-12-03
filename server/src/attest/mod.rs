@@ -18,7 +18,7 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use std::collections::HashMap;
 use std::sync::PoisonError;
-use yoip::{decode, encode, net::api, DeviceId};
+use oyip::{decode, encode, net::api, DeviceId};
 
 type Challenge = [u8; api::ATTEST_CHALLENGE_LEN];
 #[derive(Default)]
@@ -88,7 +88,7 @@ impl Challenges {
 
 /// The challenge a client names in `Yo-Attest-Challenge`, if any.
 pub(crate) fn named_challenge(headers: &HeaderMap) -> Option<Vec<u8>> {
-    yoip::unb64(headers.get(api::HEADER_ATTEST_CHALLENGE)?.to_str().ok()?).ok()
+    oyip::unb64(headers.get(api::HEADER_ATTEST_CHALLENGE)?.to_str().ok()?).ok()
 }
 
 /// A checked attestation: its platform, Android level, and the failure reason if it does not hold.
@@ -112,7 +112,7 @@ pub(crate) fn check(hub: &Hub, att: &api::Attest, challenge: Option<Challenge>, 
     let Some(challenge) = challenge else { return Ok(None) };
     let mut level = None;
     let result = if att.platform == api::ATTEST_IOS {
-        ios::verify(att.payload.as_slice(), &yoip::sha256(&challenge), &hub.config.apple_app_ids, ios::ROOT, now)
+        ios::verify(att.payload.as_slice(), &oyip::sha256(&challenge), &hub.config.apple_app_ids, ios::ROOT, now)
     } else {
         let Some(keys) = &hub.config.play_keys else { return Ok(None) };
         android::verify(att.payload.as_slice(), keys, &challenge, &hub.config.play_package, now, &mut level)
@@ -142,7 +142,7 @@ pub(crate) async fn challenge(
         return Ok((StatusCode::NO_CONTENT, [(CACHE_CONTROL, "no-store")]).into_response());
     }
     let challenges = || hub.challenges.lock().unwrap_or_else(PoisonError::into_inner);
-    let challenge = if headers.contains_key(yoip::net::request::HEADER_DEVICE) {
+    let challenge = if headers.contains_key(oyip::net::request::HEADER_DEVICE) {
         let device = hub.authenticate(&method, &uri, &headers, &body)?;
         hub.limit_signed(&device, "attest", &device.device_id, 20, HOUR)?;
         challenges().issue(device.device_id, hub.clock_ms())?
@@ -241,7 +241,7 @@ mod tests {
         use axum::body::{to_bytes, Body};
         use axum::http::Request;
         use tower::ServiceExt;
-        use yoip::{b64, net::request};
+        use oyip::{b64, net::request};
 
         let hub =
             Hub::new(Config { attest: true, ..Config::for_tests() }, Arc::new(push::Recorder::default())).unwrap();

@@ -7,9 +7,9 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use bytes::Bytes;
 use libsignal_protocol::{Aci, Pni, ServiceId};
-use yoip::net::api::{self, GroupAction, GroupAnswer, GroupMember, GroupState, NewGroup, NewMember};
-use yoip::seal::content::MAX_GROUP;
-use yoip::{decode, encode, UserId, VLBytes};
+use oyip::net::api::{self, GroupAction, GroupAnswer, GroupMember, GroupState, NewGroup, NewMember};
+use oyip::seal::content::MAX_GROUP;
+use oyip::{decode, encode, UserId, VLBytes};
 use zkgroup::auth::{AnyAuthCredentialPresentation, AuthCredentialWithPniZkcResponse};
 use zkgroup::groups::{GroupPublicParams, GroupSendDerivedKeyPair, GroupSendEndorsementsResponse, UuidCiphertext};
 use zkgroup::profiles::{AnyProfileKeyCredentialPresentation, ProfileKeyCommitment, ProfileKeyCredentialRequest};
@@ -209,7 +209,7 @@ impl Hub {
         }
         // This request, byte for byte: sent again after a "later" whose change was committed after all, it finds its
         // own change as the group's last and is answered as done, not `409` (a client redoing it would add twice).
-        let digest = yoip::sha256(&encode(request));
+        let digest = oyip::sha256(&encode(request));
         let made_by_this = |revision: u32| -> Res<bool> {
             Ok(revision == request.revision && self.db.group_change(id)? == Some((request.revision, digest)))
         };
@@ -282,7 +282,7 @@ impl Hub {
 
     /// Whether a delivery to `user` carries a good group send token for them (spec 3.4): a contact's then.
     pub(crate) fn endorsed(&self, user: &UserId, token: &str) -> bool {
-        let Some(token) = yoip::unb64(token)
+        let Some(token) = oyip::unb64(token)
             .ok()
             .and_then(|bytes| zkgroup::deserialize::<zkgroup::groups::GroupSendFullToken>(&bytes).ok())
         else {
@@ -321,14 +321,14 @@ impl axum::extract::FromRequest<std::sync::Arc<Hub>> for GroupAsk {
             .map(|axum::extract::ConnectInfo(peer)| *peer)
             .ok_or_else(|| refuse(StatusCode::INTERNAL_SERVER_ERROR))?;
         let (parts, body) = request.into_parts();
-        let body = axum::body::to_bytes(body, yoip::net::limits::MAX_BODY)
+        let body = axum::body::to_bytes(body, oyip::net::limits::MAX_BODY)
             .await
             .map_err(|_| refuse(StatusCode::PAYLOAD_TOO_LARGE))?;
         // Every group request reads this hub's copy: the signing device, the group and its members, a user's profile
         // key commitment. A copy behind the others would answer "no such group" for a new one, show a member list
         // from before a change, or vouch for a device retired meanwhile: a read barrier first ("later" without one).
         hub.db.fresh().await?;
-        match parts.headers.contains_key(yoip::net::request::HEADER_DEVICE) {
+        match parts.headers.contains_key(oyip::net::request::HEADER_DEVICE) {
             true => hub.authenticate(&parts.method, &parts.uri, &parts.headers, &body).map(drop)?,
             // Anonymous: limited by its address, as every unsigned request (spec 4.1).
             false => hub.limit_anonymous(peer, &parts.headers)?,
@@ -448,7 +448,7 @@ mod tests {
         let add = |who: &UserId| api::GroupRequest {
             auth: auth(&hub, &ann, &secret),
             revision: 2,
-            actions: vec![GroupAction { kind: api::ACTION_ADD, data: yoip::encode(&invited(who, &secret)).into() }],
+            actions: vec![GroupAction { kind: api::ACTION_ADD, data: oyip::encode(&invited(who, &secret)).into() }],
         };
         let change = add(&cleo);
         assert_eq!(hub.group_request(&id, &change).await.unwrap().state.members.len(), 3);
@@ -522,14 +522,14 @@ mod tests {
         let received =
             response.receive_with_service_ids_single_threaded(both, hub.zk_now(), &secret, test_public()).unwrap();
         let token = received[1].decompressed.to_token(secret).into_full_token(expiration);
-        let token = yoip::b64(&zkgroup::serialize(&token));
+        let token = oyip::b64(&zkgroup::serialize(&token));
         assert!(hub.endorsed(&ben, &token));
         assert!(!hub.endorsed(&cleo, &token));
         // Two changes at revision 3: the first stands, the second is answered the group as it is.
         let add = |who: &UserId| api::GroupRequest {
             auth: auth(&hub, &ann, &secret),
             revision: 3,
-            actions: vec![GroupAction { kind: api::ACTION_ADD, data: yoip::encode(&invited(who, &secret)).into() }],
+            actions: vec![GroupAction { kind: api::ACTION_ADD, data: oyip::encode(&invited(who, &secret)).into() }],
         };
         assert_eq!(hub.group_request(&id, &add(&cleo)).wait().unwrap().state.members.len(), 3);
         // More actions than any change needs: refused before a proof is checked (each costs the hub milliseconds).
@@ -539,7 +539,7 @@ mod tests {
         assert_eq!(hub.group_request(&id, &many).wait().unwrap_err().0, StatusCode::BAD_REQUEST);
         let refused = hub.group_request(&id, &add(&[4; 16])).wait().unwrap_err();
         assert_eq!(refused.0, StatusCode::CONFLICT);
-        assert_eq!(yoip::decode::<GroupAnswer>(&refused.1).unwrap().state.revision, 3);
+        assert_eq!(oyip::decode::<GroupAnswer>(&refused.1).unwrap().state.revision, 3);
         // Ben leaves: answered without endorsements; the others go too, and the group ends.
         for (who, revision) in [(ben, 4), (cleo, 5), (ann, 6)] {
             let me = secret.encrypt_service_id(aci(&who).into());
@@ -592,14 +592,14 @@ mod tests {
         // Her own endorsement made into a token for the victim holds for no one but her.
         let expiration = GroupSendEndorsementsResponse::default_expiration(now);
         let token = received[0].decompressed.to_token(secret).into_full_token(expiration);
-        assert!(!hub.endorsed(&victim, &yoip::b64(&zkgroup::serialize(&token))));
+        assert!(!hub.endorsed(&victim, &oyip::b64(&zkgroup::serialize(&token))));
         // A group of invited members only but its maker: the same with more of them, and with a change.
         let more = api::GroupRequest {
             auth: auth(&hub, &mallory, &secret),
             revision: 2,
             actions: vec![GroupAction {
                 kind: api::ACTION_ADD,
-                data: yoip::encode(&invited(&[0x57; 16], &secret)).into(),
+                data: oyip::encode(&invited(&[0x57; 16], &secret)).into(),
             }],
         };
         let changed = hub.group_request(&id, &more).wait().unwrap();
@@ -629,7 +629,7 @@ mod tests {
         let add = api::GroupRequest {
             auth: auth(&hub, &ann, &secret),
             revision: 2,
-            actions: vec![GroupAction { kind: api::ACTION_ADD, data: yoip::encode(&invited(&ben, &other)).into() }],
+            actions: vec![GroupAction { kind: api::ACTION_ADD, data: oyip::encode(&invited(&ben, &other)).into() }],
         };
         let answer = hub.group_request(&id, &add).wait().expect("the hub keeps it");
         let unreadable: UuidCiphertext = zkgroup::deserialize(answer.state.members[2].user.as_slice()).unwrap();
@@ -690,12 +690,12 @@ mod tests {
             let mut request = Request::builder().method(method).uri(&path);
             if signed {
                 let time = crate::now_ms();
-                let message = yoip::net::request::to_be_signed(method, &path, time, &body);
+                let message = oyip::net::request::to_be_signed(method, &path, time, &body);
                 let signature = pair.private_key.calculate_signature(&message, &mut rand::rng()).unwrap();
                 request = request
-                    .header(yoip::net::request::HEADER_DEVICE, yoip::b64(&[1; 16]))
-                    .header(yoip::net::request::HEADER_TIME, time.to_string())
-                    .header(yoip::net::request::HEADER_SIGNATURE, yoip::b64(&signature));
+                    .header(oyip::net::request::HEADER_DEVICE, oyip::b64(&[1; 16]))
+                    .header(oyip::net::request::HEADER_TIME, time.to_string())
+                    .header(oyip::net::request::HEADER_SIGNATURE, oyip::b64(&signature));
             }
             let mut request = request.body(Body::from(body)).unwrap();
             request.extensions_mut().insert(ConnectInfo(SocketAddr::from((ip, 1))));
@@ -710,12 +710,12 @@ mod tests {
                 title: secret.encrypt_blob_with_padding(random(), b"T", 31).into(),
                 members: vec![keyed(&hub, &ann, [9; 32], &secret)],
             };
-            (secret, yoip::encode(&new))
+            (secret, oyip::encode(&new))
         };
         let (secret, body) = made(1);
         let path = api::group_path(&secret.get_group_identifier());
         let fetch =
-            || yoip::encode(&api::GroupRequest { auth: auth(&hub, &ann, &secret), revision: 0, actions: vec![] });
+            || oyip::encode(&api::GroupRequest { auth: auth(&hub, &ann, &secret), revision: 0, actions: vec![] });
         let ip = [192, 0, 2, 1];
         assert_eq!(send("PUT", path.clone(), body, ip, false).await, StatusCode::OK, "made, anonymously");
         for _ in 0..2 {
@@ -730,16 +730,16 @@ mod tests {
         assert_eq!(send("POST", path.clone(), fetch(), ip, true).await, StatusCode::OK, "signed: not by address");
         // A signature there that does not hold: refused, not taken as anonymous.
         let mut forged = Request::post(&path)
-            .header(yoip::net::request::HEADER_DEVICE, yoip::b64(&[1; 16]))
-            .header(yoip::net::request::HEADER_TIME, crate::now_ms().to_string())
-            .header(yoip::net::request::HEADER_SIGNATURE, yoip::b64(&[0u8; 64]))
+            .header(oyip::net::request::HEADER_DEVICE, oyip::b64(&[1; 16]))
+            .header(oyip::net::request::HEADER_TIME, crate::now_ms().to_string())
+            .header(oyip::net::request::HEADER_SIGNATURE, oyip::b64(&[0u8; 64]))
             .body(Body::from(fetch()))
             .unwrap();
         forged.extensions_mut().insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 3], 1))));
         assert_eq!(hub.router().oneshot(forged).await.unwrap().status(), StatusCode::UNAUTHORIZED);
         // Not a member: the proof decides, as signed.
         let stranger = api::GroupRequest { auth: auth(&hub, &[2; 16], &secret), revision: 0, actions: vec![] };
-        let status = send("POST", path.clone(), yoip::encode(&stranger), [192, 0, 2, 4], false).await;
+        let status = send("POST", path.clone(), oyip::encode(&stranger), [192, 0, 2, 4], false).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         // Credentials: anonymous, counted by address.
         let context = test_public().create_profile_key_credential_request_context(
@@ -747,7 +747,7 @@ mod tests {
             aci(&ann),
             ProfileKey::create([9; 32]),
         );
-        let asked = yoip::encode(&api::ProfileCredentialRequest {
+        let asked = oyip::encode(&api::ProfileCredentialRequest {
             user_id: ann,
             request: zkgroup::serialize(&context.get_request()).into(),
         });

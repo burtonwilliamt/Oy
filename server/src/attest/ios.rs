@@ -7,7 +7,7 @@ use rustls_pki_types::{CertificateDer, UnixTime};
 use std::time::Duration;
 use webpki::{anchor_from_trusted_cert, EndEntityCert, KeyUsage};
 use x509_parser::prelude::*;
-use yoip::sha256;
+use oyip::sha256;
 
 // Apple's App Attestation Root CA, SHA-256 of DER:
 // 1CB9823BA28BA6AD2D33A006941DE2AE4F513EF1D4E831B9F7E0FA7B6242C932.

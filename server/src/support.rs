@@ -10,7 +10,7 @@ use crate::{blobs, now_ms, Hub};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use bytes::Bytes;
-use yoip::{decode, encode, net::api};
+use oyip::{decode, encode, net::api};
 
 /// The request's install id: `Yo-Install`, 32 lowercase hex digits.
 fn install(headers: &HeaderMap) -> Res<Install> {
@@ -77,7 +77,7 @@ impl crate::murmur::Store {
     pub(crate) async fn store_report(
         &self,
         install: &Install,
-        user: &yoip::UserId,
+        user: &oyip::UserId,
         reason: u8,
         now: u64,
     ) -> rusqlite::Result<()> {
@@ -89,7 +89,7 @@ impl crate::murmur::Store {
             .map_err(crate::murmur::sql_err)
     }
 
-    pub(crate) async fn clear_reports(&self, user: &yoip::UserId) -> rusqlite::Result<()> {
+    pub(crate) async fn clear_reports(&self, user: &oyip::UserId) -> rusqlite::Result<()> {
         let params = [blobs::hex(user).into()];
         loop {
             let page = self

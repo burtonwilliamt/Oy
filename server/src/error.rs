@@ -77,8 +77,8 @@ impl From<crate::db::Conflict> for Refusal {
     }
 }
 
-impl From<yoip::Error> for Refusal {
-    fn from(_: yoip::Error) -> Self {
+impl From<oyip::Error> for Refusal {
+    fn from(_: oyip::Error) -> Self {
         refuse(StatusCode::BAD_REQUEST)
     }
 }

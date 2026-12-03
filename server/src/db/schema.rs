@@ -3,7 +3,7 @@
 
 use super::{diagnostic_signature, diagnostic_write, immediate, legacy_crash, newest_builds};
 use rusqlite::{params, Connection};
-use yoip::KEY_LEN;
+use oyip::KEY_LEN;
 
 /// Brings the database to this schema: each step does nothing where it was done before.
 pub(super) fn upgrade(conn: &mut Connection) -> rusqlite::Result<()> {
@@ -155,14 +155,14 @@ fn skeletons_of_today(conn: &mut Connection) -> rusqlite::Result<()> {
     immediate(conn, |tx| {
         let names: Vec<(Vec<u8>, String)> = tx
             .prepare("SELECT value, spelling FROM account_name WHERE kind = ?1 AND spelling IS NOT NULL")?
-            .query_map([yoip::net::handle::KIND_USERNAME], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map([oyip::net::handle::KIND_USERNAME], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         for (value, spelling) in names {
-            let today = yoip::net::handle::skeleton(&spelling).into_bytes();
+            let today = oyip::net::handle::skeleton(&spelling).into_bytes();
             if today != value {
                 tx.execute(
                     "UPDATE OR IGNORE account_name SET value = ?3 WHERE kind = ?1 AND value = ?2",
-                    params![yoip::net::handle::KIND_USERNAME, value, today],
+                    params![oyip::net::handle::KIND_USERNAME, value, today],
                 )?;
             }
         }

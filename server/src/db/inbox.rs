@@ -6,7 +6,7 @@ use murmur::Row;
 use rusqlite::Connection;
 use serde::Deserialize;
 use std::time::{SystemTime, UNIX_EPOCH};
-use yoip::DeviceId;
+use oyip::DeviceId;
 
 impl Store {
     pub(crate) fn node_tag(name: &str) -> rusqlite::Result<u64> {
@@ -54,7 +54,7 @@ impl Store {
         received_at: u64,
         envelope: &[u8],
     ) -> rusqlite::Result<()> {
-        let value = serde_json::json!({"from_node":from,"to_node":to,"device":hex(device),"received_at":received_at,"envelope":yoip::b64(envelope)});
+        let value = serde_json::json!({"from_node":from,"to_node":to,"device":hex(device),"received_at":received_at,"envelope":oyip::b64(envelope)});
         self.handle
             .put_stray("message", Row { id: id.to_string(), value: value.to_string(), blob: None }, &[from, to])
             .await
@@ -80,7 +80,7 @@ impl Store {
         rows.into_iter()
             .map(|row| {
                 let meta: Message = serde_json::from_str(&row.value).map_err(sql_err)?;
-                Ok((row.id.parse().map_err(sql_err)?, yoip::unb64(&meta.envelope).map_err(sql_err)?, meta.received_at))
+                Ok((row.id.parse().map_err(sql_err)?, oyip::unb64(&meta.envelope).map_err(sql_err)?, meta.received_at))
             })
             .collect()
     }

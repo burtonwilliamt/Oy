@@ -16,10 +16,10 @@ use schema::{
 };
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use yoip::net::api;
-use yoip::net::handle::{KIND_ACCOUNT_KEY, KIND_USER, KIND_USERNAME};
-use yoip::seal::content::BlobId;
-use yoip::{DeviceId, UserId, KEY_LEN};
+use oyip::net::api;
+use oyip::net::handle::{KIND_ACCOUNT_KEY, KIND_USER, KIND_USERNAME};
+use oyip::seal::content::BlobId;
+use oyip::{DeviceId, UserId, KEY_LEN};
 
 const DAY_MS: u64 = 24 * 3600 * 1000;
 const HOUR_MS: u64 = 3600 * 1000;
@@ -280,7 +280,7 @@ fn delivery_targets(tx: &Connection, item: &Incoming<'_>) -> rusqlite::Result<Ta
         Copies::Legacy(_) => devices.iter().map(|(n, _)| *n).collect(),
     };
     if addressed.is_empty()
-        || yoip::net::devices::hash(&current.account_key, &addressed) != *devices_hash
+        || oyip::net::devices::hash(&current.account_key, &addressed) != *devices_hash
         || listed.is_empty()
         || !listed.iter().all(|n| devices.iter().any(|(d, _)| d == n))
     {
@@ -533,7 +533,7 @@ fn diagnostic_signature(kind: &str, payload: &serde_json::Value) -> String {
     } else {
         serde_json::json!([kind, field("exception"), field("frames"), field("termination")])
     };
-    yoip::b64(&yoip::sha256(identity.to_string().as_bytes()))
+    oyip::b64(&oyip::sha256(identity.to_string().as_bytes()))
 }
 
 /// The newest build per platform among `apps` ("ios/202611241344,android/202611241341"), as `YO_MIN_APP` is written.
@@ -821,7 +821,7 @@ impl Db {
     }
 
     pub async fn remove_reserved(&self, name: &str) -> rusqlite::Result<()> {
-        let skeleton = yoip::net::handle::skeleton(name);
+        let skeleton = oyip::net::handle::skeleton(name);
         if let Some(m) = &self.murm {
             let stmt = statement("DELETE FROM name_reserved WHERE skeleton=?", params![skeleton])?;
             m.execute(stmt).await?;
@@ -845,7 +845,7 @@ impl Db {
         if let Some(m) = &self.murm {
             let mut batch = Vec::new();
             for name in names {
-                let skeleton = yoip::net::handle::skeleton(&name.spelling);
+                let skeleton = oyip::net::handle::skeleton(&name.spelling);
                 batch.push(statement(
                     "INSERT OR IGNORE INTO name_reserved(skeleton,spelling,note,created_at) VALUES(?,?,?,?)",
                     params![skeleton, name.spelling, name.note, now],
@@ -875,7 +875,7 @@ impl Db {
             let mut note = tx.prepare_cached("UPDATE name_reserved SET note=?2 WHERE skeleton=?1")?;
             let mut added = 0;
             for name in names {
-                let skeleton = yoip::net::handle::skeleton(&name.spelling);
+                let skeleton = oyip::net::handle::skeleton(&name.spelling);
                 let new = insert.execute(params![skeleton, name.spelling, name.note, now])?;
                 if new == 0 && notes {
                     note.execute(params![skeleton, name.note])?;
@@ -1082,7 +1082,7 @@ impl Db {
                 let count: usize =
                     tx.query_row("SELECT count(*) FROM account_device WHERE user_id = ?1", [&user], |r| r.get(0))?;
                 // Never one removed by itself: the new device asks which one may go (multi-device phase 2).
-                if count >= yoip::net::limits::MAX_DEVICES {
+                if count >= oyip::net::limits::MAX_DEVICES {
                     return Ok(Write::Refused(Conflict::DeviceLimit));
                 }
             }
@@ -1529,12 +1529,12 @@ impl Db {
         })
     }
 
-    pub fn support_thread(&self, install: &Install) -> rusqlite::Result<yoip::net::api::SupportThread> {
+    pub fn support_thread(&self, install: &Install) -> rusqlite::Result<oyip::net::api::SupportThread> {
         let conn = self.conn();
         let mut stmt = conn.prepare("SELECT id,from_team,text,created_at,coalesce(read_at,0) FROM support WHERE install=?1 ORDER BY created_at,id")?;
         let messages = stmt
             .query_map([install], |r| {
-                Ok(yoip::net::api::SupportMessage {
+                Ok(oyip::net::api::SupportMessage {
                     id: r.get(0)?,
                     from_team: r.get(1)?,
                     text: r.get::<_, String>(2)?.into_bytes().into(),
@@ -1544,7 +1544,7 @@ impl Db {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let unread = messages.iter().filter(|m| m.from_team == 1 && m.read_at == 0).count() as u32;
-        Ok(yoip::net::api::SupportThread { messages, unread })
+        Ok(oyip::net::api::SupportThread { messages, unread })
     }
 
     /// The team's answers read by the install (`from_team`), or the install's messages handled by the operator.
@@ -2542,7 +2542,7 @@ mod tests {
     /// Registers device `n` for a username with account key `key`.
     fn register(db: &Db, name: &[u8], key: u8, n: u8, now: u64) -> Write<(UserId, Option<String>, u8)> {
         let spelling = std::str::from_utf8(name).unwrap();
-        let skeleton = yoip::net::handle::skeleton(spelling);
+        let skeleton = oyip::net::handle::skeleton(spelling);
         db.register(skeleton.as_bytes(), spelling, &[n; 16], &[key; 32], &device(n), &prekeys(0), 100, None, now)
             .wait()
             .unwrap()
@@ -3127,7 +3127,7 @@ mod tests {
 
     /// The spelling a lookup by any spelling of the name answers.
     fn spelling(db: &Db, name: &str) -> Option<String> {
-        let skeleton = yoip::net::handle::skeleton(name);
+        let skeleton = oyip::net::handle::skeleton(name);
         db.lookup(KIND_USERNAME, skeleton.as_bytes(), false, &[]).wait().unwrap().and_then(|found| found.username)
     }
 
@@ -3138,7 +3138,7 @@ mod tests {
         for other in ["yogpt", "YOGPT", "Y0GPT", "yoGpt"] {
             assert!(matches!(register(&db, other.as_bytes(), 2, 2, 0), Write::Refused(Conflict::UsernameTaken)));
             assert_eq!(spelling(&db, other).as_deref(), Some("YoGPT"), "{other}");
-            assert!(db.username_taken(yoip::net::handle::skeleton(other).as_bytes()).unwrap());
+            assert!(db.username_taken(oyip::net::handle::skeleton(other).as_bytes()).unwrap());
         }
         assert_eq!(db.lookup(KIND_USER, &gpt, false, &[]).wait().unwrap().unwrap().username.as_deref(), Some("YoGPT"));
         // A new phone registering the name in another spelling keeps the spelling the user has.
@@ -3446,7 +3446,7 @@ mod tests {
         db.set_reserved_notes(&[noted("open", None)], 0).wait().unwrap();
         assert_eq!(db.reserved_state().unwrap()["names"], serde_json::json!(["Admin", "Open"]));
         assert_eq!(db.reserved_state().unwrap()["notes"], serde_json::json!({"Admin": "role"}));
-        assert!(db.username_taken(yoip::net::handle::skeleton("open").as_bytes()).unwrap());
+        assert!(db.username_taken(oyip::net::handle::skeleton("open").as_bytes()).unwrap());
     }
 
     #[test]
@@ -3462,7 +3462,7 @@ mod tests {
                 matches!(register(&db, name.as_bytes(), 2, 2, 0), Write::Refused(Conflict::UsernameTaken)),
                 "{name}"
             );
-            assert!(db.username_taken(yoip::net::handle::skeleton(name).as_bytes()).unwrap(), "{name}");
+            assert!(db.username_taken(oyip::net::handle::skeleton(name).as_bytes()).unwrap(), "{name}");
         }
         // Who had the name before it was reserved keeps it: found, registered again on a new phone.
         assert_eq!(spelling(&db, "moderator").as_deref(), Some("Moderator"));
@@ -3543,7 +3543,7 @@ mod tests {
         drop(db);
         // Opened again: schema 3 now. The user's own key registers it again (an app updated, a new phone).
         let db = Db::open(&path).unwrap();
-        let skeleton = yoip::net::handle::skeleton("Christopher");
+        let skeleton = oyip::net::handle::skeleton("Christopher");
         let again = db
             .register(skeleton.as_bytes(), "Christopher", &[9; 16], &curve, &device(9), &prekeys(0), 100, None, 0)
             .wait();
@@ -3574,7 +3574,7 @@ mod tests {
             assert!(matches!(add(n, 0), Write::Done((_, _, slot)) if slot == n));
         }
         let keys = (1..=16).map(|n| device(n).device_key).collect::<Vec<_>>();
-        let devices_hash = yoip::net::devices::hash(&[2; 32], &keys);
+        let devices_hash = oyip::net::devices::hash(&[2; 32], &keys);
         db.deliver(&[Incoming { user: [1; 16], devices_hash, from: None, copies: Copies::Legacy(b"queued") }], 0, 100)
             .wait()
             .unwrap();
@@ -3620,7 +3620,7 @@ mod tests {
             WHEN NEW.envelope=x'02' BEGIN SELECT RAISE(ABORT,'failed envelope'); END;",
             )
             .unwrap();
-        let hash = yoip::net::devices::hash(&[2; 32], &[device(1).device_key]);
+        let hash = oyip::net::devices::hash(&[2; 32], &[device(1).device_key]);
         let batch = [[1], [2], [3]];
         let items = batch
             .iter()
@@ -3647,7 +3647,7 @@ mod tests {
             db.register(b"test", "Test", &[1; 16], &[2; 32], &device(n), &prekeys(0), 100, None, 0).wait().unwrap();
         }
         let keys = |ns: &[u8]| ns.iter().map(|n| device(*n).device_key).collect::<Vec<_>>();
-        let hash = |ns: &[u8]| yoip::net::devices::hash(&[2; 32], &keys(ns));
+        let hash = |ns: &[u8]| oyip::net::devices::hash(&[2; 32], &keys(ns));
         let each = |ns: &[u8]| Copies::Each(ns.iter().map(|n| (*n, &b"for each"[..*n as usize])).collect());
         let deliver = |hash, from, copies| {
             db.deliver(&[Incoming { user: [1; 16], devices_hash: hash, from, copies }], 0, 100)
@@ -3734,7 +3734,7 @@ mod tests {
         db.conn()
             .execute(
                 "UPDATE account_name SET value = ?1, spelling = ?2 WHERE user_id = ?3",
-                params![yoip::net::handle::skeleton(apart).into_bytes(), apart, taken],
+                params![oyip::net::handle::skeleton(apart).into_bytes(), apart, taken],
             )
             .unwrap();
         let other = user(register(&db, b"ZOE", 3, 3, 0));
@@ -3746,7 +3746,7 @@ mod tests {
             )
             .unwrap();
         schema::upgrade(&mut db.conn()).unwrap();
-        let owner = |name: &str| db.username_owner(yoip::net::handle::skeleton(name).as_bytes()).unwrap();
+        let owner = |name: &str| db.username_owner(oyip::net::handle::skeleton(name).as_bytes()).unwrap();
         assert_eq!(owner(second), Some(other), "today's skeleton: found");
         assert_eq!(owner(apart), Some(taken), "the name that had it keeps it");
         assert_eq!(owner(joined), Some(taken), "one skeleton, one name");
@@ -3867,7 +3867,7 @@ mod tests {
         // A registration that brings the token takes it as well.
         let mut dan = device(4);
         (dan.push_platform, dan.push_token) = (1, b"phone".to_vec());
-        let skeleton = yoip::net::handle::skeleton("DAN");
+        let skeleton = oyip::net::handle::skeleton("DAN");
         db.register(skeleton.as_bytes(), "DAN", &[4; 16], &[4; 32], &dan, &prekeys(0), 100, None, 0).wait().unwrap();
         assert_eq!(token(2), (0, Vec::new()));
         assert_eq!(token(4), (1, b"phone".to_vec()));
@@ -3989,7 +3989,7 @@ mod tests {
     fn deliveries_and_acks_keep_normal_synchronization() {
         let db = Db::open(":memory:").unwrap();
         let leo = user(register(&db, b"LEO", 1, 1, 0));
-        let devices_hash = yoip::net::devices::hash(&[1; 32], &[[1; 32]]);
+        let devices_hash = oyip::net::devices::hash(&[1; 32], &[[1; 32]]);
         db.deliver(&[Incoming { user: leo, devices_hash, from: None, copies: Copies::Legacy(b"envelope") }], 0, 10)
             .wait()
             .unwrap();
@@ -4010,7 +4010,7 @@ mod tests {
         let path = path.to_str().unwrap().to_owned();
         let db = Db::open(&path).unwrap();
         let leo = user(register(&db, b"LEO", 1, 1, 0));
-        let devices_hash = yoip::net::devices::hash(&[1; 32], &[[1; 32]]);
+        let devices_hash = oyip::net::devices::hash(&[1; 32], &[[1; 32]]);
         let other = Connection::open(&path).unwrap();
         other.execute_batch("CREATE TABLE other (n INTEGER)").unwrap();
         let commit_later = |other: Connection| {
@@ -4044,7 +4044,7 @@ mod tests {
         let db = Db::open(":memory:").unwrap();
         let bot = user(register(&db, b"BOT", 1, 1, 0));
         db.touch(&[1; 16], 0, Some(("cli/7", None)), false).unwrap();
-        let devices_hash = yoip::net::devices::hash(&[1; 32], &[[1; 32]]);
+        let devices_hash = oyip::net::devices::hash(&[1; 32], &[[1; 32]]);
         let delivered = db
             .deliver(&[Incoming { user: bot, devices_hash, from: None, copies: Copies::Legacy(b"envelope") }], 0, 10)
             .wait()
@@ -4082,7 +4082,7 @@ mod tests {
         if let Ok(path) = std::env::var(CHILD_DB) {
             let db = Db::open(&path).unwrap();
             let leo = user(register(&db, b"LEO", 1, 1, 0));
-            let devices_hash = yoip::net::devices::hash(&[1; 32], &[[1; 32]]);
+            let devices_hash = oyip::net::devices::hash(&[1; 32], &[[1; 32]]);
             db.deliver(
                 &[Incoming { user: leo, devices_hash, from: None, copies: Copies::Legacy(b"committed") }],
                 0,
@@ -4126,7 +4126,7 @@ mod tests {
             db.put_backup(&leo, Some(&[9; 16]), b"record", &BackupAuth::default(), 0).wait().unwrap();
             let incoming = Incoming {
                 user: leo,
-                devices_hash: yoip::net::devices::hash(&[1; 32], &[[1; 32]]),
+                devices_hash: oyip::net::devices::hash(&[1; 32], &[[1; 32]]),
                 from: None,
                 copies: Copies::Legacy(b"envelope"),
             };
@@ -4232,7 +4232,7 @@ mod tests {
             db.put_backup(&[1; 16], Some(&[9; 16]), b"record", &BackupAuth::default(), 0).wait().unwrap();
             let incoming = Incoming {
                 user: leo,
-                devices_hash: yoip::net::devices::hash(&[1; 32], &[[1; 32]]),
+                devices_hash: oyip::net::devices::hash(&[1; 32], &[[1; 32]]),
                 from: None,
                 copies: Copies::Legacy(b"envelope"),
             };

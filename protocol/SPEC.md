@@ -1,4 +1,4 @@
-# YoIP v1: Yo over IP
+# OyIP v1
 Status: draft. Code beside this file: `net/` holds what client and hub exchange (§4), `seal/` what only devices read, end to end (§2–3). The client core and `server/` build on it.
 ## Contents
 
@@ -368,7 +368,7 @@ The hub is reached only over HTTPS (plain HTTP redirects, HSTS 6 months).
 
 **Oblivious HTTP.** Clients that support it MUST wrap every request to the hub's `🔐 OHTTP key` (RFC 9458 with Binary HTTP, RFC 9292) and `POST` it to `/v1/ohttp`. Only key discovery and ticket transfers stay direct. A failing OHTTP path or pin MUST NOT fall back to direct requests. Yo uses OHTTP in a simplified form, without a separate relay: it hides from the TLS proxy what a request is (which inbox, which name, which account), not the IP from the hub. The proxy then sees only IP, time and size. The hub still sees the IP and uses it for rate limits (§1.1, §4.1 limits).
 - **Suite.** DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-128-GCM. The key config is served at `/.well-known/yo-ohttp` (`application/ohttp-keys`); apps pin current and spare by app update, discovery never adds a pin.
-- **Dispatch.** The hub serves only the YoIP routes of the endpoint table inside OHTTP (no admin, support, discovery, ticket or nested OHTTP), with their usual signatures and limits. An answer the client unwraps is authentic and fresh: only the holder of the pinned key can wrap it to that request, so OHTTP clients send no `Yo-Nonce` and take answers unsigned. Once unwrapped, every answer, errors included, goes back padded and wrapped in an outer `200`; only failures before unwrapping use outer errors; an unknown key id is an outer `422`, after which the client MAY retry once with its spare.
+- **Dispatch.** The hub serves only the OyIP routes of the endpoint table inside OHTTP (no admin, support, discovery, ticket or nested OHTTP), with their usual signatures and limits. An answer the client unwraps is authentic and fresh: only the holder of the pinned key can wrap it to that request, so OHTTP clients send no `Yo-Nonce` and take answers unsigned. Once unwrapped, every answer, errors included, goes back padded and wrapped in an outer `200`; only failures before unwrapping use outer errors; an unknown key id is an outer `422`, after which the client MAY retry once with its spare.
 - **Replay.** Each request carries an inner `Date`; the hub MUST refuse dates off by more than 5 minutes and any `enc` it accepted within that window. Clients MUST NOT retry a wrapped request automatically unless they know it was not processed.
 - **Padding.** Both directions MUST be padded with Binary HTTP zero padding to fixed buckets of the whole wrapped body: 1, 4, 8, 16, 64, 256 KiB, 1, 4, 16 MiB (`net/limits.rs`). A one-device Yo in a 736 B envelope fits the 1 KiB bucket. Blobs never take these buckets: they go by ticket outside OHTTP, as uploaded; the large buckets are for answers such as an inbox fetch.
 - **Tickets.** Media does not go through OHTTP. Inside OHTTP the client asks for a ticket for one blob and one direction by sending the blob `PUT` (with `Yo-Blob-Length`, length and digest bound by the signed request) or `GET` (with the blob capability) with `Yo-Ticket: 1`; the answer body is the ticket, base64url; it is ≥ 128 random bits, works once and expires after 5 minutes. The transfer is `PUT` or `GET /v1/blobs/t/{ticket}`, direct, `Cache-Control: no-store`; the hub checks length and digest before keeping an upload. Logs MUST NOT keep tickets.
@@ -377,7 +377,7 @@ The hub is reached only over HTTPS (plain HTTP redirects, HSTS 6 months).
 - **Round trip.** Clients MAY report how long the hub takes to answer them, so the operator sees the delay per region. They time requests they send anyway (sent to answer, no long polls or large bodies) and keep only the last bucket: `0` < 50 ms, `1` 50–100, `2` 100–200, `3` 200–400, `4` > 400. At most every 10 minutes, the next anonymous request carries it inside OHTTP as `Yo-Rtt: 0`–`4`; never a request of its own, never on signed requests, never an exact value or an id, and nothing about it is kept on the device. It is one of 5 values on a request that already shows its IP, so it links nothing. Only behind Cloudflare, the hub takes the continent of the proxy's data centre from `CF-Ray` (its suffix, the outer request's for OHTTP): `eu`, `am`, `as`, else `other`; requests without it are not counted. It adds 1 to an hourly count per continent and bucket (`rtt-eu-0` … `rtt-other-4`) and keeps nothing else.
 - **Limits.** Before unwrapping, the hub MUST limit `/v1/ohttp` per IP (§4.1 limits) and by body size, taking the IP only from the proxy.
 - **Rotation.** The hub holds the key in use; the spare stays offline until a rotation. A new key gets a new key id; the old one stays accepted for the config's cache lifetime. A compromised key is dropped at once. Retired private keys MUST be erased everywhere, backups included.
-- **Migration.** Direct routes stay for older apps until at least 80 % of devices active over 30 days use OHTTP (§5.2); then only discovery, support, admin, `/v1/ohttp` and ticket transfers remain direct, and former direct YoIP routes answer `426` so older apps show their update notice. With them go signed answers and the `🔐 hub key`.
+- **Migration.** Direct routes stay for older apps until at least 80 % of devices active over 30 days use OHTTP (§5.2); then only discovery, support, admin, `/v1/ohttp` and ticket transfers remain direct, and former direct OyIP routes answer `426` so older apps show their update notice. With them go signed answers and the `🔐 hub key`.
 
 Contact deliveries use unsigned, padded, sealed envelopes. The hub sees inbox and size. Without a valid 24 h `🎟️ sender certificate`, send once identified and fetch one.
 ```
@@ -400,7 +400,7 @@ envelope = SealedSenderV1(UnidentifiedSenderMessageContent {
 | 🔑 APNs key, FCM service account | provider credentials | no | push (§4.2) |
 | 🔑 Play Integrity keys | Google-issued | no | attestation (§4.2) |
 | 🔐 OHTTP key (+ spare) | X25519 HPKE | yes, current and spare | Oblivious HTTP (§4.1) |
-| 🔑 Admin token | random | no | admin routes (not part of YoIP) |
+| 🔑 Admin token | random | no | admin routes (not part of OyIP) |
 | 🔑 Cloudflare tunnel token | provider credential | no | the tunnel in front of the hub |
 
 **Signed requests.**
@@ -469,7 +469,7 @@ opaque UserId[16]; opaque DeviceId[16];                  // hub ids, random
 struct { uint8 kind; opaque value<V>; } Handle;          // 0 user id, 2 username (UTF-8), 3 account key
 struct { uint8 platform; opaque token<V>; } Push;        // 0 none, 1 APNs, 2 APNs sandbox, 3 FCM
 ```
-- Other bodies: `net/api.rs`. The `/v1/help/*` support and crash endpoints are not part of YoIP. Lookup flags: 1 bundles, 2 `LookupNamed`, 2+4 `LookupBot`.
+- Other bodies: `net/api.rs`. The `/v1/help/*` support and crash endpoints are not part of OyIP. Lookup flags: 1 bundles, 2 `LookupNamed`, 2+4 `LookupBot`.
 - Inbox delivery: unsigned, or signed (request, identified, own user); headers `Yo-Copies`, `Yo-Devices`, `Yo-Access` or `Yo-Group-Send`.
 
 Status: `404` unknown · `409` devices changed or name/locator/blob id taken · `410` device replaced or account gone · `429` limit named in the body · `507` no room.

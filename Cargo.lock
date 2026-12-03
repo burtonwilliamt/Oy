@@ -2386,6 +2386,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
+name = "oyip"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "chacha20poly1305",
+ "emojis",
+ "getrandom 0.4.3",
+ "hkdf",
+ "libsignal-account-keys",
+ "libsignal-core",
+ "libsignal-protocol",
+ "proptest",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "sha2 0.11.2",
+ "thiserror 2.0.21",
+ "tls_codec",
+ "unicode-normalization",
+ "unicode-properties",
+ "unicode-segmentation",
+ "zeroize",
+]
+
+[[package]]
 name = "p256"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4683,6 +4708,7 @@ dependencies = [
  "libsignal-protocol",
  "murmur",
  "ohttp",
+ "oyip",
  "rand 0.9.5",
  "rcgen",
  "reqwest",
@@ -4701,33 +4727,7 @@ dependencies = [
  "tower",
  "tracing-subscriber",
  "x509-parser",
- "yoip",
  "zkgroup",
-]
-
-[[package]]
-name = "yoip"
-version = "0.1.0"
-dependencies = [
- "base64 0.23.1",
- "chacha20poly1305",
- "emojis",
- "getrandom 0.4.3",
- "hkdf",
- "libsignal-account-keys",
- "libsignal-core",
- "libsignal-protocol",
- "proptest",
- "rand 0.9.5",
- "serde",
- "serde_json",
- "sha2 0.11.2",
- "thiserror 2.0.21",
- "tls_codec",
- "unicode-normalization",
- "unicode-properties",
- "unicode-segmentation",
- "zeroize",
 ]
 
 [[package]]

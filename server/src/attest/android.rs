@@ -7,7 +7,7 @@ use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use aws_lc_rs::key_wrap::{AesKek, KeyWrap, AES_256};
 use aws_lc_rs::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_FIXED};
 use serde_json::Value;
-use yoip::{b64, sha256, unb64};
+use oyip::{b64, sha256, unb64};
 
 fn bytes(text: &str) -> Result<Vec<u8>, &'static str> {
     unb64(text).map_err(|_| "format")

@@ -8,10 +8,10 @@ use crate::{now_ms, Hub};
 use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use bytes::Bytes;
-use yoip::net::cert::DeviceCertificate;
-use yoip::net::handle::{Handle, KIND_USERNAME};
-use yoip::net::limits::{self, MAX_DEVICES, MAX_PREKEYS_PER_UPLOAD, PREKEY_TARGET};
-use yoip::{decode, encode, net::api, sha256, UserId};
+use oyip::net::cert::DeviceCertificate;
+use oyip::net::handle::{Handle, KIND_USERNAME};
+use oyip::net::limits::{self, MAX_DEVICES, MAX_PREKEYS_PER_UPLOAD, PREKEY_TARGET};
+use oyip::{decode, encode, net::api, sha256, UserId};
 
 impl Hub {
     /// The fewest characters of a new name (spec 2.2): `YO_NAME_MIN` while `YO_NAME_ATTEST` is off; with it on,
@@ -30,7 +30,7 @@ impl Hub {
     /// before a higher least stays theirs.
     fn long_enough(name: &[u8], least: usize) -> Res<()> {
         let name = std::str::from_utf8(name).map_err(|_| bad())?;
-        match yoip::net::handle::username_len(name) >= least {
+        match oyip::net::handle::username_len(name) >= least {
             true => Ok(()),
             false => Err(bad()),
         }
@@ -40,7 +40,7 @@ impl Hub {
     fn stored_handle(&self, handle: &Handle) -> Vec<u8> {
         match handle.kind {
             KIND_USERNAME => std::str::from_utf8(handle.value.as_slice())
-                .map(|name| yoip::net::handle::skeleton(name).into_bytes())
+                .map(|name| oyip::net::handle::skeleton(name).into_bytes())
                 .unwrap_or_default(),
             _ => handle.value.as_slice().to_vec(),
         }
@@ -55,7 +55,7 @@ impl Hub {
         if first && (prekeys.signed.is_none() || prekeys.last_resort.is_none()) {
             return Err(bad());
         }
-        let key = |k: &yoip::VLBytes| (1..=MAX_PREKEY_LEN).contains(&k.as_slice().len());
+        let key = |k: &oyip::VLBytes| (1..=MAX_PREKEY_LEN).contains(&k.as_slice().len());
         let signed = |p: &api::SignedPrekey| {
             key(&p.key) && (1..=MAX_PREKEY_SIGNATURE_LEN).contains(&p.signature.as_slice().len())
         };
@@ -68,7 +68,7 @@ impl Hub {
 
     /// A registration id in libsignal's range (14 bits, not 0) and a canonical Curve25519 auth key (spec 3.1, 4.2).
     pub(crate) fn device_keys_usable(registration_id: u32, auth_key: &Key) -> bool {
-        (1..=0x3fff).contains(&registration_id) && yoip::curve_key_usable(auth_key)
+        (1..=0x3fff).contains(&registration_id) && oyip::curve_key_usable(auth_key)
     }
 }
 
@@ -93,7 +93,7 @@ pub(crate) async fn post_register(
     // The account key's proof of possession over this handle and device.
     let account_key = DeviceCertificate::verify(device.certificate.as_slice(), &device.device_key)?.account_key;
     let signed = api::registration_to_be_signed(&handle, &device.device_id, &device.device_key, &device.auth_key);
-    if !yoip::xeddsa_verify(&account_key, &signed, &device.proof) {
+    if !oyip::xeddsa_verify(&account_key, &signed, &device.proof) {
         return Err(bad());
     }
     // A known account key restores its user and keeps its name; only a new user's name is measured.
@@ -200,9 +200,9 @@ pub(crate) async fn get_username(
     let least = hub.name_min(open);
     let answer = (|| {
         hub.limit_anonymous(peer, &headers)?;
-        yoip::net::handle::check_username_form(&name)?;
+        oyip::net::handle::check_username_form(&name)?;
         // Taken before too short: a name someone has from before a higher least is found, not refused.
-        if hub.db.username_taken(yoip::net::handle::skeleton(&name).as_bytes())? {
+        if hub.db.username_taken(oyip::net::handle::skeleton(&name).as_bytes())? {
             return Err(refuse(StatusCode::CONFLICT));
         }
         Hub::long_enough(name.as_bytes(), least)?;
@@ -384,7 +384,7 @@ pub(crate) async fn put_backup(State(hub): Hubs, Auth(device, body): Auth) -> Re
     backup.check()?;
     // Keys a signature can be checked against (Curve25519, canonical): any other is refused here, not at every fetch.
     let (passkey, code) = backup.auth_keys();
-    if passkey.into_iter().chain(code).any(|key| !yoip::curve_key_usable(&key)) {
+    if passkey.into_iter().chain(code).any(|key| !oyip::curve_key_usable(&key)) {
         return Err(bad());
     }
     let locator = backup.locator();
@@ -425,7 +425,7 @@ pub(crate) async fn get_backup(
     let empty = sha256(&[]);
     let signed_by = |key: Option<Key>| {
         let verified =
-            yoip::net::request::verify_hash(&key.unwrap_or(*NO_KEY), method.as_str(), path, time, &empty, &signature);
+            oyip::net::request::verify_hash(&key.unwrap_or(*NO_KEY), method.as_str(), path, time, &empty, &signature);
         verified.is_ok() && key.is_some()
     };
     // Both doors are always checked.

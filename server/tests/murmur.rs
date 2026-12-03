@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use yo_hub::now_ms;
-use yoip::net::{api, cert, devices, handle::Handle, request};
+use oyip::net::{api, cert, devices, handle::Handle, request};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 const REGIONS: [&str; 3] = ["eu", "us", "ap"];
@@ -404,12 +404,12 @@ fn build_register_body(
             prekeys,
         },
     };
-    yoip::encode(&body)
+    oyip::encode(&body)
 }
 
 struct Phone {
-    user: yoip::UserId,
-    device: yoip::DeviceId,
+    user: oyip::UserId,
+    device: oyip::DeviceId,
     hash: [u8; 32],
     auth: KeyPair,
     last_time: AtomicU64,
@@ -451,7 +451,7 @@ impl Phone {
             .bytes()
             .await
             .unwrap();
-        let user = yoip::decode::<api::Registered>(&bytes).unwrap().user_id;
+        let user = oyip::decode::<api::Registered>(&bytes).unwrap().user_id;
         Self {
             user,
             device: device_id,
@@ -479,8 +479,8 @@ impl Phone {
         let sig = self.auth.private_key.calculate_signature(&data, &mut rand::rng()).unwrap();
         [
             (request::HEADER_TIME, time.to_string()),
-            (request::HEADER_SIGNATURE, yoip::b64(&sig)),
-            (request::HEADER_DEVICE, yoip::b64(&self.device)),
+            (request::HEADER_SIGNATURE, oyip::b64(&sig)),
+            (request::HEADER_DEVICE, oyip::b64(&self.device)),
         ]
     }
 
@@ -501,16 +501,16 @@ impl Phone {
     async fn inbox(&self, url: &str, wait: u64) -> api::Inbox {
         let resp = self.signed(url, reqwest::Method::GET, &api::inbox_path(wait), vec![]).await;
         assert_eq!(resp.status(), 200);
-        yoip::decode(&resp.bytes().await.unwrap()).unwrap()
+        oyip::decode(&resp.bytes().await.unwrap()).unwrap()
     }
 
     async fn ack(&self, url: &str, ids: Vec<u64>) {
-        let resp = self.signed(url, reqwest::Method::POST, api::INBOX_ACK, yoip::encode(&api::Ack { ids })).await;
+        let resp = self.signed(url, reqwest::Method::POST, api::INBOX_ACK, oyip::encode(&api::Ack { ids })).await;
         assert_eq!(resp.status(), 204);
     }
 
-    async fn lookup_prekey(&self, url: &str, target: yoip::UserId) -> api::LookupResult {
-        let body = yoip::encode(&api::Lookup {
+    async fn lookup_prekey(&self, url: &str, target: oyip::UserId) -> api::LookupResult {
+        let body = oyip::encode(&api::Lookup {
             handle: Handle::user(&target),
             flags: api::LOOKUP_PREKEYS,
             except: Vec::new(),
@@ -523,15 +523,15 @@ impl Phone {
                 panic!("lookup status {st}: {b}");
             }
         }
-        yoip::decode(&resp.bytes().await.unwrap()).unwrap()
+        oyip::decode(&resp.bytes().await.unwrap()).unwrap()
     }
 
     async fn deliver_to(url: &str, recipient: &Phone, marker: u8) {
-        let mut body = vec![yoip::seal::envelope::SEALED; 1024];
+        let mut body = vec![oyip::seal::envelope::SEALED; 1024];
         body[1] = marker;
         let resp = reqwest::Client::new()
-            .post(format!("{url}{}/{}", api::INBOX, yoip::b64(&recipient.user)))
-            .header(api::HEADER_DEVICES, yoip::b64(&recipient.hash))
+            .post(format!("{url}{}/{}", api::INBOX, oyip::b64(&recipient.user)))
+            .header(api::HEADER_DEVICES, oyip::b64(&recipient.hash))
             .body(body)
             .send()
             .await
@@ -540,13 +540,13 @@ impl Phone {
     }
 
     async fn upload_blob(&self, url: &str, blob_id: [u8; 16], fetches: u32, payload: &[u8]) {
-        let path = format!("{}/{}?fetches={fetches}", api::BLOBS, yoip::b64(&blob_id));
+        let path = format!("{}/{}?fetches={fetches}", api::BLOBS, oyip::b64(&blob_id));
         let body_hash: [u8; 32] = Sha256::digest(payload).into();
         let headers = self.headers_for_hash("PUT", &path, &body_hash);
         let mut req = reqwest::Client::new()
             .put(format!("{url}{path}"))
             .header(reqwest::header::CONTENT_LENGTH, payload.len().to_string())
-            .header(api::HEADER_BODY_HASH, yoip::b64(&body_hash));
+            .header(api::HEADER_BODY_HASH, oyip::b64(&body_hash));
         for (k, v) in headers {
             req = req.header(k, v);
         }
@@ -609,7 +609,7 @@ async fn three_hubs_register_prekeys_mail_blobs_and_username_race() {
         one_time: vec![api::Prekey { id: 500, key: vec![0x77; 32].into() }],
         kyber: vec![signed_prekey(501)],
     };
-    let resp = alice.signed(url_c, reqwest::Method::PUT, api::PREKEYS, yoip::encode(&fresh_prekeys)).await;
+    let resp = alice.signed(url_c, reqwest::Method::PUT, api::PREKEYS, oyip::encode(&fresh_prekeys)).await;
     assert_eq!(resp.status(), 204);
     let after_upload = bob.lookup_prekey(url_a, alice.user).await;
     assert_eq!(after_upload.bundles[0].one_time.as_ref().map(|p| p.id), Some(500));
@@ -656,7 +656,7 @@ async fn three_hubs_register_prekeys_mail_blobs_and_username_race() {
     let payload: Vec<u8> = (0..(1536 * 1024)).map(|i| (i % 251) as u8).collect();
     alice.upload_blob(url_a, blob_id, 1, &payload).await;
 
-    let blob_path = format!("{}/{}", api::BLOBS, yoip::b64(&blob_id));
+    let blob_path = format!("{}/{}", api::BLOBS, oyip::b64(&blob_id));
     let dl = client.get(format!("{url_c}{blob_path}")).send().await.unwrap();
     assert_eq!(dl.status(), 200, "blob uploaded at A must be downloadable at C");
     let got_bytes = dl.bytes().await.unwrap();
@@ -780,7 +780,7 @@ async fn three_hubs_register_prekeys_mail_blobs_and_username_race() {
         let (st, bytes) = t.await.unwrap();
         statuses.push(st);
         if st == 200 {
-            winner_user = Some(yoip::decode::<api::Registered>(&bytes).unwrap().user_id);
+            winner_user = Some(oyip::decode::<api::Registered>(&bytes).unwrap().user_id);
         }
     }
     statuses.sort();
@@ -792,7 +792,7 @@ async fn three_hubs_register_prekeys_mail_blobs_and_username_race() {
                 .db(i, "app")
                 .query_row(
                     "SELECT user_id FROM account_name WHERE kind = 2 AND value = ?1",
-                    [yoip::net::handle::skeleton("satoshi").as_bytes()],
+                    [oyip::net::handle::skeleton("satoshi").as_bytes()],
                     |r| r.get::<_, Vec<u8>>(0),
                 )
                 .ok()
@@ -855,7 +855,7 @@ async fn three_hubs_enforce_device_limits_network_wide() {
 
     // Register 16 devices across the 3 hubs for the same account; all 16 must succeed with distinct numbers.
     let mut numbers = HashSet::new();
-    for i in 0..yoip::net::limits::MAX_DEVICES {
+    for i in 0..oyip::net::limits::MAX_DEVICES {
         let url = &cluster.urls[i % 3];
         let auth = KeyPair::generate(&mut rand::rng());
         let device_key = public(&KeyPair::generate(&mut rand::rng()));
@@ -868,10 +868,10 @@ async fn three_hubs_enforce_device_limits_network_wide() {
         let body = build_register_body(&account, &auth, [100 + i as u8; 16], device_key, "multidev", prekeys);
         let resp = client.post(format!("{url}{}", api::REGISTER)).body(body).send().await.unwrap();
         assert_eq!(resp.status(), 200, "device {i} should register");
-        let reg: api::Registered = yoip::decode(&resp.bytes().await.unwrap()).unwrap();
+        let reg: api::Registered = oyip::decode(&resp.bytes().await.unwrap()).unwrap();
         assert!(numbers.insert(reg.device_id), "duplicate device number {}", reg.device_id);
     }
-    assert_eq!(numbers.len(), yoip::net::limits::MAX_DEVICES);
+    assert_eq!(numbers.len(), oyip::net::limits::MAX_DEVICES);
 
     // The 17th device on another hub MUST be refused with 409 device_limit.
     let auth = KeyPair::generate(&mut rand::rng());
@@ -909,7 +909,7 @@ async fn register_retry_with_the_same_key_answers_as_the_first_time() {
     for url in [&cluster.urls[0], &cluster.urls[0], &cluster.urls[1], &cluster.urls[2]] {
         let resp = client.post(format!("{url}{}", api::REGISTER)).body(body.clone()).send().await.unwrap();
         assert_eq!(resp.status(), 200);
-        answers.push(yoip::decode::<api::Registered>(&resp.bytes().await.unwrap()).unwrap());
+        answers.push(oyip::decode::<api::Registered>(&resp.bytes().await.unwrap()).unwrap());
     }
     for a in &answers[1..] {
         assert_eq!(
@@ -923,7 +923,7 @@ async fn register_retry_with_the_same_key_answers_as_the_first_time() {
     let body = build_register_body(&account, &auth, [61; 16], device_key, "retrying", prekeys());
     let resp = client.post(format!("{}{}", cluster.urls[1], api::REGISTER)).body(body).send().await.unwrap();
     assert_eq!(resp.status(), 200);
-    let again: api::Registered = yoip::decode(&resp.bytes().await.unwrap()).unwrap();
+    let again: api::Registered = oyip::decode(&resp.bytes().await.unwrap()).unwrap();
     assert_eq!((again.user_id, &again.username), (answers[0].user_id, &answers[0].username));
     // Another key for the same name is still refused.
     let other = KeyPair::generate(&mut rand::rng());
@@ -999,7 +999,7 @@ async fn lookup_under_concurrent_device_replacement_never_omits_bundle() {
     );
     let resp = reqwest::Client::new().post(format!("{url_a}{}", api::REGISTER)).body(body).send().await.unwrap();
     assert_eq!(resp.status(), 200);
-    let carol_user = yoip::decode::<api::Registered>(&resp.bytes().await.unwrap()).unwrap().user_id;
+    let carol_user = oyip::decode::<api::Registered>(&resp.bytes().await.unwrap()).unwrap().user_id;
     let bob = Arc::new(Phone::register_with_prekeys(&url_b, "bob2", [31; 16], 1).await);
     wait_until(Duration::from_secs(5), || {
         (0..3).all(|i| {
@@ -1070,11 +1070,11 @@ fn prekeys() -> api::Prekeys {
 }
 
 /// A sealed envelope for every device of `user` as `hash` names them: the status only.
-async fn deliver_status(url: &str, user: &yoip::UserId, hash: &[u8; 32]) -> u16 {
+async fn deliver_status(url: &str, user: &oyip::UserId, hash: &[u8; 32]) -> u16 {
     reqwest::Client::new()
-        .post(format!("{url}{}/{}", api::INBOX, yoip::b64(user)))
-        .header(api::HEADER_DEVICES, yoip::b64(hash))
-        .body(vec![yoip::seal::envelope::SEALED; 1024])
+        .post(format!("{url}{}/{}", api::INBOX, oyip::b64(user)))
+        .header(api::HEADER_DEVICES, oyip::b64(hash))
+        .body(vec![oyip::seal::envelope::SEALED; 1024])
         .send()
         .await
         .unwrap()
@@ -1190,7 +1190,7 @@ async fn a_cut_off_leader_answers_later_not_unknown() {
         cluster.signal(i, "-STOP");
     }
     let delivery = deliver_status(&url, &made_up, &phone.hash).await;
-    let lookup = yoip::encode(&api::Lookup { handle: Handle::username("nobody"), flags: 0, except: Vec::new() });
+    let lookup = oyip::encode(&api::Lookup { handle: Handle::username("nobody"), flags: 0, except: Vec::new() });
     let lookup = phone.signed(&url, reqwest::Method::POST, api::LOOKUP, lookup).await.status().as_u16();
     let stranger = Phone {
         user: made_up,
@@ -1264,7 +1264,7 @@ async fn a_registration_sent_again_into_the_last_place_answers_as_the_first_time
     let cluster = MurmCluster::start(true).await;
     let url = cluster.urls[0].clone();
     let account = KeyPair::generate(&mut rand::rng());
-    for n in 1..yoip::net::limits::MAX_DEVICES as u8 {
+    for n in 1..oyip::net::limits::MAX_DEVICES as u8 {
         Phone::register_account(&url, &account, "ivo", [n; 16], 0).await;
     }
     let auth = KeyPair::generate(&mut rand::rng());
@@ -1447,7 +1447,7 @@ fn signal(hub: &Child, signal: &str) {
 }
 
 async fn ack_status(phone: &Phone, url: &str, ids: Vec<u64>) -> reqwest::StatusCode {
-    phone.signed(url, reqwest::Method::POST, api::INBOX_ACK, yoip::encode(&api::Ack { ids })).await.status()
+    phone.signed(url, reqwest::Method::POST, api::INBOX_ACK, oyip::encode(&api::Ack { ids })).await.status()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1646,7 +1646,7 @@ async fn a_storage_write_sent_again_after_it_was_stored_is_done() {
     let cluster = MurmCluster::start(false).await;
     let url = cluster.urls[1].clone();
     let phone = Phone::register_with_prekeys(&url, "mona", [87; 16], 1).await;
-    let write = |data: &[u8]| yoip::encode(&api::Storage { version: 0, data: data.to_vec().into() });
+    let write = |data: &[u8]| oyip::encode(&api::Storage { version: 0, data: data.to_vec().into() });
     let put =
         async |body: Vec<u8>| phone.signed(&url, reqwest::Method::PUT, api::STORAGE, body).await.status().as_u16();
     assert_eq!(put(write(b"first")).await, 204);

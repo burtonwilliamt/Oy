@@ -20,9 +20,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
-use yoip::net::api::HEADER_BODY_HASH;
-use yoip::seal::content::{BlobId, BLOB_ID_LEN};
-use yoip::{net::limits, UserId};
+use oyip::net::api::HEADER_BODY_HASH;
+use oyip::seal::content::{BlobId, BLOB_ID_LEN};
+use oyip::{net::limits, UserId};
 
 /// A file in `tmp/` older than this belongs to no upload under way.
 const TMP_KEPT: Duration = Duration::from_secs(3600);
@@ -520,7 +520,7 @@ pub(crate) async fn delete_blob(
     let ttl = hub.config.limits.blob_ttl_days * DAY_MS;
 
     if let Some(store) = &hub.db.murm {
-        if headers.contains_key(yoip::net::request::HEADER_DEVICE) {
+        if headers.contains_key(oyip::net::request::HEADER_DEVICE) {
             hub.authenticate(&Method::DELETE, &uri, &headers, &[])?;
         }
         if let Some(meta) = store.find_blob(&id).await? {

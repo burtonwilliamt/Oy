@@ -1,4 +1,4 @@
-//! The contract between the apps and the hub (SPEC.md): what both must read the same way, written once.
+//! OyIP v1, the contract between the apps and the server (SPEC.md): what both must read the same way, written once.
 //!
 //! Formats are TLS-encoded (RFC 8446 section 3). This crate verifies signatures but never makes one: it holds no secret
 //! key and does no I/O.
