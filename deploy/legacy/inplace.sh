@@ -196,12 +196,14 @@ bad=0
 legacy=$(systemctl show -p Environment --value $LEGACY.service | tr ' ' '\n' | sed -n 's/^\(YO_[A-Z0-9_]*\)=.*/\1/p' | sort -u)
 fileenv=$(sed -n 's/^\(YO_[A-Z0-9_]*\)=.*/\1/p' /etc/yo/$LENV | sort -u)
 oyenv=$( { systemctl show -p Environment --value $OY.service | tr ' ' '\n'; cat $ETC/oy.env; } | sed -n 's/^\(YO_[A-Z0-9_]*\)=.*/\1/p' | sort -u)
-for v in $legacy $fileenv; do
+# (no pipeline around the loop: `bad` must survive it; LEFTOVER as one line of words)
+leftover=" $(echo $LEFTOVER) "
+for v in $(printf '%s\n' $legacy $fileenv | sort -u); do
   if echo "$oyenv" | grep -qx "$v"; then r=carried
-  elif echo " $LEFTOVER " | grep -q " $v "; then r="left behind (Corrosion/old mesh era or legacy path)"
+  elif [[ $leftover == *" $v "* ]]; then r="left behind (Raft/full mode, Corrosion/old mesh era or legacy path)"
   else r=MISSING; bad=1; fi
   printf '  env %-30s %s\n' "$v" "$r"
-done | sort -u
+done
 echo "  drop-ins of $LEGACY (stay for the rollback): $(ls /etc/systemd/system/$LEGACY.service.d/ 2>/dev/null | tr '\n' ' ')"
 for f in $FILES; do
   legacy=${f%%:*} rest=${f#*:} name=${rest%%:*}
