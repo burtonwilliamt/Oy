@@ -422,15 +422,54 @@ impl Store {
         Ok(c)
     }
     /// At synchronous startup, migration and maintenance entry points only.
-    pub(crate) fn wait<F: Future>(&self, f: F) -> F::Output {
-        let _entered = self.runtime.as_ref().unwrap().enter();
-        futures_executor::block_on(f)
+    pub(crate) fn wait<F: Future + Send>(&self, f: F) -> F::Output
+    where
+        F::Output: Send,
+    {
+        block_on(self.runtime.as_ref().unwrap(), f)
     }
+}
+
+/// Runs `f` to its end on `rt`, from a thread of its own (as `Store::start` does), never nested in the caller's task:
+/// the callers are inside a task (`main`'s, a worker in `block_in_place`), and a future driven there by a second
+/// executor spends that task's cooperative budget, which nobody gives back while the thread blocks here. Once it is
+/// spent, every tokio sleep and channel in `f` answers "not ready" and wakes itself at once: a busy loop at full CPU
+/// whose own deadlines are never checked. On `rt`'s own `block_on` the budget is renewed at every poll.
+pub(crate) fn block_on<F: Future + Send>(rt: &tokio::runtime::Runtime, f: F) -> F::Output
+where
+    F::Output: Send,
+{
+    std::thread::scope(|s| s.spawn(|| rt.block_on(f)).join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
 }
 
 #[cfg(test)]
 mod tests {
     use std::io::{Error, ErrorKind};
+
+    /// The hub's startup waits (`Store::wait`: until a leader answers, until the synced schema is there) are called
+    /// from inside `main`'s task. A wait that ran there, under that task's cooperative budget, never got the budget
+    /// back once it was spent: from then on every sleep woke itself at once, a busy loop whose deadlines never passed
+    /// (a joiner that had to wait for its leader never opened, release-1). The wait runs on the store's own runtime.
+    #[test]
+    fn a_wait_from_inside_a_task_sleeps_as_long_as_it_needs_and_ends() {
+        let store = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let main = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+            main.block_on(async {
+                let started = std::time::Instant::now();
+                // Twice the budget's 128 in completed sleeps, as a startup wait that tries again and again.
+                super::block_on(&store, async {
+                    for _ in 0..256 {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                });
+                done.send(started.elapsed()).unwrap();
+            });
+        });
+        let took = ended.recv_timeout(std::time::Duration::from_secs(20)).expect("the wait never ended: a busy loop");
+        assert!(took >= std::time::Duration::from_millis(256), "it slept: {took:?}");
+    }
 
     /// Murmur's start and join refusals are for good by their kind; what a restart can change is not, whatever its text.
     #[test]

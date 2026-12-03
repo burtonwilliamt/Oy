@@ -1831,6 +1831,35 @@ async fn a_member_started_again_with_its_authorization_still_set_starts_as_the_m
     assert_eq!(st["id"], format!("hub-{follower}"), "{st}");
 }
 
+/// A hub that starts while no leader answers (here: the others frozen for a while; a learner restarted while its
+/// far leader is unreachable) waits at startup and serves soon after the leader is back. (The busy loop a startup wait
+/// could fall into, release-1, is pinned down by murmur.rs's `a_wait_from_inside_a_task_sleeps_as_long_as_it_needs_and_ends`.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_that_starts_while_no_leader_answers_serves_once_the_leader_is_back() {
+    let mut cluster = MurmCluster::start(false).await;
+    cluster.three_voters().await;
+    let leader = cluster.leader().await;
+    let restarted = (leader + 1) % 3;
+    let others: Vec<usize> = (0..3).filter(|&i| i != restarted).collect();
+    cluster.kill(restarted);
+    for &i in &others {
+        cluster.signal(i, "-STOP");
+    }
+    let (hub, url) = cluster.spawn(restarted, Launch::Again).await;
+    cluster.hubs[restarted] = hub;
+    cluster.urls[restarted] = url;
+    // Long enough for well over a cooperative budget's worth (128) of 50 ms sleeps at startup, and well within its
+    // 15 s wait for a leader.
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    for &i in &others {
+        cluster.signal(i, "-CONT");
+    }
+    let back = tokio::time::Instant::now();
+    cluster.wait_serving(restarted).await;
+    assert!(back.elapsed() < Duration::from_secs(15), "served {:?} after the leader was back", back.elapsed());
+    wait_for("the restarted hub caught up", Duration::from_secs(10), || cluster.status(restarted)["lag"] == 0).await;
+}
+
 /// A leave that cannot finish (here: the other voters do not answer) is an error, and the hub keeps running: the
 /// operator is told that it is still counted and what to do, never "ok".
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
