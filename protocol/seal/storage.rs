@@ -240,17 +240,17 @@ pub fn seal_padded(
     nonce: impl FnOnce() -> [u8; 12],
 ) -> Result<Vec<u8>, crate::Error> {
     let sizes = crate::net::limits::SEALED_SIZES.map(|size| size - SEAL_OVERHEAD);
-    let padded = crate::protocol::envelope::pad(plain, &sizes)?;
-    Ok(crate::protocol::aead::seal(key, aad, &padded, nonce()))
+    let padded = crate::seal::envelope::pad(plain, &sizes)?;
+    Ok(crate::seal::aead::seal(key, aad, &padded, nonce()))
 }
 
 /// Opens what `seal_padded` sealed, and unpadded JSON sealed before the padding (it starts with `{`, not 1).
 pub fn open_padded(key: &[u8; 32], aad: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
-    let plain = crate::protocol::aead::open(key, aad, sealed)?;
+    let plain = crate::seal::aead::open(key, aad, sealed)?;
     if plain.first() != Some(&crate::VERSION) {
         return Some(plain);
     }
-    crate::protocol::envelope::unpad(&plain, &[plain.len()]).ok().map(<[u8]>::to_vec)
+    crate::seal::envelope::unpad(&plain, &[plain.len()]).ok().map(<[u8]>::to_vec)
 }
 
 /// Seals the storage for a user (associated data: "yo storage v1" || user id), padded (`seal_padded`).

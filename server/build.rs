@@ -1,6 +1,7 @@
-//! Which yo and which Murmur this binary is built from (`yo-hub --version`): the git revision of this checkout and of
-//! the Murmur path `Cargo.toml` names, "-dirty" if its tree has changes. `YO_HUB_REV` / `YO_MURMUR_REV` set at build
-//! time win (a build without git, a container).
+//! Which revision and which Murmur this binary is built from (`--version`): the git revision of this checkout, "-dirty"
+//! if its tree has changes, and Murmur's commit as Cargo.lock pins it (a git dependency), or the revision of a local
+//! Murmur checkout that a `[patch]` points at ("local" unless `YO_MURMUR_REV` names it). `YO_HUB_REV` / `YO_MURMUR_REV` set at build time win (a build without
+//! git, a container).
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -28,35 +29,48 @@ fn revision(dir: &Path) -> (String, Vec<PathBuf>) {
     (if dirty { format!("{head}-dirty") } else { head }, watched)
 }
 
-/// The Murmur path of `murmur = { path = "…" }` in this package's manifest, from the package's directory.
-fn murmur_path(manifest_dir: &Path) -> Option<PathBuf> {
-    let manifest = std::fs::read_to_string(manifest_dir.join("Cargo.toml")).ok()?;
-    let line = manifest.lines().find(|l| l.trim_start().starts_with("murmur ") || l.trim_start().starts_with("murmur="))?;
-    let path = line.split("path").nth(1)?.split('"').nth(1)?;
-    Some(manifest_dir.join(path))
+/// Murmur's commit from the workspace's Cargo.lock: `source = "git+…#<commit>"` of the package `murmur`. None when it
+/// comes from a path (a `[patch]` to a local checkout): then that checkout's revision is read instead.
+fn murmur_locked(lock: &str) -> Option<String> {
+    let mut in_murmur = false;
+    for line in lock.lines() {
+        let line = line.trim();
+        if line == "[[package]]" {
+            in_murmur = false;
+        } else if line == "name = \"murmur\"" {
+            in_murmur = true;
+        } else if in_murmur && line.starts_with("source = \"git+") {
+            return line.trim_end_matches('"').rsplit('#').next().map(str::to_owned);
+        }
+    }
+    None
 }
 
 fn main() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("set by cargo"));
+    let lock_path = manifest_dir.join("../Cargo.lock");
     println!("cargo:rerun-if-changed=Cargo.toml");
-    for (name, dir) in [("YO_HUB_REV", Some(manifest_dir.clone())), ("YO_MURMUR_REV", murmur_path(&manifest_dir))] {
-        println!("cargo:rerun-if-env-changed={name}");
-        let rev = match (std::env::var(name), dir) {
-            (Ok(given), _) if !given.is_empty() => given,
-            (_, Some(dir)) => {
-                let (rev, watched) = revision(&dir);
-                for file in watched {
-                    println!("cargo:rerun-if-changed={}", file.display());
-                }
-                if name == "YO_MURMUR_REV" {
-                    // A change in Murmur's tree makes it "-dirty" (or no longer).
-                    println!("cargo:rerun-if-changed={}", dir.join("src").display());
-                    println!("cargo:rerun-if-changed={}", dir.join("Cargo.toml").display());
-                }
-                rev
+    println!("cargo:rerun-if-changed={}", lock_path.display());
+    println!("cargo:rerun-if-env-changed=YO_HUB_REV");
+    println!("cargo:rerun-if-env-changed=YO_MURMUR_REV");
+    let hub = match std::env::var("YO_HUB_REV") {
+        Ok(given) if !given.is_empty() => given,
+        _ => {
+            let (rev, watched) = revision(&manifest_dir);
+            for file in watched {
+                println!("cargo:rerun-if-changed={}", file.display());
             }
-            _ => "unknown".into(),
-        };
-        println!("cargo:rustc-env={name}={rev}");
-    }
+            rev
+        }
+    };
+    let murmur = match std::env::var("YO_MURMUR_REV") {
+        Ok(given) if !given.is_empty() => given,
+        _ => match std::fs::read_to_string(&lock_path).ok().and_then(|lock| murmur_locked(&lock)) {
+            Some(commit) => commit,
+            // A path source (a [patch] to a local checkout, dev/murmur-local.sh): YO_MURMUR_REV names it.
+            None => "local".into(),
+        },
+    };
+    println!("cargo:rustc-env=YO_HUB_REV={hub}");
+    println!("cargo:rustc-env=YO_MURMUR_REV={murmur}");
 }

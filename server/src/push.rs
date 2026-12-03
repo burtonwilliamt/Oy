@@ -390,7 +390,7 @@ mod tests {
             service_account_json: json!({
                 "project_id": "yo-test", "client_email": "push@example.com",
                 "token_uri": "https://oauth2.googleapis.com/token",
-                "private_key": include_str!("../../../tests/fixtures/test-fcm.pem"),
+                "private_key": include_str!("../tests/fixtures/test-fcm.pem"),
             })
             .to_string(),
         };
@@ -409,7 +409,7 @@ mod tests {
     #[tokio::test]
     async fn an_urgent_apns_push_carries_the_yo_category() {
         let config = ApnsConfig {
-            key_pem: include_str!("../../../tests/fixtures/test-apns.p8").into(),
+            key_pem: include_str!("../tests/fixtures/test-apns.p8").into(),
             key_id: "KEY".into(),
             team_id: "TEAM".into(),
             topic: "app.example".into(),

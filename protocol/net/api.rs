@@ -74,12 +74,12 @@ pub const CERTIFICATE: &str = "/v1/certificate";
 pub const TRUST_ROOT_PATH: &str = "/.well-known/yo-trust-root";
 
 /// `GET /v1/blobs/{id}`: a blob, to whoever names its id.
-pub fn blob_path(id: &crate::protocol::content::BlobId) -> String {
+pub fn blob_path(id: &crate::seal::content::BlobId) -> String {
     format!("{BLOBS}/{}", crate::b64(id))
 }
 
 /// `PUT /v1/blobs/{id}?fetches={n}`: stores a blob for `n` fetches.
-pub fn blob_put_path(id: &crate::protocol::content::BlobId, fetches: u32) -> String {
+pub fn blob_put_path(id: &crate::seal::content::BlobId, fetches: u32) -> String {
     format!("{BLOBS}/{}?fetches={fetches}", crate::b64(id))
 }
 

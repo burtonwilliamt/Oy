@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use yoip::net::api::HEADER_BODY_HASH;
-use yoip::protocol::content::{BlobId, BLOB_ID_LEN};
+use yoip::seal::content::{BlobId, BLOB_ID_LEN};
 use yoip::{net::limits, UserId};
 
 /// A file in `tmp/` older than this belongs to no upload under way.

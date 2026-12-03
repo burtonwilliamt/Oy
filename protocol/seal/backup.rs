@@ -1,6 +1,6 @@
 use crate::net::api::{Backup, LOCATOR_LEN};
-use crate::protocol::aead;
-use crate::protocol::storage::{hkdf, open_padded, seal_padded};
+use crate::seal::aead;
+use crate::seal::storage::{hkdf, open_padded, seal_padded};
 use crate::KEY_LEN;
 pub use libsignal_account_keys::AccountEntropyPool;
 use libsignal_account_keys::BackupKey;

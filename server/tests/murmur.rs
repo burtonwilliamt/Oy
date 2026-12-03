@@ -527,7 +527,7 @@ impl Phone {
     }
 
     async fn deliver_to(url: &str, recipient: &Phone, marker: u8) {
-        let mut body = vec![yoip::protocol::envelope::SEALED; 1024];
+        let mut body = vec![yoip::seal::envelope::SEALED; 1024];
         body[1] = marker;
         let resp = reqwest::Client::new()
             .post(format!("{url}{}/{}", api::INBOX, yoip::b64(&recipient.user)))
@@ -1069,7 +1069,7 @@ async fn deliver_status(url: &str, user: &yoip::UserId, hash: &[u8; 32]) -> u16 
     reqwest::Client::new()
         .post(format!("{url}{}/{}", api::INBOX, yoip::b64(user)))
         .header(api::HEADER_DEVICES, yoip::b64(hash))
-        .body(vec![yoip::protocol::envelope::SEALED; 1024])
+        .body(vec![yoip::seal::envelope::SEALED; 1024])
         .send()
         .await
         .unwrap()

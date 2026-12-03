@@ -14,10 +14,10 @@ name = "yo-hub"
 path = "src/main.rs"
 
 [dependencies]
-murmur = { path = "../../../../Murmuration" }
+murmur = { workspace = true }
 toml = { workspace = true }
 tempfile = "=3.27.0"
-yoip = { path = "../../yoip" }
+yoip = { path = "../protocol" }
 curve25519-dalek = { workspace = true }
 sha2 = { workspace = true }
 getrandom = { workspace = true }

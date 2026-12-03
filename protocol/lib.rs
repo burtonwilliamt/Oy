@@ -15,7 +15,7 @@ pub mod net {
 }
 
 /// Protocol (spec 2–3): what only devices read, end to end.
-pub mod protocol {
+pub mod seal {
     pub mod aead;
     pub mod backup;
     pub mod content;

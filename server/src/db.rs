@@ -18,7 +18,7 @@ use schema::{
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use yoip::net::api;
 use yoip::net::handle::{KIND_ACCOUNT_KEY, KIND_USER, KIND_USERNAME};
-use yoip::protocol::content::BlobId;
+use yoip::seal::content::BlobId;
 use yoip::{DeviceId, UserId, KEY_LEN};
 
 const DAY_MS: u64 = 24 * 3600 * 1000;

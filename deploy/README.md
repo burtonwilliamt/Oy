@@ -5,10 +5,10 @@ Murmur mesh, `update` rolls a new hub binary over the nodes, `status` shows them
 terminal; `--plain` for scripts; `--dry-run` prints every command and runs nothing.
 
 ```sh
-cd server/yo-node && uv tool install .          # or: pip install .
+cd deploy && uv tool install .          # or: pip install .
 cp yo-node.example.toml yo-node.toml            # your servers; the file is ignored by git
 yo-node status
-yo-node add --from hub-1 --ssh root@NEW-ADDRESS --id hub-4 --zone us --binary ../../target/release/yo-hub
+yo-node add --from hub-1 --ssh root@NEW-ADDRESS --id hub-4 --zone us --binary ../target/release/yo-hub
 yo-node update --all --dry-run                 # blocked without --dry-run
 ```
 
@@ -30,7 +30,7 @@ every step with `sudo -n`.
 |---|---|---|
 | base | new | packages, user `yo`, SSH by key only, ufw (all in on `tailscale0`, SSH public unless `public_ssh = false`), unattended-upgrades for every origin with a reboot time per node (staggered 20 min, so two nodes never reboot together) |
 | tailscale | new | install, `tailscale up --auth-key=file:…` (a file in `/run`, removed at once), hostname = node id |
-| node | new | `/opt/yo/yo-hub`, `/etc/yo/hub.toml` (Yo: listen, `[limits]`, modules), `/etc/yo/murmur.toml` (`[node]`, `[cluster]` voters and the other nodes as seeds, the tables of [`server/hub/murmur.toml`](../hub/murmur.toml)), the keys (`hub.key`, `server.cert`, `zk.params`, `ohttp.key`, copied from the existing node), `yo-hub.service` |
+| node | new | `/opt/yo/yo-hub`, `/etc/yo/hub.toml` (Yo: listen, `[limits]`, modules), `/etc/yo/murmur.toml` (`[node]`, `[cluster]` voters and the other nodes as seeds, the tables of [`server/murmur.toml`](../server/murmur.toml)), the keys (`hub.key`, `server.cert`, `zk.params`, `ohttp.key`, copied from the existing node), `yo-hub.service` |
 | join | existing, new | `yo-hub invite` on the existing node; the token into `/run/yo-node/join.env` (`YO_MURMUR_JOIN`) on the new one, start |
 | online | new | wait until the hub answers and has a Raft role; drop the used token |
 | sync | new | wait for the main sync |

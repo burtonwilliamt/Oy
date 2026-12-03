@@ -12,8 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-# The repo's table list (server/hub/murmur.toml); only its [tables.*] part is used.
-TABLES = HERE.parents[1] / "hub" / "murmur.toml"
+# The repo's table list (server/murmur.toml); only its [tables.*] part is used.
+TABLES = HERE.parents[1] / "server" / "murmur.toml"
 
 # hub.example.toml's defaults; the local config overrides any of them.
 LIMITS = {"accounts_per_ip_per_day": 10, "new_contacts_per_day": 20, "storage_per_user": 1 << 30}

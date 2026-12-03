@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use bytes::Bytes;
 use libsignal_protocol::{Aci, Pni, ServiceId};
 use yoip::net::api::{self, GroupAction, GroupAnswer, GroupMember, GroupState, NewGroup, NewMember};
-use yoip::protocol::content::MAX_GROUP;
+use yoip::seal::content::MAX_GROUP;
 use yoip::{decode, encode, UserId, VLBytes};
 use zkgroup::auth::{AnyAuthCredentialPresentation, AuthCredentialWithPniZkcResponse};
 use zkgroup::groups::{GroupPublicParams, GroupSendDerivedKeyPair, GroupSendEndorsementsResponse, UuidCiphertext};

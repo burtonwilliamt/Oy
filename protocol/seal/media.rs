@@ -3,7 +3,7 @@ use crate::{sha256, Error};
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::ChaCha20Poly1305;
 
-pub use crate::protocol::content::Media;
+pub use crate::seal::content::Media;
 
 /// ChaCha20-Poly1305's tag.
 const TAG: usize = 16;
@@ -19,7 +19,7 @@ pub fn seal(
     width: u16,
     height: u16,
     key: impl FnOnce() -> [u8; 32],
-    id: impl FnOnce() -> crate::protocol::content::BlobId,
+    id: impl FnOnce() -> crate::seal::content::BlobId,
 ) -> Result<(Media, Vec<u8>), Error> {
     if plain.is_empty() || plain.len() > MAX_MEDIA_LEN {
         return Err(Error::Size);

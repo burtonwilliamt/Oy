@@ -1290,7 +1290,7 @@ mod tests {
     #[tokio::test]
     async fn pushes_are_counted_and_a_failed_one_is_a_diagnostic() {
         let apns = config::ApnsConfig {
-            key_pem: include_str!("../../../tests/fixtures/test-apns.p8").into(),
+            key_pem: include_str!("../tests/fixtures/test-apns.p8").into(),
             key_id: "KEYID12345".into(),
             team_id: "TEAMID1234".into(),
             topic: "co.justyo.app".into(),
@@ -1414,7 +1414,7 @@ mod tests {
     #[tokio::test]
     async fn a_delivery_whose_request_is_gone_still_wakes_and_pushes() {
         let apns = config::ApnsConfig {
-            key_pem: include_str!("../../../tests/fixtures/test-apns.p8").into(),
+            key_pem: include_str!("../tests/fixtures/test-apns.p8").into(),
             key_id: "KEYID12345".into(),
             team_id: "TEAMID1234".into(),
             topic: "co.justyo.app".into(),
@@ -1440,7 +1440,7 @@ mod tests {
         let (stored, outcome) = tokio::sync::oneshot::channel();
         drop(outcome);
         let mut sealed = vec![0; 1024];
-        sealed[0] = yoip::protocol::envelope::SEALED;
+        sealed[0] = yoip::seal::envelope::SEALED;
         let envelope = Bytes::from(sealed);
         let devices_hash = yoip::net::devices::hash(&[1; 32], &[[1; 32]]);
         let runtime = tokio::runtime::Handle::current();
@@ -1471,7 +1471,7 @@ mod tests {
         // One from the operator's bots: stored the same, counted as `bot-yo`, not `yo-in`.
         let (stored, outcome) = tokio::sync::oneshot::channel();
         let mut sealed = vec![1; 1024];
-        sealed[0] = yoip::protocol::envelope::SEALED;
+        sealed[0] = yoip::seal::envelope::SEALED;
         let (envelope, runtime) = (Bytes::from(sealed), tokio::runtime::Handle::current());
         hub.delivery_queue(&[1; 16])
             .send(Delivery {
@@ -1527,7 +1527,7 @@ mod tests {
 
     fn apns_hub(limits: config::Limits) -> (Arc<Hub>, Arc<push::Recorder>) {
         let apns = config::ApnsConfig {
-            key_pem: include_str!("../../../tests/fixtures/test-apns.p8").into(),
+            key_pem: include_str!("../tests/fixtures/test-apns.p8").into(),
             key_id: "KEYID12345".into(),
             team_id: "TEAMID1234".into(),
             topic: "co.justyo.app".into(),
@@ -1679,7 +1679,7 @@ mod tests {
             let hash = leo(&hub, None);
             let deliver = |i: u8, size: usize| {
                 let mut sealed = vec![i; size];
-                sealed[0] = yoip::protocol::envelope::SEALED;
+                sealed[0] = yoip::seal::envelope::SEALED;
                 let mut request = Request::post(api::deliver_path(&[1; 16]))
                     .header(api::HEADER_DEVICES, yoip::b64(&hash))
                     .body(Body::from(sealed))

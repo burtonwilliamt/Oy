@@ -1,5 +1,5 @@
 # YoIP v1: Yo over IP
-Status: draft. Code beside this file: `net/` holds what client and hub exchange (§4), `protocol/` what only devices read, end to end (§2–3). `app/core/` and `server/hub/` build on it.
+Status: draft. Code beside this file: `net/` holds what client and hub exchange (§4), `seal/` what only devices read, end to end (§2–3). The client core and `server/` build on it.
 ## Contents
 
 | | |

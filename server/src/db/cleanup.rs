@@ -11,7 +11,7 @@
 //! in this hub's `local.blob_cleanup`: no synced write owes it (the marker, a stray row, is already stored), and if
 //! this hub is gone for good the photo still goes with its time. Every hub settles its own such notes.
 use super::{array, Db};
-use yoip::protocol::content::BlobId;
+use yoip::seal::content::BlobId;
 use crate::murmur::statement;
 use rusqlite::params;
 use yoip::{DeviceId, UserId};

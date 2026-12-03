@@ -403,14 +403,14 @@ pub(crate) async fn post_envelope(
             return Err(bad());
         }
         for copy in &copies.copies {
-            yoip::protocol::envelope::check(copy.envelope.as_slice(), signed)?;
+            yoip::seal::envelope::check(copy.envelope.as_slice(), signed)?;
         }
         Some(copies.copies.into_iter().map(|c| (c.device, c.envelope.as_slice().to_vec())).collect())
     } else {
         if body.len() > limits::MAX_BODY {
             return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE));
         }
-        yoip::protocol::envelope::check(&body, signed)?;
+        yoip::seal::envelope::check(&body, signed)?;
         None
     };
     // Limited by its address only (4.1), and by its recipient's inbox below. An `Authorization` header is ignored.
@@ -429,7 +429,7 @@ pub(crate) async fn post_envelope(
     let sending_device = signer.as_ref().map(|s| s.device_id);
     let from = signer.filter(|s| s.user_id == user).map(|s| s.device_id);
     if from.is_some() {
-        let sealed = |bytes: &[u8]| bytes.first() == Some(&yoip::protocol::envelope::SEALED);
+        let sealed = |bytes: &[u8]| bytes.first() == Some(&yoip::seal::envelope::SEALED);
         if copies.as_ref().map_or_else(|| sealed(&body), |copies| copies.iter().any(|(_, bytes)| sealed(bytes))) {
             return Err(bad());
         }

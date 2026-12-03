@@ -1,4 +1,4 @@
-use crate::protocol::envelope::{self, BUCKETS, SMALL_BUCKETS};
+use crate::seal::envelope::{self, BUCKETS, SMALL_BUCKETS};
 use libsignal_protocol::PublicKey;
 
 /// The pinned trust roots as libsignal's keys (32 bytes each, as the apps write them).
