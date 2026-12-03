@@ -198,6 +198,46 @@ def test_preflight_reads_every_secret_the_plan_needs(monkeypatch, tmp_path):
     assert {"operator-key", "tailscale-auth-key", "tunnel-token", steps.OFFSITE_CONF} <= set(a.secrets)
 
 
+def test_a_changed_tunnel_token_restarts_a_running_connector(tmp_path):
+    """The connector reads its token at start: a new token (another tunnel) must restart it, an unchanged one not."""
+    import subprocess
+    s = network()
+    a, _, two = add_plan(s)
+    step = next(st for st in two if st.title == "the tunnel's token (root only)")
+    script = step.script.replace("/etc/cloudflared/", str(tmp_path) + "/").replace(
+        "install -D -m 0600 -o root -g root /dev/stdin", "install -D -m 0600 /dev/stdin")
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (bin_ / "systemctl").write_text(f"#!/bin/sh\necho \"$@\" >> {tmp_path}/systemctl.log\nexit 0\n")
+    (bin_ / "systemctl").chmod(0o755)
+    env = {"PATH": f"{bin_}:/usr/bin:/bin"}
+
+    def run(token):
+        return subprocess.run(["bash", "-c", "set -eu\n" + script], input=token, capture_output=True, text=True,
+                              env=env).stdout
+    assert "token written" in run("first-token") and "restarted" in run("second-token")
+    assert (tmp_path / "cloudflared-oy.token").read_text() == "second-token"
+    assert "token unchanged" in run("second-token")
+    assert (tmp_path / "systemctl.log").read_text().count("restart cloudflared-oy") == 2
+
+
+def test_every_apt_step_waits_for_the_dpkg_lock():
+    a, one, two = add_plan(network(backup={"remote": "r:b", "recipients": "r"}))
+    apt = [st for st in one + two if "apt-get" in st.script]
+    assert apt and all(line.count("apt-get") == line.count("apt-get -o DPkg::Lock::Timeout=900")
+                       for st in apt for line in st.script.splitlines())
+    assert "cloud-init status --wait" in one[next(i for i, st in enumerate(one) if st.title == "packages")].script
+
+
+def test_the_bundled_tools_come_first_on_path(tmp_path, monkeypatch):
+    from oy_deploy import cli
+    monkeypatch.setattr(cli, "BUNDLED", tmp_path)
+    env = {"PATH": "/usr/bin"}
+    cli.bundled_path(env)
+    cli.bundled_path(env)
+    assert env["PATH"] == f"{tmp_path}:/usr/bin"
+
+
 def test_snippet_names_what_the_config_needs():
     s = network()
     n = s.node("hub-4")

@@ -508,7 +508,18 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
+# Tools oy-deploy brings along when the system has none (age for `backup pull`/`fetch`): first on PATH, as the
+# oy-backup-pull unit has it.
+BUNDLED = Path.home() / ".local/share/oy-deploy/bin"
+
+
+def bundled_path(env: dict) -> None:
+    if BUNDLED.is_dir() and str(BUNDLED) not in env.get("PATH", "").split(os.pathsep):
+        env["PATH"] = str(BUNDLED) + os.pathsep + env.get("PATH", "")
+
+
 def main(argv: list[str] | None = None) -> int:
+    bundled_path(os.environ)
     a = parser().parse_args(argv)
     s = config.load(a.config)
     try:

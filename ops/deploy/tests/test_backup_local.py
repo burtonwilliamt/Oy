@@ -50,7 +50,7 @@ def test_install_local_needs_no_rclone_and_removes_the_credentials(tmp_path, cap
     path = setup(tmp_path, ssh="root@192.0.2.10")
     assert cli.main(["--config", path, "backup", "install", "--dry-run"]) == 0
     out = capsys.readouterr().out
-    assert "apt-get install -yq age zstd;" in out and "rclone" not in out.replace("rm -f /etc/yo/rclone.conf", "")
+    assert "apt-get -o DPkg::Lock::Timeout=900 install -yq age zstd;" in out and "rclone" not in out.replace("rm -f /etc/yo/rclone.conf", "")
     assert "rm -f /etc/yo/rclone.conf" in out
     assert f"#   OY_BACKUP_REMOTE='local:{tmp_path}/node/backup/out'" in out and "#   OY_BACKUP_KEEP_LOCAL=2" in out
 

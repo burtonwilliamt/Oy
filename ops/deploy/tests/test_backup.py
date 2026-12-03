@@ -58,7 +58,7 @@ def test_install_sends_only_the_public_key_and_enables_the_timer(tmp_path, capsy
     files = [st.stdin[1] for st in plan if st.stdin and st.stdin[0] == "file"]
     assert str(tmp_path / "pub") in files and str(tmp_path / "rclone.conf") in files
     assert str(tmp_path / "key") not in out, "the private key never goes to a node"
-    assert "apt-get install -yq age zstd rclone" in out
+    assert "apt-get -o DPkg::Lock::Timeout=900 install -yq age zstd rclone" in out
     assert "/opt/yo/oy-backup" in out and "/etc/yo/backup.age-recipients" in out
     assert "install -D -m 0600 -o root -g root /dev/stdin /etc/yo/rclone.conf" in out
     assert "#   OY_BACKUP_REMOTE='storagebox:oy'" in out and "#   OY_BACKUP_KEEP_DAYS=14" in out and "#   OY_BACKUP_KEEP_HOURS=24" in out

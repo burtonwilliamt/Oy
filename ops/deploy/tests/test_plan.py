@@ -49,7 +49,7 @@ def test_add_dry_run_prints_every_step_in_order(tmp_path, capsys, monkeypatch):
     assert len(headers) == len(plan)
     phases = [h.split("]")[0][3:] for h in headers]
     assert phases == sorted(phases, key=["base", "tailscale", "node", "join", "online", "sync", "media"].index)
-    assert "apt-get install -yq curl ca-certificates ufw unattended-upgrades jq" in out
+    assert "apt-get -o DPkg::Lock::Timeout=900 install -yq curl ca-certificates ufw unattended-upgrades jq" in out
     assert 'Unattended-Upgrade::Automatic-Reboot-Time "03:40";' in out
     assert "ufw allow in on tailscale0" in out
     assert "--hostname=hub-3 --advertise-tags=tag:oy-deploy" in out

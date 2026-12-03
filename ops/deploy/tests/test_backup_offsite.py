@@ -51,7 +51,7 @@ def test_install_sends_the_offsite_credentials_from_the_command_only(tmp_path, c
                     .replace("OFFSITE", "r2:yo-backups/oy"))
     assert cli.main(["--config", str(path), "backup", "install", "--dry-run"]) == 0
     out = capsys.readouterr().out
-    assert "apt-get install -yq age zstd rclone python3" in out
+    assert "apt-get -o DPkg::Lock::Timeout=900 install -yq age zstd rclone python3" in out
     assert "install -D -m 0600 -o root -g root /dev/stdin /etc/yo/rclone.conf" in out
     assert "# stdin: offsite-rclone-conf (secret from the operator, not shown)" in out
     assert "rm -f /etc/yo/rclone.conf" not in out

@@ -73,9 +73,10 @@ def put(path: str, mode: str = "0640", group: str = "yo") -> str:
 
 def base(s: Settings, n: Node) -> list[Step]:
     packages = f"""export DEBIAN_FRONTEND=noninteractive
-apt-get update -q
-apt-get install -yq curl ca-certificates ufw unattended-upgrades jq
-apt-get purge -yq snapd >/dev/null 2>&1 || true
+command -v cloud-init >/dev/null && timeout 900 cloud-init status --wait >/dev/null 2>&1 || true
+apt-get -o DPkg::Lock::Timeout=900 update -q
+apt-get -o DPkg::Lock::Timeout=900 install -yq curl ca-certificates ufw unattended-upgrades jq
+apt-get -o DPkg::Lock::Timeout=900 purge -yq snapd >/dev/null 2>&1 || true
 timedatectl set-timezone {q(s.timezone)}
 """
     users = f"""id -u yo >/dev/null 2>&1 || useradd --system --home-dir {q(n.data)} --shell /usr/sbin/nologin yo
@@ -408,7 +409,7 @@ def backup_plan(s: Settings, n: Node) -> list[Step]:
         Step("backup", f"packages: {tools.replace(' ', ', ')}", n,
              "export DEBIAN_FRONTEND=noninteractive\n"
              + " && ".join(f"command -v {t} >/dev/null" for t in tools.split())
-             + f" || {{ apt-get update -q; apt-get install -yq {tools}; }}\n"),
+             + f" || {{ apt-get -o DPkg::Lock::Timeout=900 update -q; apt-get -o DPkg::Lock::Timeout=900 install -yq {tools}; }}\n"),
         Step("backup", "oy-backup script", n, f"install -D -m 0755 -o root -g root /dev/stdin {q(bin_dir + '/oy-backup')}\n",
              stdin=("file", str(BACKUP_SCRIPT))),
         Step("backup", "the operator's public key", n, put(f"{n.etc}/backup.age-recipients", "0644", "root"),
@@ -701,9 +702,9 @@ def update_plan(n: Node, binary: str, leave: bool = True) -> list[Step]:
 def os_upgrade(n: Node) -> list[Step]:
     """Everything upgraded (not only security updates); a reboot if the system asks for one, waited for."""
     upgrade = """export DEBIAN_FRONTEND=noninteractive
-apt-get update -q
-apt-get -yq -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold dist-upgrade
-apt-get -yq autoremove
+apt-get -o DPkg::Lock::Timeout=900 update -q
+apt-get -o DPkg::Lock::Timeout=900 -yq -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold dist-upgrade
+apt-get -o DPkg::Lock::Timeout=900 -yq autoremove
 if [ -e /var/run/reboot-required ]; then
   echo "reboot required: rebooting"
   systemd-run --on-active=2 --timer-property=AccuracySec=100ms systemctl reboot
@@ -1007,14 +1008,18 @@ systemctl is-active {name}.socket
   curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg -o /usr/share/keyrings/cloudflare-main.gpg
   echo 'deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared any main' \\
     > /etc/apt/sources.list.d/cloudflared.list
-  apt-get update -q && apt-get install -yq cloudflared
+  apt-get -o DPkg::Lock::Timeout=900 update -q && apt-get -o DPkg::Lock::Timeout=900 install -yq cloudflared
 fi
 cloudflared --version
 """))
     if ig.mode == "token":
         out.append(Step("ingress", "the tunnel's token (root only)", n,
                         f"v=$(cat)\n[ -n \"$v\" ] || {{ echo 'refused: no tunnel token' >&2; exit 1; }}\n"
-                        f"printf '%s' \"$v\" | install -D -m 0600 -o root -g root /dev/stdin /etc/cloudflared/{ig.unit}.token\n",
+                        f"f=/etc/cloudflared/{ig.unit}.token\n"
+                        f"if [ -f \"$f\" ] && [ \"$(cat \"$f\")\" = \"$v\" ]; then echo 'token unchanged'; exit 0; fi\n"
+                        f"printf '%s' \"$v\" | install -D -m 0600 -o root -g root /dev/stdin \"$f\"\n"
+                        f"echo 'token written'\n"
+                        f"if systemctl is-active --quiet {ig.unit}; then systemctl restart {ig.unit}; echo '{ig.unit} restarted with the new token'; fi\n",
                         stdin=("secret", "tunnel-token")))
     out += [
         Step("ingress", "health check", n, put(CHECK, "0755", "root"), stdin=("text", ingress_check_script(s, n))),
