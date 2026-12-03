@@ -7,7 +7,7 @@ Status: draft. Code beside this file: `net/` holds what client and hub exchange 
 | **[1. Overview](#1-overview)** | [1.1 Goals](#11-goals) · [1.2 Threat model](#12-threat-model) · [1.3 Definitions](#13-definitions) |
 | **[2. Identity](#2-identity)** | [2.1 Account and devices](#21-account-and-devices) · [2.2 Username](#22-username) · [2.3 Verification](#23-verification) · [2.4 Recovery](#24-recovery) |
 | **[3. Session](#3-session)** | [3.1 Sessions](#31-sessions) · [3.2 Messages](#32-messages) · [3.3 Contacts](#33-contacts) · [3.4 Groups](#34-groups) · [3.5 Services](#35-services) |
-| **[4. Net](#4-net)** | [4.1 Transport](#41-transport) · [4.2 Accounts](#42-accounts) · [4.3 Storage](#43-storage) |
+| **[4. Net](#4-net)** | [4.1 Transport](#41-transport) · [4.2 Accounts](#42-accounts) · [4.3 Storage](#43-storage) · [4.4 Apps](#44-apps) |
 | **[5. Considerations](#5-considerations)** | [5.1 Known limits](#51-known-limits) · [5.2 Planned](#52-planned) · [5.3 References](#53-references) |
 ## 1. Overview
 ### 1.1 Goals
@@ -422,7 +422,7 @@ signed    "yo hub answer v1" || nonce || uint16 len(path) || path || SHA-256(req
 Pinned clients MUST send `Yo-Nonce` and reject unverified answers (`Protocol`). Signed answers cover lookup `200` (`🔐 account key`, devices, bundles, username), inbox delivery `409` (`Devices`) and backup fetch `200` (record, §2.4).
 
 **Endpoints.** Bodies are TLS-encoded `application/octet-stream` (§1.3). Endpoints stay stable; additions are optional; new Yo data is a new `With` kind.
-- Apps SHOULD send `Yo-App: PLATFORM/BUILD[ VERSION]` (platform 1–16 of a–z, build digits, version ≤ 32 of 0-9A-Za-z.+-); the hub keeps it per device and answers `426` below `YO_MIN_APP`.
+- Apps SHOULD send `Yo-App: APP/PLATFORM/BUILD[ VERSION]` (app §4.4, platform 1–16 of a–z, build digits, version ≤ 32 of 0-9A-Za-z.+-); the hub keeps `PLATFORM/BUILD` and the version per device and answers `426` below the app's minimum build.
 - Receivers MUST drop unknown types (`Unsupported`), skip unknown `With` kinds, keep unknown storage fields, treat unknown inbox status as "later".
 
 | Endpoint (prefix `/v1` except `/.well-known/…`) | Auth | Body | Answer | § |
@@ -602,6 +602,16 @@ JSON = { "version": n,
 - Readers MUST ignore a different version or a record that fails to open. They MUST accept unpadded JSON (first byte ≠ 1). Writers MUST pad storage and backups.
 - Groups are kept as in Signal's `GroupV2Record` with `🔑 master key` and restored on first sync. Clients MUST mark left groups `r`, also when the hub denies membership. `ro` is absent until first set, then shared by all devices (§3.3).
 - Names MUST be ≤ 64 bytes. Above 60 KiB writers SHOULD shed entries and MUST keep all blocked ones.
+
+### 4.4 Apps
+One network of hubs serves several apps. Each app has accounts of its own; apps differ in the hub only by its configuration (`oy.toml`, `[apps.NAME]`), never by code. What an app's messages mean is its clients' (§3.2); helpers an app runs on servers (bots) are clients with accounts of their own (§3.5).
+- **Name.** An app is named by 2–16 of a–z, 0–9 and `-`, a letter first. The name never changes. `yo` is the app of every account, name, group and help thread from before apps, and of requests that name none.
+- **Naming the app.** Clients MUST send `Yo-App: APP/PLATFORM/BUILD[ VERSION]`. A `Yo-App` of `PLATFORM/BUILD` (clients from before apps) names `yo`. A signed request is its account's app; one whose `Yo-App` names another is `400`. An anonymous request is the app its `Yo-App` names. Inside OHTTP the inner `Yo-App` names it (§4.1).
+- **Unknown, disabled, later.** A request naming an app the hub does not serve is `404`; a disabled app answers `410` and keeps its data. A hub that does not yet serve an app another hub of its network already serves (a configuration rolled out node by node) answers `503`; clients retry as for any `503`.
+- **Per app.** Accounts, devices, usernames and reserved names (a name is unique within its app), groups, blobs, storage, backups and help threads are an app's. Lookups (§3.1, §4.2), deliveries (§3.2), reports and profile key credentials (§3.4) reach accounts of the same app only; another app's account is `404`, as an unknown one. An account key belongs to one app's account; registering it for another is `409`.
+- **The app's keys.** Each app has its own server certificate under the network's one trust root, with a key id of its own, and its own zkgroup server params. Clients of an app MUST pin its key ids and accept sealed sender certificates (§4.1) only under them, and MUST pin its zkgroup public params (§3.4): another app's sender certificate or group credential does not hold. The trust root, the hub key and the OHTTP key configs are the network's, shared by all apps.
+- **The app's rules.** Name rules (§2.2), limits and quotas (§4.1), totals (accounts, blob bytes: beyond them `507`), retention, push credentials and texts (§4.2), attestation and minimum builds (`426` for that app's older builds) are each app's. Limits by address count per app.
+- **Release cycles.** Apps release independently: a hub MUST speak every protocol version some app's live clients use. A change comes to the hub first and is removed only once every app's minimum builds exclude the clients that need it.
 
 ## 5. Considerations
 ### 5.1 Known limits

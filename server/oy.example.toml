@@ -1,0 +1,68 @@
+# oy.toml: one network's configuration. Place beside murmur.toml and hub.key; each app's keys in a directory of
+# its name (NAME/server.cert from `oy trust-root server ROOT KEY_ID NAME/server.cert`, NAME/zk.params from
+# `oy zk new NAME/zk.params`), each app's certificate with a key id of its own under the one trust root.
+# `oy reload` (or SIGHUP) reads [apps.*] again; everything else takes a restart.
+listen = "127.0.0.1:8080"
+
+# The server's own limits and every app's defaults.
+[limits]
+accounts_per_ip_per_day = 10
+new_contacts_per_day = 20
+storage_per_user = 1073741824  # bytes
+
+[mail]
+enabled = true
+
+[support]
+enabled = false
+
+[diag]
+enabled = false
+
+[killswitch]
+enabled = false
+
+# One section per app. Without any, the server serves the one app `yo` from [push], [attestation] and the YO_*
+# environment, as before apps.
+[apps.yo]
+min_build = ["ios/202611140619", "android/12"]
+link = false
+
+[apps.yo.names]
+min = 3
+attest = false
+
+[apps.yo.limits]          # any of the rates and quotas; group_size at most 20
+group_size = 20
+
+[apps.yo.totals]          # the app at most, whatever the others leave free (507 beyond)
+# accounts = 1000000
+# blob_bytes = 107374182400
+
+[apps.yo.retention]       # days
+envelope_days = 30
+blob_days = 30
+
+[apps.yo.push]
+enabled = false
+# apns_key_file = "yo/apns.p8"
+# apns_key_id = "…"
+# apns_team_id = "…"
+# apns_topic = "…"
+# fcm_service_account_file = "yo/fcm.json"
+alert = "You may have received a Yo"
+sound = "yo.caf"
+category = "yo"
+data_key = "yo"
+
+[apps.yo.attestation]
+enabled = false
+# play_decrypt_key_file = "yo/play-decrypt.key"
+# play_verify_key_file = "yo/play-verify.key"
+# play_package = "…"
+# apple_app_ids = ["TEAMID.bundle.id"]
+
+# A second app: its own accounts, keys, limits and push.
+# [apps.todo]
+# [apps.todo.push]
+# alert = "New in your lists"

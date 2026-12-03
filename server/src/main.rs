@@ -1,4 +1,6 @@
-//! oy: reads its configuration from the environment and serves.
+//! oy: reads its configuration (oy.toml, see oy.example.toml: the server and one [apps.NAME] per app it serves) and
+//! the environment, and serves. Without [apps.*] it serves the one app `yo` from the variables below, as before
+//! apps. `oy reload` (and SIGHUP) reads [apps.*] again.
 //!
 //!   YO_LISTEN             address, default 127.0.0.1:8080 (behind a Cloudflare Tunnel); a socket from systemd
 //!                         (LISTEN_FDS, `oy.socket`) goes first. Relay default 127.0.0.1:8090, comma-separated
@@ -45,6 +47,10 @@
 //!                                                       prints the public params, base64url, for the apps
 //!   oy zk public FILE                               prints them again
 //!
+//! Apps (spec 4.4):
+//!   oy reload [--config DIR]                        the running server reads [apps.*] of its oy.toml again; a
+//!                                                       configuration that does not check is refused
+//!
 //! OHTTP keys (spec 4.1):
 //!   oy ohttp new FILE KEY_ID                        new key material (32 bytes, 0600), YO_OHTTP_KEY_FILE or
 //!                                                       YO_OHTTP_SPARE_FILE; prints its key config, base64url, to pin
@@ -76,12 +82,22 @@ fn megabytes(name: &str, default: u64) -> Result<u64, String> {
     var(name).map_or(Ok(default), |mb| bytes(mb).ok_or(format!("{name}: a number of MiB")))
 }
 
+/// The configuration file: `--config` or `$YO_CONFIG` (a file, or a directory with oy.toml, else hub.toml in it), or
+/// oy.toml, else hub.toml, in the working directory.
 fn hub_config_path(arg: Option<&str>) -> Option<std::path::PathBuf> {
+    let in_dir = |dir: &std::path::Path| {
+        let oy = dir.join("oy.toml");
+        if oy.is_file() {
+            oy
+        } else {
+            dir.join("hub.toml")
+        }
+    };
     arg.map(str::to_owned)
         .or_else(|| var("YO_CONFIG"))
         .map(std::path::PathBuf::from)
-        .map(|p| if p.is_dir() { p.join("hub.toml") } else { p })
-        .or_else(|| std::path::Path::new("hub.toml").is_file().then(|| "hub.toml".into()))
+        .map(|p| if p.is_dir() { in_dir(&p) } else { p })
+        .or_else(|| Some(in_dir(std::path::Path::new("."))).filter(|p| p.is_file()))
 }
 
 fn node_config_path(hub: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
@@ -587,7 +603,7 @@ async fn main() {
     let config_arg = match args.as_slice() {
         [flag, path] if flag == "--config" => Some(path.as_str()),
         [] => None,
-        _ => return or_exit(Err("usage: oy [--config hub.toml]".into())),
+        _ => return or_exit(Err("usage: oy [--config oy.toml]".into())),
     };
     let (config, listen, config_path) = or_exit(config(config_arg));
     let admin = match &config.murmur {

@@ -20,6 +20,15 @@ configuration only, never by code. What an app's messages mean lives on its devi
 | [`client/`](client) | the client core every app links (transport, accounts, sessions, groups, inbox, media, store, Swift and Kotlin bindings): moving here from Yo |
 | [`tests/`](tests) | tests across server and clients |
 
+## Apps
+
+`oy.toml` ([server/oy.example.toml](server/oy.example.toml)) has a section per app, `[apps.NAME]`: its name rules,
+limits and quotas, totals, retention, push credentials and texts, attestation and minimum builds, and its keys (a
+server certificate under the network's one trust root, with a key id of its own, and zkgroup params). Every account
+belongs to one app; a username is unique within its app; clients name their app in `Yo-App: APP/PLATFORM/BUILD`.
+A new app is a new section and `oy reload`. Shared by all apps: the OHTTP keys, the trust root, the hub key, the
+mesh. See [SPEC.md §4.4](protocol/SPEC.md#44-apps).
+
 ## Build and test
 
 ```sh
