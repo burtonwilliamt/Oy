@@ -63,7 +63,7 @@ timedatectl set-timezone {q(s.timezone)}
 install -d -m 0755 {q(n.bin.rsplit('/', 1)[0])}
 install -d -m 0750 -o root -g yo {q(n.etc)}
 """
-    ssh = """cat > /etc/ssh/sshd_config.d/05-yo-node.conf <<'EOF'
+    ssh = """cat > /etc/ssh/sshd_config.d/05-oy-deploy.conf <<'EOF'
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 PermitRootLogin prohibit-password
@@ -78,7 +78,7 @@ ufw allow 41641/udp
 {public}
 ufw --force enable
 """
-    upgrades = f"""cat > /etc/apt/apt.conf.d/52yo-node <<'EOF'
+    upgrades = f"""cat > /etc/apt/apt.conf.d/52oy-deploy <<'EOF'
 Unattended-Upgrade::Origins-Pattern {{ "origin=*"; }};
 Unattended-Upgrade::Automatic-Reboot "true";
 Unattended-Upgrade::Automatic-Reboot-Time "{n.reboot}";
@@ -150,15 +150,15 @@ fi
 if [ -n "$(ls -A {q(state)} 2>/dev/null)" ]; then
   echo "already a member"; cat >/dev/null; systemctl start {SERVICE}; exit 0
 fi
-install -d -m 0700 /run/yo-node
-umask 077; {{ printf 'YO_MURMUR_JOIN='; cat; echo; }} > /run/yo-node/join.env
+install -d -m 0700 /run/oy-deploy
+umask 077; {{ printf 'YO_MURMUR_JOIN='; cat; echo; }} > /run/oy-deploy/join.env
 systemctl restart {SERVICE}
 """
     return [
         Step("join", f"invite on {src.id}", src, mesh_cmd(src, "invite"), capture="invite"),
         Step("join", f"join on {n.id}", n, start, stdin=("value", "invite")),
         Step("online", "bring online", n, wait="online"),
-        Step("online", "drop the used invite", n, "rm -f /run/yo-node/join.env\n"),
+        Step("online", "drop the used invite", n, "rm -f /run/oy-deploy/join.env\n"),
         Step("sync", "main sync", n, wait="sync"),
         Step("media", "media distribution", n, wait="media"),
     ]

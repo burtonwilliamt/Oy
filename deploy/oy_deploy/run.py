@@ -13,7 +13,7 @@ from .config import Node
 from .steps import Step, status_script
 
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=accept-new",
-       "-o", "ControlMaster=auto", "-o", "ControlPath=~/.ssh/yo-node-%C", "-o", "ControlPersist=120"]
+       "-o", "ControlMaster=auto", "-o", "ControlPath=~/.ssh/oy-deploy-%C", "-o", "ControlPersist=120"]
 
 
 class Failed(Exception):

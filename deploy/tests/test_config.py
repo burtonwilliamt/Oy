@@ -2,7 +2,7 @@ import tomllib
 
 import pytest
 
-from yo_node import config
+from oy_deploy import config
 
 RAW = {
     "voters": 5,
@@ -48,7 +48,7 @@ def test_hub_toml():
                              "storage_per_user": 1073741824}
     assert hub["mail"] == {"enabled": True} and hub["support"] == {"enabled": True}
     assert hub["push"] == {"enabled": False}
-    assert "node" not in hub and "tables" not in hub  # Yo only
+    assert "node" not in hub and "tables" not in hub  # Oy only
 
 
 def test_murmur_toml_matches_repo_tables():
@@ -68,7 +68,7 @@ def test_unit_passes_every_key_as_credential():
     for key, var in config.KEYS.items():
         assert f"LoadCredential={key}:/etc/yo/{key}" in u and f"{var}=%d/{key}" in u
     assert "ExecStart=/opt/yo/oy --config /etc/yo/hub.toml" in u and "User=yo" in u
-    assert "EnvironmentFile=-/run/yo-node/join.env" in u
+    assert "EnvironmentFile=-/run/oy-deploy/join.env" in u
 
 
 def test_unit_does_not_restart_a_node_murmur_refused_for_good():
@@ -78,10 +78,10 @@ def test_unit_does_not_restart_a_node_murmur_refused_for_good():
 
 def test_config_lookup(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("YO_NODE_CONFIG", raising=False)
+    monkeypatch.delenv("OY_DEPLOY_CONFIG", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
     assert config.load().nodes == []
-    (tmp_path / "yo-node.toml").write_text('[[node]]\nid = "hub-0"\nzone = "eu"\nssh = "local"\n')
+    (tmp_path / "oy-deploy.toml").write_text('[[node]]\nid = "hub-0"\nzone = "eu"\nssh = "local"\n')
     assert config.load().nodes[0].id == "hub-0"
     with pytest.raises(SystemExit):
         config.load("missing.toml")

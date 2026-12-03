@@ -5,7 +5,7 @@ import pytest
 
 pytest.importorskip("textual")
 
-from yo_node import config, steps, tui  # noqa: E402
+from oy_deploy import config, steps, tui  # noqa: E402
 
 
 def local(tmp_path):
@@ -36,7 +36,7 @@ def test_board_runs_a_plan_and_shows_nodes(tmp_path):
 
 
 def test_add_form_checks_its_fields(tmp_path, monkeypatch):
-    monkeypatch.delenv("YO_NODE_TS_AUTHKEY", raising=False)
+    monkeypatch.delenv("OY_DEPLOY_TS_AUTHKEY", raising=False)
     monkeypatch.delenv("TS_AUTHKEY", raising=False)
     s = local(tmp_path)
     a = SimpleNamespace(source="hub-1", ssh="root@192.0.2.30", id="hub-9", zone="", plain=False, dry_run=False)

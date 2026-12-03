@@ -1,23 +1,23 @@
-# yo-node
+# oy-deploy
 
-The one ops tool for Yo servers: `add` provisions a bare Ubuntu server end to end and joins it to the
+The one ops tool for Oy servers: `add` provisions a bare Ubuntu server end to end and joins it to the
 Murmur mesh, `update` rolls a new hub binary over the nodes, `status` shows them all. A Textual TUI on a
 terminal; `--plain` for scripts; `--dry-run` prints every command and runs nothing.
 
 ```sh
 cd deploy && uv tool install .          # or: pip install .
-cp yo-node.example.toml yo-node.toml            # your servers; the file is ignored by git
-yo-node status
-yo-node add --from hub-1 --ssh root@NEW-ADDRESS --id hub-4 --zone us --binary ../target/release/oy
-yo-node update --all --dry-run                 # blocked without --dry-run
+cp oy-deploy.example.toml oy-deploy.toml            # your servers; the file is ignored by git
+oy-deploy status
+oy-deploy add --from hub-1 --ssh root@NEW-ADDRESS --id hub-4 --zone us --binary ../target/release/oy
+oy-deploy update --all --dry-run                 # blocked without --dry-run
 ```
 
 ## Config
 
-`--config`, else `$YO_NODE_CONFIG`, `./yo-node.toml`, `~/.config/yo-node/config.toml`. It holds the nodes
+`--config`, else `$OY_DEPLOY_CONFIG`, `./oy-deploy.toml`, `~/.config/oy-deploy/config.toml`. It holds the nodes
 (id, zone, SSH login, mesh address), the hub's `[limits]` and module switches; see
-[yo-node.example.toml](yo-node.example.toml). Hostnames, addresses and tailnet names live there only, never in
-the repo. Secrets live nowhere: the Tailscale auth key comes from `YO_NODE_TS_AUTHKEY` / `TS_AUTHKEY` or is typed
+[oy-deploy.example.toml](oy-deploy.example.toml). Hostnames, addresses and tailnet names live there only, never in
+the repo. Secrets live nowhere: the Tailscale auth key comes from `OY_DEPLOY_TS_AUTHKEY` / `TS_AUTHKEY` or is typed
 into the TUI and goes to the server over SSH stdin; the hub's keys go from the existing node to the new one
 through memory.
 
@@ -30,25 +30,25 @@ every step with `sudo -n`.
 |---|---|---|
 | base | new | packages, user `yo`, SSH by key only, ufw (all in on `tailscale0`, SSH public unless `public_ssh = false`), unattended-upgrades for every origin with a reboot time per node (staggered 20 min, so two nodes never reboot together) |
 | tailscale | new | install, `tailscale up --auth-key=file:…` (a file in `/run`, removed at once), hostname = node id |
-| node | new | `/opt/yo/oy`, `/etc/yo/hub.toml` (Yo: listen, `[limits]`, modules), `/etc/yo/murmur.toml` (`[node]`, `[cluster]` voters and the other nodes as seeds, the tables of [`server/murmur.toml`](../server/murmur.toml)), the keys (`hub.key`, `server.cert`, `zk.params`, `ohttp.key`, copied from the existing node), `oy.service` |
-| join | existing, new | `oy invite` on the existing node; the token into `/run/yo-node/join.env` (`YO_MURMUR_JOIN`) on the new one, start |
+| node | new | `/opt/yo/oy`, `/etc/yo/hub.toml` (Oy: listen, `[limits]`, modules), `/etc/yo/murmur.toml` (`[node]`, `[cluster]` voters and the other nodes as seeds, the tables of [`server/murmur.toml`](../server/murmur.toml)), the keys (`hub.key`, `server.cert`, `zk.params`, `ohttp.key`, copied from the existing node), `oy.service` |
+| join | existing, new | `oy invite` on the existing node; the token into `/run/oy-deploy/join.env` (`YO_MURMUR_JOIN`) on the new one, start |
 | online | new | wait until the hub answers and has a Raft role; drop the used token |
 | sync | new | wait for the main sync |
 | media | new | the countdown until media distribution starts (always after the main sync), then its progress |
 
 Every step is an idempotent shell snippet: after a failure, fix the cause and run the same command again.
-Once done, yo-node prints the `[[node]]` entry to add to your config.
+Once done, oy-deploy prints the `[[node]]` entry to add to your config.
 
 ## A lost or restored node never comes back
 
 A node's Murmur state (its data dir, `node.key` in it) is its own and is never restored, copied or reused:
 
-- **No restore path.** Neither yo-node nor oy restores a data dir from a backup or a snapshot, and `add` never
+- **No restore path.** Neither oy-deploy nor oy restores a data dir from a backup or a snapshot, and `add` never
   copies one from another node (`steps.copies_no_data_dir` refuses such a plan). A restored copy has forgotten votes
   and log entries the mesh counted; Murmur refuses most of them itself, but not every one (a copy of the founder's
   single-node image, a copy younger than its last mark).
 - **A lost or restored node is removed and joins anew**: `oy remove NAME` on another node, then delete the
-  node's whole data dir (`node.key` included) and `yo-node add` it again: a NEW key, an EMPTY data dir, a new invite.
+  node's whole data dir (`node.key` included) and `oy-deploy add` it again: a NEW key, an EMPTY data dir, a new invite.
 - **The hub refuses at start (exit 78, not restarted)** a data dir marked `restored-from-backup` (in it or beside
   it: put that file there if you ever restored one by hand), a data dir older than the runs it recorded beside
   itself (`<data dir>.last-run`, written at start and every minute), and a `node.key` without its data (a lost disk
@@ -63,7 +63,7 @@ These keep the mesh inside what Murmur guarantees; each avoids a known gap (Murm
 - **A removed or lost node rejoins with a new key and an empty data dir**, never from an old data dir (a backup, a VM
   snapshot, a removed node's): see above.
 - **One membership change at a time:** one `add` (join), `oy leave` or `oy remove`, and wait for its result
-  before the next. After an unknown outcome ("the outcome is unknown", Murmur's TimedOut) look at `yo-node status` /
+  before the next. After an unknown outcome ("the outcome is unknown", Murmur's TimedOut) look at `oy-deploy status` /
   `oy status --json` first, and repeat a removal only by `--id` and `--generation`, as the message says.
 - **No name reuse during recovery:** a replacement node gets a new id (`--id hub-5`, not the lost node's `hub-3`)
   until the old member's removal is done.
@@ -71,7 +71,7 @@ These keep the mesh inside what Murmur guarantees; each avoids a known gap (Murm
   (minutes or more) is an incident: note the time, check every node's clock, and check that deletes and removals still
   behave.
 - **Updates stop every node:** all at once, and only when no node joined in the last 5 minutes. Then update all of them
-  and start them again. There are no rolling updates (`yo-node update` stays blocked).
+  and start them again. There are no rolling updates (`oy-deploy update` stays blocked).
 - **Limits:** an election takes about 6 s (synced writes and reads wait for it), up to about 100 nodes, clock skew well
   under 25 hours, and a lost or restored disk never returns.
 
@@ -97,7 +97,7 @@ if any node is unreachable or down. `--json` for scripts, `--watch` for the TUI.
 
 ## What the hub must provide
 
-yo-node talks to the running hub as user `yo` with `YO_CONFIG` and `MURMUR_CONFIG` set:
+oy-deploy talks to the running hub as user `yo` with `YO_CONFIG` and `MURMUR_CONFIG` set:
 
 - `oy invite`: prints a join token (Murmur's admin socket in `data_dir`)
 - `oy leave`: hands over, then the hub stops
@@ -117,5 +117,5 @@ yo-node talks to the running hub as user `yo` with `YO_CONFIG` and `MURMUR_CONFI
 dev/murmur-local.sh start /tmp/yo-murm 3     # three loopback hubs
 ```
 then a config with `ssh = "local"` nodes (`listen = "127.0.0.1:1800N"`, `etc = "/tmp/yo-murm/hub-N"`,
-`bin = "…/target/debug/oy"`, `run_as = ""`) and `yo-node status`. Tests: `uv run --with pytest --with textual
+`bin = "…/target/debug/oy"`, `run_as = ""`) and `oy-deploy status`. Tests: `uv run --with pytest --with textual
 python -m pytest`.

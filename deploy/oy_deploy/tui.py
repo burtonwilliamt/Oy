@@ -44,7 +44,7 @@ class Board(App):
 
     def __init__(self, s: config.Settings, title: str):
         super().__init__()
-        self.s, self.title = s, f"yo-node: {title}"
+        self.s, self.title = s, f"oy-deploy: {title}"
         self.nodes = list(s.nodes)
         self.plan: list[steps.Step] = []
         self.secrets: dict[str, str] = {}

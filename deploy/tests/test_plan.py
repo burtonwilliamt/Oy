@@ -2,10 +2,10 @@ import json
 
 import pytest
 
-from yo_node import cli, config, run, steps
+from oy_deploy import cli, config, run, steps
 
 CFG = """
-tailscale_tags = "tag:yo-node"
+tailscale_tags = "tag:oy-deploy"
 [[node]]
 id = "hub-1"
 zone = "eu"
@@ -19,7 +19,7 @@ SECRET = "tskey-auth-NEVER-PRINTED"
 
 
 def write_config(tmp_path):
-    path = tmp_path / "yo-node.toml"
+    path = tmp_path / "oy-deploy.toml"
     path.write_text(CFG)
     return str(path)
 
@@ -30,10 +30,10 @@ def dry(tmp_path, capsys, *args):
 
 
 def test_add_dry_run_prints_every_step_in_order(tmp_path, capsys, monkeypatch):
-    monkeypatch.setenv("YO_NODE_TS_AUTHKEY", SECRET)
+    monkeypatch.setenv("OY_DEPLOY_TS_AUTHKEY", SECRET)
     out = dry(tmp_path, capsys, "add", "--from", "hub-1", "--ssh", "root@192.0.2.30", "--id", "hub-3",
               "--zone", "asia", "--dry-run")
-    s = config.parse({"tailscale_tags": "tag:yo-node", "node": [
+    s = config.parse({"tailscale_tags": "tag:oy-deploy", "node": [
         {"id": "hub-1", "zone": "eu", "ssh": "root@192.0.2.10"},
         {"id": "hub-2", "zone": "us", "ssh": "admin@192.0.2.20"}]})
     n = cli.new_node(s, "root@192.0.2.30", "hub-3", "asia")
@@ -45,7 +45,7 @@ def test_add_dry_run_prints_every_step_in_order(tmp_path, capsys, monkeypatch):
     assert "apt-get install -yq curl ca-certificates ufw unattended-upgrades jq" in out
     assert 'Unattended-Upgrade::Automatic-Reboot-Time "03:40";' in out
     assert "ufw allow in on tailscale0" in out
-    assert "--hostname=hub-3 --advertise-tags=tag:yo-node" in out
+    assert "--hostname=hub-3 --advertise-tags=tag:oy-deploy" in out
     assert "# stdin: tailscale-auth-key (secret from the operator, not shown)" in out
     assert SECRET not in out
     # invite on the existing node, the token into the new node's join.env, then online, sync, media
@@ -163,7 +163,7 @@ def test_update_is_blocked(tmp_path, monkeypatch, args):
 
 
 def plans(tmp_path):
-    s = config.parse({"tailscale_tags": "tag:yo-node", "node": [
+    s = config.parse({"tailscale_tags": "tag:oy-deploy", "node": [
         {"id": "hub-1", "zone": "eu", "ssh": "root@192.0.2.10"},
         {"id": "hub-2", "zone": "us", "ssh": "admin@192.0.2.20"}]})
     n = cli.new_node(s, "root@192.0.2.30", "hub-3", "asia")
@@ -195,7 +195,7 @@ def run_join(tmp_path, state_files):
     bin_dir.mkdir()
     (bin_dir / "systemctl").write_text("#!/bin/sh\necho systemctl \"$@\"\n")
     (bin_dir / "systemctl").chmod(0o755)
-    script = steps.join(s.node("hub-1"), n)[1].script.replace("/run/yo-node", str(tmp_path / "run"))
+    script = steps.join(s.node("hub-1"), n)[1].script.replace("/run/oy-deploy", str(tmp_path / "run"))
     env = {"PATH": f"{bin_dir}:/usr/bin:/bin"}
     return subprocess.run(["sh", "-c", script], input="TOKEN", capture_output=True, text=True, env=env)
 

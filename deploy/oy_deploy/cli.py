@@ -1,4 +1,4 @@
-"""yo-node add | update | status. The TUI on a terminal; --plain for scripts, --dry-run prints every command."""
+"""oy-deploy add | update | status. The TUI on a terminal; --plain for scripts, --dry-run prints every command."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from pathlib import Path
 
 from . import config, run, steps
 
-AUTH_KEY_ENV = ("YO_NODE_TS_AUTHKEY", "TS_AUTHKEY")
+AUTH_KEY_ENV = ("OY_DEPLOY_TS_AUTHKEY", "TS_AUTHKEY")
 
 
 def auth_key() -> str | None:
@@ -23,7 +23,7 @@ def new_node(s: config.Settings, ssh: str, ident: str, zone: str) -> config.Node
     for n in s.nodes:
         if n.id == ident:
             if n.ssh != ssh:
-                raise SystemExit(f"yo-node: {ident} already exists in the config with another SSH login")
+                raise SystemExit(f"oy-deploy: {ident} already exists in the config with another SSH login")
             return n
     return config.fill(s, config.Node(id=ident, zone=zone, ssh=ssh), len(s.nodes))
 
@@ -39,7 +39,7 @@ def use_tui(a) -> bool:
     try:
         import textual  # noqa: F401
     except ImportError:
-        print("yo-node: textual not installed; plain output", file=sys.stderr)
+        print("oy-deploy: textual not installed; plain output", file=sys.stderr)
         return False
     return True
 
@@ -47,7 +47,7 @@ def use_tui(a) -> bool:
 def binary(s: config.Settings, a) -> str:
     path = a.binary or s.binary
     if not a.dry_run and not Path(path).is_file():
-        raise SystemExit(f"yo-node: binary {path}: not found (--binary)")
+        raise SystemExit(f"oy-deploy: binary {path}: not found (--binary)")
     return path
 
 
@@ -57,7 +57,7 @@ def cmd_add(s: config.Settings, a) -> int:
         return AddApp(s, a, binary(s, a)).run() or 0
     missing = [f for f in ("source", "ssh", "id", "zone") if not getattr(a, f)]
     if missing:
-        raise SystemExit("yo-node add: missing " + ", ".join("--" + ("from" if f == "source" else f) for f in missing))
+        raise SystemExit("oy-deploy add: missing " + ", ".join("--" + ("from" if f == "source" else f) for f in missing))
     src, n = s.node(a.source), new_node(s, a.ssh, a.id, a.zone)
     plan = steps.add_plan(s, src, n, binary(s, a))
     secrets = {}
@@ -65,7 +65,7 @@ def cmd_add(s: config.Settings, a) -> int:
         secrets["tailscale-auth-key"] = auth_key() or getpass.getpass("Tailscale auth key: ")
     run.Runner(secrets, dry_run=a.dry_run, timeout=a.timeout).run(plan)
     if not a.dry_run:
-        print(f"\n{n.id} is in the mesh. Add it to your yo-node config:\n\n{snippet(n)}")
+        print(f"\n{n.id} is in the mesh. Add it to your oy-deploy config:\n\n{snippet(n)}")
     return 0
 
 
@@ -73,13 +73,13 @@ def targets(s: config.Settings, a) -> list[config.Node]:
     if a.all:
         return list(s.nodes)
     if not a.nodes:
-        raise SystemExit("yo-node update: name nodes or --all")
+        raise SystemExit("oy-deploy update: name nodes or --all")
     return [s.node(x) for x in a.nodes]
 
 
 def cmd_update(s: config.Settings, a) -> int:
     if not a.dry_run:  # `leave` is final, a node that left does not come back by itself: --all could end the mesh
-        raise SystemExit("yo-node update: blocked, it can take every hub out of the mesh; only --dry-run works")
+        raise SystemExit("oy-deploy update: blocked, it can take every hub out of the mesh; only --dry-run works")
     nodes, path = targets(s, a), binary(s, a)
     plans = [steps.update_plan(n, path, leave=not a.skip_leave) for n in nodes]
     if use_tui(a):
@@ -93,7 +93,7 @@ def cmd_update(s: config.Settings, a) -> int:
 
 def cmd_status(s: config.Settings, a) -> int:
     if not s.nodes:
-        raise SystemExit("yo-node: no nodes in the config")
+        raise SystemExit("oy-deploy: no nodes in the config")
     if a.watch and use_tui(a):
         from .tui import RunApp
         return RunApp(s, [], "status").run() or 0
@@ -103,9 +103,9 @@ def cmd_status(s: config.Settings, a) -> int:
 
 
 def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="yo-node", description="Provision, update and watch Yo servers.")
-    p.add_argument("--config", help="local config (default: $YO_NODE_CONFIG, ./yo-node.toml, "
-                                    "~/.config/yo-node/config.toml)")
+    p = argparse.ArgumentParser(prog="oy-deploy", description="Provision, update and watch Oy servers.")
+    p.add_argument("--config", help="local config (default: $OY_DEPLOY_CONFIG, ./oy-deploy.toml, "
+                                    "~/.config/oy-deploy/config.toml)")
     sub = p.add_subparsers(dest="command", required=True)
 
     def common(q):
@@ -142,7 +142,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return {"add": cmd_add, "update": cmd_update, "status": cmd_status}[a.command](s, a)
     except run.Failed as e:
-        print(f"yo-node: failed: {e}", file=sys.stderr)
+        print(f"oy-deploy: failed: {e}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 130
