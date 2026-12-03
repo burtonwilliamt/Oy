@@ -35,7 +35,7 @@ id = "hub-2"
 zone = "us"
 ssh = "admin@192.0.2.20"         # not root: steps run with sudo -n
 
-# Hourly encrypted backups of every node (backup/README.md). The private age key never leaves this machine.
+# Hourly encrypted backups of every node (OPERATING.md, Backups). The private age key never leaves this machine.
 # [backup]
 # remote = "vultr:BUCKET/oy"                       # an rclone remote path; each node writes REMOTE/<node id>/
 # recipients = "~/.config/oy-deploy/backup.age.pub" # age public key(s), sent to the nodes

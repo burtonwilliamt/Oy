@@ -110,7 +110,7 @@ class Node:
 
 @dataclass
 class Backup:
-    """[backup]: where each node's hourly backup goes (ops/deploy/backup/README.md). Nothing secret in here: the remote's
+    """[backup]: where each node's hourly backup goes (OPERATING.md, Backups). Nothing secret in here: the remote's
     credentials are in `rclone_conf` (a local file, sent over SSH stdin), the private age key never leaves the operator."""
     remote: str  # an rclone remote path; each node writes REMOTE/<node id>/
     recipients: str  # local file: the age public key(s) the backups are encrypted to

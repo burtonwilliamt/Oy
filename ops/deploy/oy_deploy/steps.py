@@ -359,7 +359,7 @@ install -d -m 0750 -o yo -g yo {q(n.data)}
     return plan
 
 
-# --- backup: hourly, encrypted to the operator, off the server (ops/deploy/backup/README.md) -------------------------
+# --- backup: hourly, encrypted to the operator, off the server (OPERATING.md, Backups) -------------------------
 
 # Files of a backup's etc/ that a restored node gets anew instead: written for the new node (hub.toml, murmur.toml)
 # or by `backup install` from the config.

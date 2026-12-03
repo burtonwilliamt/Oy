@@ -1,4 +1,10 @@
-# oy-deploy
+# Operating an Oy network
+
+The operator's guide: provisioning and running servers with `oy-deploy` ([ops/deploy](ops/deploy)), the admin page
+([ops/admin](ops/admin)), backups and restores, and the go-live rehearsal that moved Yo's hub onto Oy. What Oy is and
+how to build it: [README.md](README.md); the protocol: [protocol/SPEC.md](protocol/SPEC.md).
+
+## oy-deploy
 
 The one ops tool for Oy servers: `add` provisions a bare Ubuntu server end to end and joins it to the
 Murmur mesh, `update` rolls a new hub binary over the nodes, `status` shows them all. A Textual TUI on a
@@ -12,16 +18,16 @@ oy-deploy add --from hub-1 --ssh root@NEW-ADDRESS --id hub-4 --zone us --binary 
 oy-deploy update --all --dry-run                 # blocked without --dry-run
 ```
 
-## Config
+### Config
 
 `--config`, else `$OY_DEPLOY_CONFIG`, `./oy-deploy.toml`, `~/.config/oy-deploy/config.toml`. It holds the nodes
 (id, zone, SSH login, mesh address), the hub's `[limits]` and module switches; see
-[oy-deploy.example.toml](oy-deploy.example.toml). Hostnames, addresses and tailnet names live there only, never in
+[oy-deploy.example.toml](ops/deploy/oy-deploy.example.toml). Hostnames, addresses and tailnet names live there only, never in
 the repo. Secrets live nowhere: the Tailscale auth key comes from `OY_DEPLOY_TS_AUTHKEY` / `TS_AUTHKEY` or is typed
 into the TUI and goes to the server over SSH stdin; the hub's keys go from the existing node to the new one
 through memory; the operator key never leaves this machine (below).
 
-### The mesh's trust: node keys and the operator key
+#### The mesh's trust: node keys and the operator key
 
 Murmur's nodes speak TLS 1.3 with ML-KEM-1024 only and know each other by ML-DSA-87 node keys; nobody joins
 without a join authorization signed by an operator key the nodes pin. The config says:
@@ -42,13 +48,13 @@ memory only to sign, never written to disk, never sent to a server. A node's key
 SSH logins are key-based (`ssh` with `BatchMode`, one shared connection per host). A login other than root runs
 every step with `sudo -n`.
 
-## add
+### add
 
 | Phase | On | What |
 |---|---|---|
 | base | new | packages, user `yo`, SSH by key only, ufw (all in on `tailscale0`, SSH public unless `public_ssh = false`), unattended-upgrades for every origin with a reboot time per node (staggered 20 min, so two nodes never reboot together) |
 | tailscale | new | install, `tailscale up --auth-key=file:…` (a file in `/run`, removed at once), hostname = node id |
-| node | new | `/opt/yo/oy`, `/etc/yo/hub.toml` (Oy: listen, `[limits]`, modules), `/etc/yo/murmur.toml` (`[node]`, `[cluster]` mesh, operator keys, voters and the other nodes as seeds, the tables of [`server/murmur.toml`](../server/murmur.toml)), the keys (`hub.key`, `server.cert`, `zk.params`, `ohttp.key`, copied from the existing node), `oy.service` |
+| node | new | `/opt/yo/oy`, `/etc/yo/hub.toml` (Oy: listen, `[limits]`, modules), `/etc/yo/murmur.toml` (`[node]`, `[cluster]` mesh, operator keys, voters and the other nodes as seeds, the tables of [`server/murmur.toml`](server/murmur.toml)), the keys (`hub.key`, `server.cert`, `zk.params`, `ohttp.key`, copied from the existing node), `oy.service` |
 | join | new | `oy node-key new` as user `yo` (a key there from a try before is kept): its key id |
 | join | existing | its mesh address and key id (`oy status --json`: `key_id`) |
 | join | here | `oy authorize` with the operator key on stdin: this key may join this mesh as this node id, through the existing node, for `authorization_valid`; refused unless the key is one of `operator_keys` |
@@ -60,7 +66,7 @@ every step with `sudo -n`.
 Every step is an idempotent shell snippet: after a failure, fix the cause and run the same command again.
 Once done, oy-deploy prints the `[[node]]` entry to add to your config.
 
-## A lost or restored node never comes back
+### A lost or restored node never comes back
 
 A node's Murmur state (its data dir, `node.key` in it) is its own and is never restored, copied or reused:
 
@@ -80,7 +86,7 @@ A node's Murmur state (its data dir, `node.key` in it) is its own and is never r
 - **Not caught** by those checks: a whole-machine or whole-volume snapshot (the data dir and its ledger restored
   together) and a copy younger than the ledger's last write (at most a minute). The rule covers them: never restore.
 
-## Operating rules (Murmur's pilot rules, for the operator)
+### Operating rules (Murmur's pilot rules, for the operator)
 
 These keep the mesh inside what Murmur guarantees; each avoids a known gap (Murmur's SPEC, "Pilot operating rules").
 
@@ -99,7 +105,7 @@ These keep the mesh inside what Murmur guarantees; each avoids a known gap (Murm
 - **Limits:** an election takes about 6 s (synced writes and reads wait for it), up to about 100 nodes, clock skew well
   under 25 hours, and a lost or restored disk never returns.
 
-## update
+### update
 
 **Blocked:** only `--dry-run` works. `leave` is final, so `--all` could take every hub out of the mesh.
 
@@ -114,7 +120,7 @@ removed) is an error: the plan stops there, and the node keeps running, still co
 (it answers 503). Run `oy leave` again once the other voters and the leader answer, or `oy remove NAME` on
 another node. Never restart it as if it had left.
 
-## apps
+### apps
 
 `oy-deploy apps push [NODE ...] [--dry-run]`: the apps of the config onto every node, one after the other: each
 app's key files (`server.cert`, `zk.params` and the files its section names) from its local `keys` directory to
@@ -125,9 +131,9 @@ start reads what the node serves, never the refused files); a node that does not
 where the trust root is (`oy trust-root server ROOT KEY_ID NAME/server.cert`, a key id per app), its zk params
 with `oy zk new NAME/zk.params`.
 
-## admin
+### admin
 
-`oy-deploy admin NODE [--dry-run]`: the admin page ([`ops/admin`](../admin)) on that node, reading its Oy
+`oy-deploy admin NODE [--dry-run]`: the admin page ([`ops/admin`](ops/admin)) on that node, reading its Oy
 instead of a legacy hub's `yo-hub.sqlite`. Needs the operator's `/etc/yo/admin.env` on the node (login, session key,
 Cloudflare Access, `YO_ADMIN_TOKEN`; refused without, never written by oy-deploy). It installs:
 
@@ -149,24 +155,24 @@ Back to the legacy hub's database (a rollback to yo-hub): `rm /etc/systemd/syste
 `systemctl daemon-reload`, `systemctl restart yo-admin`, `systemctl stop oy-admin-status`. The page's files work with
 either.
 
-## backup, restore
+### backup, restore
 
 Hourly, per node: a consistent snapshot of the node's databases and photos plus `/etc/yo`, `zstd`, `age` to the
 operator's public key, `rclone` to `[backup] remote`, retention 24 hours hourly then 14 days daily. `add` installs it
 when the config has `[backup]`. A backup restores only into a NEW first node (`oy backup export` + `oy migrate`).
-See [backup/README.md](backup/README.md).
+See [OPERATING.md#backups](#backups).
 
 ```sh
 oy-deploy backup install [NODE ...]  |  backup now NODE  |  backup status  |  backup fetch NODE --to DIR
 oy-deploy restore --backup DIR --ssh root@NEW --id hub-N --zone eu --binary target/release/oy
 ```
 
-## status
+### status
 
 Per node: ping from here, reachable over SSH, hub healthy (HTTP), Raft role, lag, sync progress. Exit status 1
 if any node is unreachable or down. `--json` for scripts, `--watch` for the TUI.
 
-## What the hub must provide
+### What the hub must provide
 
 oy-deploy talks to the running hub as user `yo` with `YO_CONFIG` and `MURMUR_CONFIG` set:
 
@@ -187,7 +193,7 @@ oy-deploy talks to the running hub as user `yo` with `YO_CONFIG` and `MURMUR_CON
 - on this machine: `oy authorize --operator-key - --node-pub KEYID --name NODE --mesh MESH --via HOST:PORT=KEYID
   [--valid 1h] [--pin PIN ...]` and `oy operator-key new|public`
 
-## Try it locally
+### Try it locally
 
 ```sh
 dev/murmur-local.sh start /tmp/yo-murm 3     # three loopback hubs
@@ -195,3 +201,148 @@ dev/murmur-local.sh start /tmp/yo-murm 3     # three loopback hubs
 then a config with `ssh = "local"` nodes (`listen = "127.0.0.1:1800N"`, `etc = "/tmp/yo-murm/hub-N"`,
 `bin = "…/target/debug/oy"`, `run_as = ""`) and `oy-deploy status`. Tests: `uv run --with pytest --with textual
 python -m pytest`.
+
+## Backups
+
+Every node backs itself up every hour, off the server, encrypted to a key only the operator has. A backup restores
+into a **new** first node (a new key, a new mesh) through `oy migrate`: never as the old node, never as a data dir.
+
+### What a backup is
+
+`oy-backup` (this directory; run by `oy-backup.timer`, installed by `oy-deploy backup install` and by `add`):
+
+1. `oy backup snapshot`: `stray.db`, `local.db` and `app.db` copied by SQLite's `VACUUM INTO`, each in one read
+   transaction of its own (SQLite's consistent copy, taken while the node runs; it never blocks a writer), in that order:
+   an envelope or photo cannot name a device or account the copy of `app.db` lacks. Then the photo files the copy
+   names (hard links, so a photo fetched meanwhile stays in the copy). Never `node.key`, never `synchronized.db` (the
+   Raft log, votes and marks), and the copy carries the `restored-from-backup` marker: a node pointed at it refuses to
+   start (exit 78).
+2. That and `/etc/yo` (the hub's keys, credentials, `oy.env`, the apps' files: what a new node needs) in one tar,
+   `zstd`, then `age` to the operator's public key(s). The server can write a backup, never read one.
+3. `rclone` to `REMOTE/<node id>/oy-<node id>-<UTC time>.tar.zst.age`, the size checked on the far side, then
+   retention there: every backup of the last 24 hours, the newest of each day for 14 days, nothing older (this node's
+   directory and backup names only). The last one also stays in `/var/lib/yo/backup/` (encrypted), with `last.json`.
+
+### Setup (once, on the operator's machine)
+
+```sh
+age-keygen -o ~/.config/oy-deploy/backup-key.txt        # the private key: keep it (and a copy offline), never on a node
+age-keygen -y ~/.config/oy-deploy/backup-key.txt > ~/.config/oy-deploy/backup.age.pub
+rclone config --config ~/.config/oy-deploy/rclone.conf   # or: rclone.vultr.conf.example, filled in
+```
+
+In `oy-deploy.toml`:
+
+```toml
+[backup]
+remote = "vultr:BUCKET/oy"                              # rclone remote path; each node writes REMOTE/<node id>/
+recipients = "~/.config/oy-deploy/backup.age.pub"        # sent to the nodes
+rclone_conf = "~/.config/oy-deploy/rclone.conf"          # sent to the nodes (/etc/yo/rclone.conf, root 0600)
+identity = "~/.config/oy-deploy/backup-key.txt"          # never sent: `backup fetch` decrypts with it here
+# keep_hours = 24, keep_days = 14, calendar = "hourly"
+```
+
+#### Vultr Object Storage
+
+[rclone.vultr.conf.example](ops/deploy/backup/rclone.vultr.conf.example) is the remote: S3 (`provider = Other`), the subscription's
+endpoint `https://<location>.vultrobjects.com`, its two keys filled in only in the copy outside the repo. Make the
+bucket once, in the console or from the operator's machine (`no_check_bucket` keeps the nodes, and a plain
+`rclone mkdir`, from creating one), then `remote = "vultr:BUCKET/oy"`:
+
+```sh
+rclone --config ~/.config/oy-deploy/rclone.conf --s3-no-check-bucket=false mkdir vultr:BUCKET   # once
+rclone --config ~/.config/oy-deploy/rclone.conf lsd vultr:                                      # it is there
+```
+
+The round trip against the real remote (its objects deleted at the end):
+`roundtrip.py … TOOLS_BIN vultr:BUCKET/roundtrip-test ~/.config/oy-deploy/rclone.conf`.
+
+The keys a node holds can delete what they wrote (retention needs that). Against a compromised node deleting the
+backups, keep a second copy elsewhere, e.g. now and then `rclone copy vultr:BUCKET/oy OTHER:oy` from the operator's
+machine.
+
+### Commands
+
+```sh
+oy-deploy backup install [NODE ...]    # age, zstd, rclone, the script, the key, the remote, the timer (enabled)
+oy-deploy backup now NODE              # one backup now; prints last.json
+oy-deploy backup status                # each node's last backup and its age; exit 1 if one is older than 2 h
+oy-deploy backup fetch NODE --to DIR   # the latest (or --name FILE), decrypted here: DIR/etc, DIR/snapshot
+oy-deploy restore --backup DIR --ssh root@NEW --id hub-N --zone eu --binary target/release/oy
+```
+
+On a node: `systemctl list-timers oy-backup.timer`, `journalctl -u oy-backup`, `cat /var/lib/yo/backup/last.json`.
+
+### Restore: a new first node, through `oy migrate`
+
+`oy-deploy restore` provisions a bare server as `found` does (base, its own `hub.toml` and `murmur.toml`: a **new**
+id, no seeds), writes the backup's keys and credentials, uploads the snapshot, then on the server:
+
+```sh
+oy backup export /var/lib/yo/restore/snapshot /var/lib/yo/restore/export   # read only: a schema-12 store + blobs/
+MURMUR_CONFIG=/etc/yo/murmur.toml oy migrate --from /var/lib/yo/restore/export/yo-hub.sqlite
+systemctl start oy
+```
+
+**Why `oy migrate` and never the data dir.** A node's data dir is its identity in the mesh (`node.key`, its votes, its
+Raft log, the marks the others remember). Murmur's rule: a restored data dir never comes back as that node; a copy of a
+lone founder cannot even be detected and would run a second mesh beside the first. A backup therefore holds no
+identity at all (no `node.key`, no Raft state, the refusal marker), and the way back is the import every network
+started from: `oy migrate` builds a fresh data dir with a new key as the first node of a new mesh, with every account,
+device, prekey, group, backup record, waiting envelope and photo of the backup (each device's home is the new node).
+Further nodes then join it with `oy-deploy add`. The old nodes, if any still run, are another mesh: stop them and never
+start them again; the apps follow the DNS name to the new node.
+
+What the export takes: every synced table `oy migrate` knows, plus `account_slot_gone` and `grp_change`; the help
+threads, diagnostics and counters (`local.db`); envelopes waiting (of devices still there) with their ids; photos not
+yet fetched by all recipients (fetches left = recipients less fetches done), each checked against Murmur's SHA-256.
+Not taken: what is the node's own (`node_app`, pending stray cleanups, the Raft state).
+
+**Several nodes.** Each node backs itself up. The synced tables are on every node; envelopes and photos are where
+Murmur put them (their home and parity copies). Restore from the node with the newest backup; with several nodes and
+no parity, envelopes waiting on other nodes are not in it (they are mail in transit; the senders' apps keep theirs).
+
+### Tested
+
+`dev/backup/roundtrip.py`: a node under load (two senders, Yos, photos, group Yos) backed up three times while
+writing and once after, by this script with real `age`, `zstd` and `rclone` (a local remote); retention over 20 days
+of earlier backups; decrypt, export, `oy migrate` into a new node; every synced table and every envelope and photo
+(file SHA-256 included) compared with the original as it stopped; the restored node used by Yo main's CLI (waiting
+photos arrive, new Yos and photos both ways, a recovery-key sign-in); a node pointed at a snapshot refuses (exit 78);
+every backup taken under load restores too.
+
+```sh
+cargo build -p oy-hub --bin oy
+python3 -I dev/backup/roundtrip.py /tmp/oy-rt target/debug/oy ../yo-main/target/debug/yo server/murmur.toml \
+  ops/deploy/backup/oy-backup DIR_WITH_AGE_AND_RCLONE
+```
+
+## Go-live rehearsal: Yo's hub into an Oy mesh
+
+`rehearsal.py` runs the move end to end on one machine, with nothing but the binaries:
+
+1. Today's live hub (`yo-hub` of YoAgain/yo `main`, standalone SQLite, schema 11) with keys made by its own tools,
+   filled by Yo `main`'s CLI (`yo`): three accounts, friends, read and waiting Yos, a photo, a group and a group Yo,
+   recovery keys (backups), a reserved name (admin API), an attestation verdict. Then stopped.
+2. `oy migrate --from yo-hub.sqlite` into a new Murmur data dir (the first node).
+3. Row by row, byte for byte: every synced table, every waiting envelope (id, device, bytes, time), every blob file;
+   accounts, names, reserved names and groups are the app `yo`.
+4. Three Oy nodes on the same keys (hub key, server certificate, zk params, OHTTP key; the trust root's public key is
+   the one the apps pin): the imported one and two that join with a join authorization
+   for their own node key, signed by the rehearsal's operator key.
+5. Yo `main`'s CLI, unchanged, against the new nodes, each account on another node: waiting Yos, photo and group Yo
+   arrive; the migrated photo's blob comes byte for byte from both joined nodes; new Yos, a new photo and a group Yo
+   go both ways; a recovery-key sign-in finds its backup; the reserved name is still taken.
+
+```sh
+# Yo main: the live hub and the CLI
+git clone https://github.com/YoAgain/yo yo-main
+(cd yo-main && cargo build -p yo-hub -p yo-cli)
+# Oy wip-split: the server
+git clone -b wip-split https://github.com/chriopter/Oy oy
+(cd oy && cargo build -p oy-hub --bin oy)
+python3 -I oy/dev/golive/rehearsal.py /tmp/golive \
+  yo-main/target/debug/yo-hub yo-main/target/debug/yo oy/target/debug/oy oy/server/murmur.toml
+```
+
+It prints one line per check and a JSON summary; it stops at the first failed check (exit 1).
