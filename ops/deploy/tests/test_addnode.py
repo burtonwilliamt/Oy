@@ -106,6 +106,47 @@ def test_ingress_forwards_ports_to_the_source_admitting_only_this_node():
     assert "0600" in token.script
 
 
+def test_no_rotation_sets_the_marker_before_the_watch_and_never_starts_the_connector():
+    s = network()
+    a = addnode.Add(s, "hub-4", dry_run=True, rotation=False)
+    a.n.ssh, a.n.mesh = "root@192.0.2.4", "100.64.0.4:7400"
+    two = a.stage2()
+    titles = [st.title for st in two]
+    assert "into rotation: health check, then the connector" not in titles
+    off = titles.index("out of rotation (rotate on later)")
+    assert off < titles.index("watch (starts the connector once healthy)")
+    assert steps.ROTATION_OFF in two[off].script and "systemctl stop cloudflared-oy" in two[off].script
+    # the check and the watch both honour the marker: a reboot or a manual start never brings it in
+    assert steps.ROTATION_OFF in steps.ingress_check_script(s, a.n)
+    assert steps.ROTATION_OFF in steps.watch_script(s)
+
+
+def test_the_health_check_takes_out_a_member_cut_off_from_its_leader():
+    import json
+    import subprocess
+    s = network()
+    script = steps.ingress_check_script(s, s.node("hub-4"))
+    line = next(x for x in script.splitlines() if x.startswith("r=$(printf"))
+    program = line.split("python3 -I -c ", 1)[1].rsplit(")", 1)[0]
+    import shlex
+    code = shlex.split(program)[0]
+
+    def verdict(status):
+        return subprocess.run(["python3", "-I", "-c", code], input=json.dumps(status), capture_output=True,
+                              text=True).stdout.strip()
+    assert verdict({"role": "learner", "lag": 0, "leader_heard_ms": 600}) == "ok"
+    assert verdict({"role": "leader", "lag": 0, "leader_heard_ms": 11198652}) == "ok"
+    assert verdict({"role": "learner", "lag": 0, "leader_heard_ms": 142947}).startswith("role learner lag 0 leader heard")
+    assert verdict({"role": "learner", "lag": 0}) != "ok"
+    assert verdict({"role": "learner", "lag": 500, "leader_heard_ms": 10}) != "ok"
+
+
+def test_rotate_on_removes_the_marker_then_checks_then_starts():
+    s = network()
+    on = steps.rotation(s, s.node("hub-4"), True).script
+    assert on.index("rm -f " + steps.ROTATION_OFF) < on.index(steps.CHECK) < on.index("systemctl start cloudflared-oy")
+
+
 def test_no_secret_on_a_command_line():
     a, one, two = add_plan(network())
     for st in one + two:

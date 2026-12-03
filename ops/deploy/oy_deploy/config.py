@@ -184,6 +184,7 @@ class Ingress:
     hostname: str = ""  # a hostname of the tunnel the node serves itself, for the final check (Host header)
     health_path: str = "/.well-known/yo-hub"
     max_lag: int = 100  # a node further behind than this is taken out of the tunnel until it caught up
+    max_leader_silence_ms: int = 15000  # a non-leader that has not heard its leader for this long is out too
     # "token" (the tunnel's connector) or "quick" (a throwaway trycloudflare.com tunnel per node: rehearsals only)
     mode: str = "token"
 
@@ -232,6 +233,8 @@ class Settings:
     binary_sha256: str = ""
     # A command that prints a Tailscale auth key (pre-approved, tagged); else $OY_DEPLOY_TS_AUTHKEY, else a prompt.
     tailscale_auth_key_command: list = field(default_factory=list)
+    # The node's tailnet name is this prefix + its id (a rehearsal's throwaway servers never take a production name).
+    tailscale_hostname_prefix: str = ""
     # The operator's SSH public keys for a new server (cloud-init): this command's lines (default `ssh-add -L`).
     ssh_keys_command: list = field(default_factory=lambda: ["ssh-add", "-L"])
     swap_mb: int = 1024

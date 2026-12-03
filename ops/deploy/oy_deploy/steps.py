@@ -127,11 +127,24 @@ def tailscale(s: Settings, n: Node) -> list[Step]:
     up = f"""if tailscale status >/dev/null 2>&1; then echo "tailscale already up"; cat >/dev/null; exit 0; fi
 f=$(mktemp -p /run); trap 'rm -f "$f"' EXIT
 cat > "$f"
-tailscale up --auth-key="file:$f" --hostname={q(n.id)}{tags}
+tailscale up --auth-key="file:$f" --hostname={q(s.tailscale_hostname_prefix + n.id)}{tags}
+"""
+    # A node of the mesh must not vanish from the tailnet when it is offline for a while (an ephemeral key would do
+    # that), and its key must not expire (a tagged node's does not).
+    check = """tailscale status --self --json | python3 -I -c '
+import json, sys
+s = json.load(sys.stdin)["Self"]
+print("tailnet: %s %s, tags %s, online %s" % (s.get("HostName"), (s.get("TailscaleIPs") or ["?"])[0], s.get("Tags"), s.get("Online")))
+if s.get("Ephemeral"):  # not reported to the node by Tailscale 1.9x: check the admin console once per auth key
+    sys.exit("refused: this node joined the tailnet as EPHEMERAL (the auth key is ephemeral): it would vanish when offline")
+if not s.get("Tags"):
+    print("note: an untagged node: its key expires (Tailscale default 180 days) unless key expiry is disabled")
+'
 """
     return [
         Step("tailscale", "install", n, install),
         Step("tailscale", "up", n, up, stdin=("secret", "tailscale-auth-key")),
+        Step("tailscale", "not ephemeral, tagged", n, check),
     ]
 
 
@@ -810,16 +823,25 @@ case "$r" in {want}) ;; *) echo "refused: {n.id} is $r, not a {n.role}" >&2; exi
 PROXYD = "/usr/lib/systemd/systemd-socket-proxyd"
 WATCH = "oy-ingress-watch"
 CHECK = "/usr/local/sbin/oy-ingress-check"
+# The operator's "out of rotation" (oy-deploy rotate NAME off, add --no-rotation): it wins over health, survives
+# reboots, and only `rotate NAME on` takes it away.
+ROTATION_OFF = "/etc/oy-deploy/rotation-off"
 
 
 def ingress_check_script(s: Settings, n: Node) -> str:
     """Exit 0 while this node may take tunnel traffic: its hub answers and is a member no further behind than
     max_lag. The connector's ExecStartPre and the watch timer run it."""
     ig = s.ingress
+    # A member cut off from its leader still says lag 0 (it does not know what it misses) while its writes and synced
+    # reads fail: it is out until it hears the leader again (leader_heard_ms; a heartbeat comes every second or less).
     health = json_field('"ok" if s.get("role") in ("leader", "follower", "learner") and int(s.get("lag") or 0) <= '
-                        + str(int(ig.max_lag)) + ' else "role %s lag %s" % (s.get("role"), s.get("lag"))')
+                        + str(int(ig.max_lag)) + ' and (s.get("role") == "leader" or int(s.get("leader_heard_ms") '
+                        + 'if s.get("leader_heard_ms") is not None else 10**9) <= ' + str(int(ig.max_leader_silence_ms))
+                        + ') else "role %s lag %s leader heard %s ms ago" % (s.get("role"), s.get("lag"), '
+                        + 's.get("leader_heard_ms"))')
     return f"""#!/bin/bash
 # Written by oy-deploy: may this node take traffic from the tunnel? (exit 0: yes)
+if [ -e {ROTATION_OFF} ]; then echo "out of rotation by the operator (oy-deploy rotate {n.id} on)"; exit 1; fi
 curl --noproxy '*' -fsS -o /dev/null --max-time 3 http://{n.listen}{ig.health_path} || {{ echo "hub does not answer"; exit 1; }}
 s=$(timeout 10 {mesh_cmd(n, "status", "--json")} 2>/dev/null) || {{ echo "no status"; exit 1; }}
 r=$(printf '%s' "$s" | {health}) || exit 1
@@ -832,6 +854,10 @@ def watch_script(s: Settings) -> str:
     unit_ = s.ingress.unit
     return f"""#!/bin/bash
 f=/run/{WATCH}.fails
+if [ -e {ROTATION_OFF} ]; then
+  systemctl is-active --quiet {unit_} && {{ echo "out of rotation by the operator: stopping {unit_}"; systemctl stop {unit_}; }}
+  exit 0
+fi
 if why=$({CHECK}); then
   rm -f "$f"
   systemctl is-active --quiet {unit_} || {{ echo "healthy: starting {unit_}"; systemctl start --no-block {unit_}; }}
@@ -929,7 +955,7 @@ PrivateTmp=yes
     return sock, svc
 
 
-def ingress_plan(s: Settings, n: Node, to: Node | None) -> list[Step]:
+def ingress_plan(s: Settings, n: Node, to: Node | None, rotate: bool = True) -> list[Step]:
     """The connector and what it needs: the ports this node does not serve itself passed to `to` (which admits this
     node's mesh address for them), cloudflared, its token (quick mode: none), the health check, the connector unit and
     the watch timer that starts it once the node is healthy (and stops it when it is not)."""
@@ -973,6 +999,8 @@ systemctl is-active {name}.socket
                             f"echo \"127.0.0.1:{port} -> {to.id}: HTTP $code\"\n"
                             f"[ \"$code\" != 000 ] || {{ echo 'refused: {to.id} does not answer on {port} for {n.id}' >&2; exit 1; }}\n",
                             stdin=("text", svc)))
+    if not rotate:  # the marker before the watch exists: it never starts the connector meanwhile
+        out.append(rotation(s, n, False))
     out.append(Step("ingress", "cloudflared", n, """if ! command -v cloudflared >/dev/null; then
   export DEBIAN_FRONTEND=noninteractive
   install -d -m 0755 /usr/share/keyrings
@@ -1014,19 +1042,35 @@ EOF
 systemctl daemon-reload
 systemctl enable -q --now {WATCH}.timer
 """, stdin=("text", watch_script(s))),
-        Step("ingress", "into rotation: health check, then the connector", n, f"""{CHECK}
-systemctl start {ig.unit}
+    ]
+    if rotate:
+        out.append(rotation(s, n, True))
+    return out
+
+
+def rotation(s: Settings, n: Node, on: bool) -> Step:
+    """Into the tunnel's rotation (the marker gone, the health check passed, the connector up with a connection to
+    Cloudflare), or out of it (the marker set, the connector stopped: cloudflared's grace period lets requests under
+    way finish)."""
+    unit_ = s.ingress.unit
+    if not on:
+        return Step("ingress", "out of rotation (rotate on later)", n, f"""install -d -m 0755 {q(ROTATION_OFF.rsplit('/', 1)[0])}
+date -u +%FT%TZ > {ROTATION_OFF}
+systemctl stop {unit_} 2>/dev/null || true
+echo "{unit_}: $(systemctl is-active {unit_}); out of rotation since $(cat {ROTATION_OFF})"
+""")
+    return Step("ingress", "into rotation: health check, then the connector", n, f"""rm -f {ROTATION_OFF}
+{CHECK}
+systemctl start {unit_}
 for i in $(seq 60); do
   r=$(curl -fsS --max-time 2 http://127.0.0.1:20241/ready 2>/dev/null || true)
   case "$r" in *'"readyConnections":'[1-9]*) echo "connector ready: $r"; exit 0 ;; esac
   sleep 1
 done
-journalctl -u {ig.unit} -n 20 --no-pager >&2
+journalctl -u {unit_} -n 20 --no-pager >&2
 echo "refused: the connector has no connection to Cloudflare after 60 s" >&2
 exit 1
-"""),
-    ]
-    return out
+""")
 
 
 def final_check(s: Settings, n: Node) -> Step:
@@ -1042,6 +1086,8 @@ printf '%s' "$s" | {SUMMARY}
                      f"{host}http://{n.listen}{ig.health_path})\"\n")
         for port in ig.forward:
             lines.append(f"echo \"127.0.0.1:{port} (forwarded): HTTP $(curl --noproxy '*' -s -o /dev/null -w '%{{http_code}}' --max-time 5 http://127.0.0.1:{port}/ || true)\"\n")
+        lines.append(f"if [ -e {ROTATION_OFF} ]; then echo \"rotation: OFF since $(cat {ROTATION_OFF}) (oy-deploy rotate {n.id} on)\"; "
+                     f"else echo \"rotation: on\"; fi\n")
         lines.append(f"echo \"{ig.unit}: $(systemctl is-active {ig.unit}), $(curl -fsS --max-time 2 http://127.0.0.1:20241/ready || echo not ready)\"\n")
         if ig.mode == "quick":
             lines.append(f"journalctl -u {ig.unit} --no-pager | grep -o 'https://[a-z0-9-]*\\.trycloudflare\\.com' | tail -1\n")

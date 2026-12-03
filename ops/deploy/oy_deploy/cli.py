@@ -85,7 +85,7 @@ def cmd_add_node(s: config.Settings, a) -> int:
     from . import addnode
     if a.binary:
         s.binary = a.binary
-    add = addnode.Add(s, a.name, source=a.source, dry_run=a.dry_run, timeout=a.timeout)
+    add = addnode.Add(s, a.name, source=a.source, dry_run=a.dry_run, timeout=a.timeout, rotation=not a.no_rotation)
     print(f"oy-deploy add {a.name}:")
     if not a.dry_run:
         confirm(add.summary(), "Go?", a.yes)
@@ -107,6 +107,16 @@ def cmd_remove(s: config.Settings, a) -> int:
                  "its server is kept (stopped hub)"], f"Remove {n.id}?", a.yes)
     addnode.removal(s, a.name, a.source, a.dry_run, a.timeout, delete_server=not a.keep_server)
     print(f"{n.id} removed. Take its [[node]] out of the network config.")
+    return 0
+
+
+def cmd_rotate(s: config.Settings, a) -> int:
+    from . import addnode
+    on = a.state == "on"
+    if not a.dry_run and not on:
+        confirm([f"{a.name}'s tunnel connector stops (requests under way finish); clients go to the other connectors"],
+                f"Take {a.name} out of rotation?", a.yes)
+    addnode.rotate(s, a.name, on, a.dry_run, a.timeout)
     return 0
 
 
@@ -424,6 +434,8 @@ def parser() -> argparse.ArgumentParser:
     add.add_argument("name", nargs="?", help="the node's id in the network config ([[node]]): create or adopt its "
                                             "server, upgrade, tailnet, join, backups, ingress, final check")
     add.add_argument("--yes", action="store_true", help="no confirmation")
+    add.add_argument("--no-rotation", action="store_true",
+                     help="ingress set up but the connector kept out of rotation (until `rotate NAME on`)")
     add.add_argument("--from", dest="source", help="an existing node: its id or SSH login from the config")
     add.add_argument("--ssh", help="SSH login of the new server, e.g. root@192.0.2.10")
     add.add_argument("--id", help="node id of the new server, hub-0 to hub-1023")
@@ -437,6 +449,12 @@ def parser() -> argparse.ArgumentParser:
     rm.add_argument("--keep-server", action="store_true", help="do not delete the server at the provider")
     rm.add_argument("--yes", action="store_true", help="no confirmation")
     common(rm)
+
+    ro = sub.add_parser("rotate", help="a node's tunnel connector into (after its health check) or out of rotation")
+    ro.add_argument("name", help="the node's id")
+    ro.add_argument("state", choices=["on", "off"])
+    ro.add_argument("--yes", action="store_true", help="no confirmation")
+    common(ro)
 
     fo = sub.add_parser("found", help="the first node of a new network, keys and settings from a legacy Yo hub")
     fo.add_argument("--legacy", help="SSH login of the legacy hub (read only: keys from its /etc/yo)")
@@ -494,7 +512,7 @@ def main(argv: list[str] | None = None) -> int:
     a = parser().parse_args(argv)
     s = config.load(a.config)
     try:
-        return {"add": cmd_add, "remove": cmd_remove, "found": cmd_found, "update": cmd_update, "apps": cmd_apps,
+        return {"add": cmd_add, "remove": cmd_remove, "rotate": cmd_rotate, "found": cmd_found, "update": cmd_update, "apps": cmd_apps,
                 "admin": cmd_admin, "backup": cmd_backup, "restore": cmd_restore, "status": cmd_status}[a.command](s, a)
     except run.Failed as e:
         print(f"oy-deploy: failed: {e}", file=sys.stderr)

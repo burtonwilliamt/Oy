@@ -70,8 +70,9 @@ class Add:
     """The add of one node; `log` and `observer` are the CLI's printer or the TUI's."""
 
     def __init__(self, s: config.Settings, name: str, source: str | None = None, binary: str | None = None,
-                 dry_run: bool = False, timeout: float = 3600, observer=None, log=print):
+                 dry_run: bool = False, timeout: float = 3600, observer=None, log=print, rotation: bool = True):
         self.s, self.dry_run, self.timeout, self.log = s, dry_run, timeout, log
+        self.rotation = rotation
         self.n = s.node(name)
         if not self.n.provider and self.n.ssh in ("", "auto"):
             raise SystemExit(f"oy-deploy add: {name}: neither a provider's server nor an SSH login")
@@ -93,7 +94,8 @@ class Add:
         if n.ingress and s.ingress:
             ig = s.ingress
             out.append(f"ingress: {ig.mode} tunnel connector ({ig.unit}) after the health check"
-                       + (f"; ports {', '.join(map(str, ig.forward))} passed to {ig.forward_to}" if ig.forward else ""))
+                       + (f"; ports {', '.join(map(str, ig.forward))} passed to {ig.forward_to}" if ig.forward else "")
+                       + ("" if self.rotation else "; OUT of rotation until `rotate " + n.id + " on`"))
         return out
 
     # --- 1. preflight: everything from the operator's side before anything is created ---
@@ -182,7 +184,7 @@ class Add:
         plan += steps.backup_plan(s, n) if s.backup else []
         if n.ingress and s.ingress:
             to = s.node(s.ingress.forward_to) if s.ingress.forward_to else None
-            plan += steps.ingress_plan(s, n, to)
+            plan += steps.ingress_plan(s, n, to, rotate=self.rotation)
         plan.append(steps.final_check(s, n))
         return steps.copies_no_data_dir(plan, n)
 
@@ -222,6 +224,17 @@ def removal(s: config.Settings, name: str, source: str | None, dry_run: bool, ti
     if delete_server and n.provider:
         api = provider.Vultr(s.providers[n.provider], log=log, dry_run=dry_run)
         log(f"{api.label(n.id)}: " + ("deleted" if api.delete(n.id) else "no such server"))
+
+
+def rotate(s: config.Settings, name: str, on: bool, dry_run: bool, timeout: float, log=print, observer=None) -> None:
+    """A node's tunnel connector into rotation (after its health check) or out of it (the operator's marker)."""
+    n = s.node(name)
+    if not (n.ingress and s.ingress):
+        raise SystemExit(f"oy-deploy rotate: {name} has no ingress")
+    if n.provider and n.ssh in ("", "auto"):
+        resolve(s)
+    run.Runner(dry_run=dry_run, timeout=timeout, observer=observer, out=log).run(
+        [steps.rotation(s, n, on), steps.final_check(s, n)])
 
 
 def resolve(s: config.Settings) -> None:
