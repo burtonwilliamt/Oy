@@ -16,6 +16,8 @@
 #   import  HOST                                 snapshot (backup API) + checks + oy migrate into the state directory
 #   start   HOST                                 Oy's socket and service; waits until it leads and answers
 #   back    HOST                                 rollback: Oy off, the legacy units on again
+#   reset   HOST                                 after a rollback, before another attempt: the attempt's mesh gone
+#                                                (Murmur: a data dir or node key is never reused); Oy must be off
 #   status  HOST                                 what runs, `oy status --json`, the port
 #
 # INSTANCE=live (default) or dev: the legacy hub it takes over and the names of Oy's files:
@@ -25,6 +27,9 @@
 # `oy operator-key public`; required at prep, else no node can ever join). The first node's ML-DSA-87 node key is made
 # by `oy migrate` in the state directory and never leaves the server; the operator key is never on a server.
 # DROP_BLOBS=1 (import): photos not fetched yet are given up, the freeze is shorter.
+# EXTRA_ENV (prep): settings Oy has beyond the legacy environment file, space-separated NAME=VALUE (no spaces in a
+# value), e.g. "YO_NAME_ATTEST=on YO_NAME_MIN_ATTESTED=4 YO_NAME_MIN_UNATTESTED=8": appended to oy.env and kept in
+# oy.env.extra, which `check` takes into account. No secrets here (they are on the command line).
 set -euo pipefail
 step=${1:?usage: inplace.sh prep|check|backup|stop|import|start|back|status HOST ...} host=${2:?HOST}
 shift 2
@@ -62,7 +67,8 @@ print(json.dumps(p))' "$OPERATOR_KEYS")
     ssh_ "$host" "cat > $BIN.new && chmod 0755 $BIN.new && mv -f $BIN.new $BIN" <"$bin"
     # The mesh's tables, from the checkout this script is in (the binary's own commit).
     sed -n '/^\[tables\./,$p' "$here/../../server/murmur.toml" | ssh_ "$host" "cat > /root/$OY-tables.toml"
-    ssh_ "$host" "$vars FILES='$FILES' ID='$id' ZONE='$zone' LISTEN_='$listen' MESH='$MESH' PINS='$pins' bash -s" <<'EOF'
+    for kv in ${EXTRA_ENV:-}; do [[ $kv =~ ^YO_[A-Z0-9_]+=[^\'\"]*$ ]] || { echo "EXTRA_ENV: $kv: NAME=VALUE" >&2; exit 2; }; done
+    ssh_ "$host" "$vars FILES='$FILES' ID='$id' ZONE='$zone' LISTEN_='$listen' MESH='$MESH' PINS='$pins' EXTRA_ENV='${EXTRA_ENV:-}' bash -s" <<'EOF'
 set -euo pipefail
 [ -f /etc/yo/$LENV ] || { echo "refused: /etc/yo/$LENV missing (is this the legacy $LEGACY server?)" >&2; exit 1; }
 [ ! -e $STATE/murmur ] || { echo "refused: $STATE/murmur exists (a mesh of an earlier attempt: remove it with its .last-run)" >&2; exit 1; }
@@ -81,7 +87,10 @@ LoadCredential=$name:$ETC/$name"
   [ -z "$var" ] || envs="$envs $var=%d/$name"
 done
 # The legacy environment, every line, its credential paths this unit's ($LENV itself unchanged).
-sed "$ENVSED" /etc/yo/$LENV > oy.env.new
+# Then what Oy has beyond it (EXTRA_ENV), one per line, kept apart for `check`.
+printf '%s\n' $EXTRA_ENV | grep . > oy.env.extra.new || true
+chmod 0600 oy.env.extra.new && mv oy.env.extra.new oy.env.extra
+{ sed "$ENVSED" /etc/yo/$LENV; cat oy.env.extra; } > oy.env.new
 chmod 0600 oy.env.new && mv oy.env.new oy.env
 cat > hub.toml.new <<TOML
 # Oy in place of $LEGACY (inplace.sh). Push, attestation and the rest from oy.env (the legacy YO_* configuration).
@@ -182,9 +191,9 @@ for f in $FILES; do
   if [ "$a" = "$b" ]; then r=equal; [ "$a" = absent ] && r="absent on both"; else r=DIFFERENT; bad=1; fi
   printf '  file %-24s %s\n' "$name" "$r"
 done
-a=$(sed "$ENVSED" /etc/yo/$LENV | sha256sum | cut -c1-64)
+a=$( { sed "$ENVSED" /etc/yo/$LENV; cat $ETC/oy.env.extra 2>/dev/null; } | sha256sum | cut -c1-64)
 b=$(sha256sum < $ETC/oy.env | cut -c1-64)
-[ "$a" = "$b" ] && echo "  file oy.env                   equal ($LENV, credential paths $OY's)" || { echo "  file oy.env DIFFERENT"; bad=1; }
+[ "$a" = "$b" ] && echo "  file oy.env                   equal ($LENV, credential paths $OY's, + $(grep -c . $ETC/oy.env.extra 2>/dev/null || echo 0) of oy.env.extra: $(cut -d= -f1 $ETC/oy.env.extra 2>/dev/null | tr '\n' ' '))" || { echo "  file oy.env DIFFERENT"; bad=1; }
 # Every credential path oy.env names is one this unit loads.
 loaded=$(systemctl show -p LoadCredential --value $OY.service | tr ' ' '\n' | cut -d: -f1)
 for c in $(grep -o "/run/credentials/[^/]*/[^\" ]*" $ETC/oy.env | sort -u); do
@@ -271,6 +280,11 @@ back)
       for i in \$(seq 60); do curl -fsS -o /dev/null http://127.0.0.1:$PORT/.well-known/yo-hub && { echo '$LEGACY answers on :$PORT'; exit 0; }; sleep 0.5; done
       journalctl -u $LEGACY -n 20 --no-pager; exit 1"
     echo "back: $(t "$s") s" ;;
+reset)
+    ssh_ "$host" "set -e
+      if systemctl is-active -q $OY.service $OY.socket; then echo 'refused: $OY runs (inplace.sh back first)' >&2; exit 1; fi
+      rm -rf $STATE/murmur $STATE/murmur.last-run $STATE/import $STATE/blobs
+      echo '$OY: the attempt's mesh is gone ($STATE/murmur, .last-run, import); next: stop, import, start'" ;;
 status)
     ssh_ "$host" "echo \"$LEGACY: \$(systemctl is-active $LEGACY.service) \$(systemctl is-enabled $LEGACY.service 2>&1); $OY: \$(systemctl is-active $OY.service) \$(systemctl is-enabled $OY.service 2>&1)\"
       runuser -u $USER_ -- env YO_CONFIG=$ETC/hub.toml $BIN status --json 2>/dev/null || echo '(no oy status)'
