@@ -262,9 +262,9 @@ def has_table(db, table: str) -> bool:
 
 # --- An Oy node (a Murmur data dir) -----------------------------------------------------------------------------------
 # Oy keeps its tables in Murmur's data dir, in three SQLite files (Murmur's `attached`, under the same names): the
-# mesh's synced tables (app.db: accounts, devices, names, backups, groups, attestation), the stray ones this node holds
-# a copy of (stray.db: waiting envelopes, photos, reports; ids as hex text) and its own local ones (local.db: counts,
-# support threads, diagnostics, this node's device activity). Read only, as the hub's own user (yo-admin-users's
+# mesh's synced tables (app.db: accounts, devices, names, backups, groups, attestation, help threads), the stray
+# ones this node holds a copy of (stray.db: waiting envelopes, photos, reports; ids as hex text) and its own local ones
+# (local.db: counts, diagnostics, this node's device activity). Read only, as the hub's own user (yo-admin-users's
 # drop-in from oy-deploy): a -shm the reader may create stays the hub's. Temporary views give the legacy names the
 # queries above use, the same way Oy itself reads (server/src/db.rs, Db::configured).
 MURMUR_FILES = (("synchronized", "app.db"), ("stray", "stray.db"), ("local", "local.db"))

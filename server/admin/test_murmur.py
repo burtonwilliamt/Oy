@@ -32,6 +32,8 @@ def oy_node(path):
                     [(b"\x0a" * 16, a, b"da", 1000, 3600000, "ios/202612010000"),
                      (b"\x0b" * 16, b, b"db", 2000, 3600000, "cli/1")])
     app.execute("INSERT INTO name_reserved(skeleton, spelling, created_at) VALUES('boss', 'Boss', 5)")
+    # Help threads are synced (every node has them).
+    app.execute("INSERT INTO support(install, from_team, text, created_at) VALUES(?, 0, 'help', 50)", (b"\x05" * 16,))
     app.commit()
     app.close()
     stray = sqlite3.connect(os.path.join(path, "stray.db"))
@@ -49,7 +51,6 @@ def oy_node(path):
     local.executescript("\n".join(line for line in open(os.path.join(SRC, "local.sql"))
                                   if not line.startswith("CREATE INDEX IF NOT EXISTS stray.")))
     local.execute("INSERT INTO local.device_activity VALUES(?, 7200000, 'ios/202612020000', '1.0', NULL)", (b"\x0a" * 16,))
-    local.execute("INSERT INTO local.support(install, from_team, text, created_at) VALUES(?, 0, 'help', 50)", (b"\x05" * 16,))
     local.commit()
     local.close()
 
