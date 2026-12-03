@@ -111,18 +111,38 @@ class Node:
 @dataclass
 class Backup:
     """[backup]: where each node's hourly backup goes (OPERATING.md, Backups). Nothing secret in here: the remote's
-    credentials are in `rclone_conf` (a local file, sent over SSH stdin), the private age key never leaves the operator."""
-    remote: str  # an rclone remote path; each node writes REMOTE/<node id>/
+    credentials are in `rclone_conf` (a local file, sent over SSH stdin), the private age key never leaves the operator.
+
+    remote = "local": each node keeps its newest `keep_server` backups in <data>/backup/out, and `oy-deploy backup pull`
+    (hourly, a systemd --user timer here) copies them to `local_dir`/<node id>/, checks that each decrypts, and keeps
+    `keep_hours` hourly then `keep_days` daily there. No credentials on the nodes."""
+    remote: str  # "local", or an rclone remote path (each node writes REMOTE/<node id>/)
     recipients: str  # local file: the age public key(s) the backups are encrypted to
-    identity: str = ""  # local file: the operator's age private key (for `backup fetch` only, never sent anywhere)
+    identity: str = ""  # local file: the operator's age private key (fetch, pull: never sent anywhere)
     rclone_conf: str = ""  # local file: rclone's config with the remote's credentials (/etc/yo/rclone.conf, 0600)
     keep_hours: int = 24
     keep_days: int = 14
-    calendar: str = "hourly"  # the timer's OnCalendar
+    calendar: str = "hourly"  # the nodes' timer's OnCalendar
+    local_dir: str = "~/oy-backups"  # remote = "local": the pulled copies, one directory per node id
+    keep_server: int = 2  # remote = "local": backups each node keeps for the pull
+    min_free_gb: int = 20  # remote = "local": a pull stops before the local disk has less free than this
 
-    def env(self) -> str:
-        return (f"# Written by oy-deploy ([backup]).\nOY_BACKUP_REMOTE={shell_value(self.remote)}\n"
-                f"OY_BACKUP_KEEP_HOURS={int(self.keep_hours)}\nOY_BACKUP_KEEP_DAYS={int(self.keep_days)}\n")
+    @property
+    def local(self) -> bool:
+        return self.remote == "local"
+
+    def out(self, n: Node) -> str:
+        """remote = "local": where the node keeps its backups for the pull."""
+        return f"{n.data}/backup/out"
+
+    def pulled(self, n: Node) -> Path:
+        return Path(self.local_dir).expanduser() / n.id
+
+    def env(self, n: Node) -> str:
+        remote = f"local:{self.out(n)}" if self.local else self.remote
+        extra = f"OY_BACKUP_KEEP_LOCAL={int(self.keep_server)}\n" if self.local else ""
+        return (f"# Written by oy-deploy ([backup]).\nOY_BACKUP_REMOTE={shell_value(remote)}\n"
+                f"OY_BACKUP_KEEP_HOURS={int(self.keep_hours)}\nOY_BACKUP_KEEP_DAYS={int(self.keep_days)}\n{extra}")
 
 
 def shell_value(v: str) -> str:
@@ -332,7 +352,7 @@ BACKUP_UNIT = "oy-backup"
 def backup_units(n: Node, b: Backup) -> tuple[str, str]:
     """NAME-backup.service (one backup, as root: the snapshot itself runs as the hub's user) and its timer."""
     service = f"""[Unit]
-Description=Oy backup: snapshot, encrypt, upload (oy-deploy)
+Description=Oy backup: snapshot, encrypt, keep or upload (oy-deploy)
 After=network-online.target {n.service}.service
 Wants=network-online.target
 ConditionPathExists={n.etc}/backup.env

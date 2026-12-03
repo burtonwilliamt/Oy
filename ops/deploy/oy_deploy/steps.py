@@ -21,14 +21,14 @@ from .config import (
     LEGACY_KEYS,
     LEGACY_UNIT,
     SERVICE_UNIT,
+    App,
+    Node,
+    Settings,
     backup_units,
     hub_toml,
     murmur_toml,
     trust,
     unit,
-    App,
-    Node,
-    Settings,
 )
 
 SERVICE = "oy"
@@ -375,20 +375,24 @@ def backup_plan(s: Settings, n: Node) -> list[Step]:
         raise SystemExit("oy-deploy backup: no [backup] in the config")
     service, timer = backup_units(n, b)
     bin_dir = n.bin.rsplit("/", 1)[0]
+    tools = "age zstd" if b.local else "age zstd rclone"
     plan = [
-        Step("backup", "packages: age, zstd, rclone", n,
-             "export DEBIAN_FRONTEND=noninteractive\ncommand -v age >/dev/null && command -v zstd >/dev/null && "
-             "command -v rclone >/dev/null || { apt-get update -q; apt-get install -yq age zstd rclone; }\n"),
+        Step("backup", f"packages: {tools.replace(' ', ', ')}", n,
+             "export DEBIAN_FRONTEND=noninteractive\n"
+             + " && ".join(f"command -v {t} >/dev/null" for t in tools.split())
+             + f" || {{ apt-get update -q; apt-get install -yq {tools}; }}\n"),
         Step("backup", "oy-backup script", n, f"install -D -m 0755 -o root -g root /dev/stdin {q(bin_dir + '/oy-backup')}\n",
              stdin=("file", str(BACKUP_SCRIPT))),
         Step("backup", "the operator's public key", n, put(f"{n.etc}/backup.age-recipients", "0644", "root"),
              stdin=("file", str(Path(b.recipients).expanduser()))),
     ]
-    if b.rclone_conf:
+    if b.local:  # kept on the node for the pull: no remote, no credentials on the node
+        plan.append(Step("backup", "no remote credentials on the node", n, f"rm -f {q(n.etc + '/rclone.conf')}\n"))
+    elif b.rclone_conf:
         plan.append(Step("backup", "the remote's credentials (rclone.conf)", n, put(f"{n.etc}/rclone.conf", "0600", "root"),
                          stdin=("file", str(Path(b.rclone_conf).expanduser()))))
     plan += [
-        Step("backup", "backup.env", n, put(f"{n.etc}/backup.env", "0600", "root"), stdin=("text", b.env())),
+        Step("backup", "backup.env", n, put(f"{n.etc}/backup.env", "0600", "root"), stdin=("text", b.env(n))),
         Step("backup", f"{n.service}-backup.service", n, put(f"/etc/systemd/system/{n.service}-backup.service", "0644", "root"),
              stdin=("text", service)),
         Step("backup", f"{n.service}-backup.timer, enabled", n,
@@ -402,6 +406,11 @@ def backup_now(n: Node) -> list[Step]:
     """One backup now, waited for; prints what it uploaded."""
     return [Step("backup", "a backup now", n,
                  f"systemctl start {n.service}-backup.service\ncat {q(n.data + '/backup/last.json')}\n")]
+
+
+def backup_list_script(n: Node, out: str) -> str:
+    """The node's backups kept for the pull: one line each, `SIZE NAME`, oldest first (nothing when there are none)."""
+    return f"find {q(out)} -maxdepth 1 -name 'oy-*.tar.zst.age' -printf '%s %f\\n' 2>/dev/null | sort -k2 || true\n"
 
 
 def backup_status_script(n: Node) -> str:

@@ -6,17 +6,22 @@
 #      runs) and the photo files they name; never node.key or the Raft state.
 #   2. that and /etc/yo (the keys, settings and credentials a new node needs) into one tar, zstd, then age to the
 #      operator's public key(s): the server can write a backup, never read one.
-#   3. rclone to $OY_BACKUP_REMOTE/<node id>/, then retention there: every backup of the last OY_BACKUP_KEEP_HOURS
-#      hours, the last of each day for OY_BACKUP_KEEP_DAYS days, nothing older. This node's directory only.
+#   3. either kept on the node for the operator to pull (OY_BACKUP_REMOTE=local:DIR: the newest OY_BACKUP_KEEP_LOCAL,
+#      default 2; `oy-deploy backup pull` copies, checks and keeps them on the operator's machine), or rclone to
+#      $OY_BACKUP_REMOTE/<node id>/, then retention there: every backup of the last OY_BACKUP_KEEP_HOURS hours, the last
+#      of each day for OY_BACKUP_KEEP_DAYS days, nothing older. This node's directory only.
+# Before anything, the free space beside the spool is checked against the last backup's size (OY_BACKUP_MIN_FREE_MB
+# on top, default 2048): a full disk would stop the node, a missed backup does not.
 #
 # Settings: $OY_ETC/backup.env (root, 0600; oy-deploy writes it beside the node's hub.toml), or the environment:
-#   OY_BACKUP_REMOTE      required: an rclone remote path, e.g. "storagebox:oy" or ":s3,provider=AWS,env_auth:bucket/oy"
+#   OY_BACKUP_REMOTE      required: "local:/var/lib/oy/backup/out" (kept here, pulled by the operator) or an rclone
+#                         remote path, e.g. "storagebox:oy"
 #   OY_BACKUP_RECIPIENTS  file of age public keys (default /etc/yo/backup.age-recipients)
 #   RCLONE_CONFIG         rclone's config with the remote's credentials (default /etc/yo/rclone.conf if present)
 #   OY_BACKUP_KEEP_HOURS  24;  OY_BACKUP_KEEP_DAYS  14
 #   OY_BACKUP_SPOOL       work directory on the data dir's file system (default /var/lib/yo/backup)
 #   OY_BIN, OY_ETC, OY_USER   /opt/yo/oy, /etc/yo, yo
-# Exit 0 only once the backup is uploaded and checked; `last.json` in the spool says what and when.
+# Exit 0 only once the backup is in place (uploaded and checked, or in the local directory); `last.json` in the spool says what and when.
 set -euo pipefail
 umask 077
 
@@ -31,10 +36,19 @@ SPOOL=${OY_BACKUP_SPOOL:-/var/lib/yo/backup}
 RECIPIENTS=${OY_BACKUP_RECIPIENTS:-$OY_ETC/backup.age-recipients}
 KEEP_HOURS=${OY_BACKUP_KEEP_HOURS:-24}
 KEEP_DAYS=${OY_BACKUP_KEEP_DAYS:-14}
-: "${OY_BACKUP_REMOTE:?OY_BACKUP_REMOTE: where the backups go (an rclone remote path), in $ENV_FILE}"
-if [ -z "${RCLONE_CONFIG:-}" ] && [ -f "$OY_ETC/rclone.conf" ]; then export RCLONE_CONFIG=$OY_ETC/rclone.conf; fi
+: "${OY_BACKUP_REMOTE:?OY_BACKUP_REMOTE: where the backups go (local:DIR or an rclone remote path), in $ENV_FILE}"
+KEEP_LOCAL=${OY_BACKUP_KEEP_LOCAL:-2}
+MIN_FREE_MB=${OY_BACKUP_MIN_FREE_MB:-2048}
+OUT=
+tools="age zstd tar"
+case "$OY_BACKUP_REMOTE" in
+  local:/*) OUT=${OY_BACKUP_REMOTE#local:}; OUT=${OUT%/} ;;
+  local:*) echo "oy-backup: $OY_BACKUP_REMOTE: local: takes an absolute directory" >&2; exit 1 ;;
+  *) tools="$tools rclone"
+     if [ -z "${RCLONE_CONFIG:-}" ] && [ -f "$OY_ETC/rclone.conf" ]; then export RCLONE_CONFIG=$OY_ETC/rclone.conf; fi ;;
+esac
 [ -s "$RECIPIENTS" ] || { echo "oy-backup: $RECIPIENTS: no age public key; a backup is never written unencrypted" >&2; exit 1; }
-for tool in age zstd rclone tar; do
+for tool in $tools; do
   command -v "$tool" >/dev/null || { echo "oy-backup: $tool: not installed" >&2; exit 1; }
 done
 
@@ -53,6 +67,11 @@ name="oy-$node-$stamp.tar.zst.age"
 remote="${OY_BACKUP_REMOTE%/}/$node"
 
 install -d -m 0750 ${OY_USER:+-o "$OY_USER"} "$SPOOL"
+# Room for the snapshot and the archive: the last backup's size twice (databases and archive), plus the margin.
+last_bytes=$( { sed -n 's/.*"bytes":\([0-9]*\).*/\1/p' "$SPOOL/last.json" 2>/dev/null || true; } | head -1)
+need=$(( ${last_bytes:-0} * 2 / 1048576 + MIN_FREE_MB ))
+free=$(( $(df -B1 --output=avail "$SPOOL" | tail -1) / 1048576 ))
+[ "$free" -ge "$need" ] || { echo "oy-backup: $SPOOL: ${free} MiB free, ${need} MiB needed; no backup" >&2; exit 1; }
 work="$SPOOL/work"
 rm -rf "$work"
 install -d -m 0700 ${OY_USER:+-o "$OY_USER"} "$work"
@@ -66,6 +85,20 @@ tar -C "$work" -cf - snapshot etc \
   | zstd -q -T0 -6 \
   | age -R "$RECIPIENTS" -o "$work/$name"
 size=$(stat -c %s "$work/$name")
+
+if [ -n "$OUT" ]; then
+  install -d -m 0700 "$OUT"
+  # The newest KEEP_LOCAL stay, this one among them: the older ones go before it is moved in (less room needed).
+  find "$OUT" -maxdepth 1 -name "oy-$node-*.tar.zst.age" -printf '%f\n' | sort -r | tail -n +"$KEEP_LOCAL" \
+    | while read -r f; do rm -f "$OUT/$f" && echo "oy-backup: deleted $f (keeps the newest $KEEP_LOCAL)"; done
+  mv "$work/$name" "$OUT/$name"
+  rm -f "$SPOOL"/oy-*.tar.zst.age  # the spool's copy of the rclone way, if any
+  printf '{"name":"%s","remote":"%s","bytes":%s,"at":"%s","snapshot":%s}\n' \
+    "$name" "local:$OUT" "$size" "$stamp" "$(cat "$work/summary.json")" > "$SPOOL/last.json.new"
+  mv "$SPOOL/last.json.new" "$SPOOL/last.json"
+  cat "$SPOOL/last.json"
+  exit 0
+fi
 
 rclone copyto --retries 5 --low-level-retries 10 "$work/$name" "$remote/$name"
 # The upload is checked by size on the far side before anything there is deleted.

@@ -1,0 +1,12 @@
+# ~/.config/systemd/user/oy-backup-pull.timer: half past every hour (the nodes back up on the hour); Persistent: a run
+# missed while the machine slept happens when it wakes.
+[Unit]
+Description=Pull the Oy backups hourly
+
+[Timer]
+OnCalendar=*-*-* *:30:00
+RandomizedDelaySec=120
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,16 @@
+# ~/.config/systemd/user/oy-backup-pull.service on the operator's machine ([backup] remote = "local"): the nodes'
+# newest backups pulled over SSH (the user's ssh config and control masters), each checked to decrypt, kept by
+# retention. One `oy-deploy backup pull` per oy-deploy config; a failure of one does not skip the next.
+[Unit]
+Description=Pull the Oy backups from the nodes (oy-deploy backup pull)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# age, zstd, rsync and oy-deploy (uv tool install ./ops/deploy)
+Environment=PATH=%h/.local/share/oy-deploy/bin:%h/.local/bin:/usr/local/bin:/usr/bin
+ExecStart=/bin/sh -c 'r=0; for c in %h/.config/oy-deploy/config.toml %h/.config/oy-deploy/dev.toml; do [ -f "$$c" ] || continue; oy-deploy --config "$$c" backup pull hub-1 || r=1; done; exit $$r'
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=2h

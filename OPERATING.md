@@ -157,13 +157,14 @@ either.
 
 ### backup, restore
 
-Hourly, per node: a consistent snapshot of the node's databases and photos plus `/etc/yo`, `zstd`, `age` to the
-operator's public key, `rclone` to `[backup] remote`, retention 24 hours hourly then 14 days daily. `add` installs it
-when the config has `[backup]`. A backup restores only into a NEW first node (`oy backup export` + `oy migrate`).
-See [OPERATING.md#backups](#backups).
+Hourly, per node: a consistent snapshot of the node's databases and photos plus its etc, `zstd`, `age` to the
+operator's public key. `[backup] remote = "local"`: the node keeps its newest two and `backup pull` (a systemd --user
+timer on the operator's machine) copies them over SSH, checks that each decrypts, and keeps 24 hours hourly then 14 days
+daily; or `rclone` to a remote with that retention there. `add` installs it when the config has `[backup]`. A backup
+restores only into a NEW first node (`oy backup export` + `oy migrate`). See [Backups](#backups).
 
 ```sh
-oy-deploy backup install [NODE ...]  |  backup now NODE  |  backup status  |  backup fetch NODE --to DIR
+oy-deploy backup install [NODE ...]  |  backup now NODE  |  backup pull  |  backup status  |  backup fetch NODE --to DIR
 oy-deploy restore --backup DIR --ssh root@NEW --id hub-N --zone eu --binary target/release/oy
 ```
 
@@ -204,7 +205,8 @@ python -m pytest`.
 
 ## Backups
 
-Every node backs itself up every hour, off the server, encrypted to a key only the operator has. A backup restores
+Every node backs itself up every hour, encrypted to a key only the operator has, and the copies live off the
+server: pulled to the operator's machine (`remote = "local"`) or uploaded to an rclone remote. A backup restores
 into a **new** first node (a new key, a new mesh) through `oy migrate`: never as the old node, never as a data dir.
 
 ### What a backup is
@@ -219,27 +221,53 @@ into a **new** first node (a new key, a new mesh) through `oy migrate`: never as
    start (exit 78).
 2. That and `/etc/yo` (the hub's keys, credentials, `oy.env`, the apps' files: what a new node needs) in one tar,
    `zstd`, then `age` to the operator's public key(s). The server can write a backup, never read one.
-3. `rclone` to `REMOTE/<node id>/oy-<node id>-<UTC time>.tar.zst.age`, the size checked on the far side, then
-   retention there: every backup of the last 24 hours, the newest of each day for 14 days, nothing older (this node's
-   directory and backup names only). The last one also stays in `/var/lib/yo/backup/` (encrypted), with `last.json`.
+3. `remote = "local"`: kept on the node in `<data>/backup/out/oy-<node id>-<UTC time>.tar.zst.age`, the newest
+   `keep_server` (2) only, for the operator to pull. Or `rclone` to `REMOTE/<node id>/`, the size checked on the far
+   side, then retention there. `last.json` beside the spool says what and when.
+
+Before anything the script checks the free space beside the spool (the last backup's size twice, plus 2 GiB): a full
+disk would stop the node; a missed backup only shows in `backup status`.
+
+### Pulled to the operator's machine (`remote = "local"`)
+
+`oy-deploy backup pull` (hourly: `oy-backup-pull.timer`, a systemd --user timer, `Persistent=true`, so a run missed
+while the machine slept happens when it wakes) lists each node's kept backups over SSH (the user's own ssh config and
+control masters), copies the new ones with rsync (resumable) into `.incoming`, then checks each: its size, and that it
+decrypts with `identity` as a stream through `zstd` and `tar` to the end, with the snapshot's databases and manifest
+and `etc/` in it. Only then is it moved to `local_dir/<node id>/` (0700 directories, 0600 files). A copy that does not
+check is deleted and the pull fails (exit 1, in the journal). Retention there: every copy of the last `keep_hours`
+(24) hours, the newest of each day for `keep_days` (14). A pull stops before the disk here would have less than
+`min_free_gb` (20) free. `backup status` shows the newest checked copy here and its age (stale: over 2 h).
+
+```sh
+uv tool install --force ./ops/deploy                                # oy-deploy in ~/.local/bin
+install -D -m 0755 "$(command -v age)" ~/.local/share/oy-deploy/bin/age   # if age is not in /usr/bin
+cp ops/deploy/backup/oy-backup-pull.{service,timer} ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now oy-backup-pull.timer
+journalctl --user -u oy-backup-pull                                 # what each pull did
+```
+
+The unit pulls the oy-deploy configs its ExecStart lists (each with a `[backup]`). Two configs whose nodes share an id
+need their own `local_dir` (e.g. `~/oy-backups` and `~/oy-backups/dev`).
 
 ### Setup (once, on the operator's machine)
 
 ```sh
 age-keygen -o ~/.config/oy-deploy/backup-key.txt        # the private key: keep it (and a copy offline), never on a node
 age-keygen -y ~/.config/oy-deploy/backup-key.txt > ~/.config/oy-deploy/backup.age.pub
-rclone config --config ~/.config/oy-deploy/rclone.conf   # or: rclone.vultr.conf.example, filled in
+rclone config --config ~/.config/oy-deploy/rclone.conf   # an rclone remote only (rclone.vultr.conf.example, filled in)
 ```
 
 In `oy-deploy.toml`:
 
 ```toml
 [backup]
-remote = "vultr:BUCKET/oy"                              # rclone remote path; each node writes REMOTE/<node id>/
+remote = "local"                                         # kept on the node, pulled here; or an rclone remote path
 recipients = "~/.config/oy-deploy/backup.age.pub"        # sent to the nodes
-rclone_conf = "~/.config/oy-deploy/rclone.conf"          # sent to the nodes (/etc/yo/rclone.conf, root 0600)
-identity = "~/.config/oy-deploy/backup-key.txt"          # never sent: `backup fetch` decrypts with it here
-# keep_hours = 24, keep_days = 14, calendar = "hourly"
+identity = "~/.config/oy-deploy/backup-key.txt"          # never sent: pull checks and fetch decrypts with it here
+local_dir = "~/oy-backups"                               # the pulled copies, one directory per node id
+# keep_hours = 24, keep_days = 14 (here, or on the remote), keep_server = 2, min_free_gb = 20, calendar = "hourly"
+# rclone_conf = "~/.config/oy-deploy/rclone.conf"        # an rclone remote only: sent to the nodes (root 0600)
 ```
 
 #### Vultr Object Storage
@@ -264,10 +292,11 @@ machine.
 ### Commands
 
 ```sh
-oy-deploy backup install [NODE ...]    # age, zstd, rclone, the script, the key, the remote, the timer (enabled)
+oy-deploy backup install [NODE ...]    # age, zstd (rclone), the script, the key, the remote, the timer (enabled)
 oy-deploy backup now NODE              # one backup now; prints last.json
-oy-deploy backup status                # each node's last backup and its age; exit 1 if one is older than 2 h
-oy-deploy backup fetch NODE --to DIR   # the latest (or --name FILE), decrypted here: DIR/etc, DIR/snapshot
+oy-deploy backup pull [NODE ...]       # remote = "local": the new ones here, checked; retention here
+oy-deploy backup status                # each node's last backup (and the newest copy here); exit 1 if older than 2 h
+oy-deploy backup fetch NODE --to DIR   # the latest (or --name FILE; here or from the remote), decrypted: etc/, snapshot/
 oy-deploy restore --backup DIR --ssh root@NEW --id hub-N --zone eu --binary target/release/oy
 ```
 

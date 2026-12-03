@@ -155,7 +155,7 @@ def cmd_admin(s: config.Settings, a) -> int:
 
 
 def cmd_backup(s: config.Settings, a) -> int:
-    """`backup install|now|status|fetch`: the hourly backup of every node (OPERATING.md, Backups)."""
+    """`backup install|now|status|fetch|pull`: the hourly backup of every node (OPERATING.md, Backups)."""
     if s.backup is None:
         raise SystemExit("oy-deploy backup: no [backup] in the config")
     if a.action == "fetch":
@@ -164,15 +164,33 @@ def cmd_backup(s: config.Settings, a) -> int:
     if not nodes:
         raise SystemExit("oy-deploy backup: no nodes")
     if a.action == "status":
-        return backup_status(nodes, a)
+        return backup_status(s, nodes, a)
+    if a.action == "pull":
+        return backup_pull(s, nodes)
     runner = run.Runner(dry_run=a.dry_run, timeout=a.timeout)
     for n in nodes:
         runner.run(steps.backup_plan(s, n) if a.action == "install" else steps.backup_now(n))
     return 0
 
 
-def backup_status(nodes: list[config.Node], a) -> int:
-    """Per node its last backup (from the node's last.json) and how old it is; exit 1 if any is missing or stale."""
+def backup_pull(s: config.Settings, nodes: list[config.Node]) -> int:
+    """remote = "local": every node's newest backups copied here, each checked (it decrypts), then retention here."""
+    from . import pull
+    if not s.backup.local:
+        raise SystemExit('oy-deploy backup pull: only with [backup] remote = "local"')
+    ok = True
+    for n in nodes:
+        try:
+            pull.pull_node(s.backup, n)
+        except pull.Failed as e:
+            print(f"oy-deploy backup pull: {e}", file=sys.stderr)
+            ok = False
+    return 0 if ok else 1
+
+
+def backup_status(s: config.Settings, nodes: list[config.Node], a) -> int:
+    """Per node its last backup (from the node's last.json) and how old it is; with remote = "local" also the newest
+    checked copy on this machine, which then decides: exit 1 if any is missing or older than --max-age hours."""
     import datetime
     import subprocess
     rows, ok = [], True
@@ -187,18 +205,28 @@ def backup_status(nodes: list[config.Node], a) -> int:
         if last.get("at"):
             at = datetime.datetime.strptime(last["at"], "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.UTC)
             age = (datetime.datetime.now(datetime.UTC) - at).total_seconds() / 3600
-        stale = age is None or age > a.max_age
+        here = None
+        if s.backup.local:
+            from . import pull
+            here = pull.local_state(s.backup, n)
+        newest = here["hours_ago"] if here else age
+        stale = newest is None or newest > a.max_age
         ok &= not stale
         rows.append({"id": n.id, "last": last.get("name"), "hours_ago": None if age is None else round(age, 1),
                      "bytes": last.get("bytes"), "remote": last.get("remote"), "stale": stale,
-                     "snapshot": last.get("snapshot")})
+                     "snapshot": last.get("snapshot"), "local": here})
     if a.json:
         print(json.dumps(rows, indent=2))
     else:
         for r in rows:
             when = "never" if r["hours_ago"] is None else f"{r['hours_ago']} h ago"
-            print(f"{r['id']}  {'STALE' if r['stale'] else 'ok':5}  {when:>12}  {r['bytes'] or '-':>12}  "
+            print(f"{r['id']}  {'STALE' if r['stale'] else 'ok':5}  node: {when:>12}  {r['bytes'] or '-':>12}  "
                   f"{r['last'] or '-'}  {r['remote'] or ''}")
+            if r["local"] is not None:
+                h = r["local"]
+                age = "none" if h["hours_ago"] is None else f"{h['hours_ago']} h ago"
+                print(f"{'':<{len(r['id'])}}  {'':5}  here: {age:>12}  {h['bytes']:>12}  {h['newest'] or '-'}  "
+                      f"({h['copies']} copies in {h['dir']})")
     return 0 if ok else 1
 
 
@@ -212,23 +240,32 @@ def backup_fetch(s: config.Settings, a) -> int:
         raise SystemExit("oy-deploy backup fetch: one node id and --to DIR")
     if not b.identity:
         raise SystemExit("oy-deploy backup fetch: [backup] identity (the age private key file) not set")
-    for tool in ("rclone", "age", "zstd", "tar"):
+    for tool in ("age", "zstd", "tar") + (() if b.local else ("rclone",)):
         if not shutil.which(tool):
             raise SystemExit(f"oy-deploy backup fetch: {tool}: not installed here")
     dest = Path(a.to).expanduser()
     if dest.exists() and any(dest.iterdir()):
         raise SystemExit(f"oy-deploy backup fetch: {dest}: not empty")
     dest.mkdir(parents=True, exist_ok=True)
+    name = a.name
+    if b.local:  # the pulled copies here (`backup pull`), already checked
+        from . import pull
+        here = b.pulled(s.node(a.nodes[0]))
+        have = sorted(p.name for p in here.iterdir() if pull.when(p.name)) if here.is_dir() else []
+        if not have and not name:
+            raise SystemExit(f"oy-deploy backup fetch: no pulled backup in {here} (oy-deploy backup pull)")
+        name = name or have[-1]
+        shutil.copyfile(here / name, dest / name)
     env = {**os.environ, **({"RCLONE_CONFIG": str(Path(b.rclone_conf).expanduser())} if b.rclone_conf else {})}
     remote = f"{b.remote.rstrip('/')}/{a.nodes[0]}"
-    name = a.name
     if not name:
         listing = subprocess.run(["rclone", "lsf", "--files-only", "--include", f"oy-{a.nodes[0]}-*.tar.zst.age",
                                   remote], env=env, capture_output=True, text=True, check=True).stdout.split()
         if not listing:
             raise SystemExit(f"oy-deploy backup fetch: no backup in {remote}")
         name = max(listing)
-    subprocess.run(["rclone", "copyto", f"{remote}/{name}", str(dest / name)], env=env, check=True)
+    if not b.local:
+        subprocess.run(["rclone", "copyto", f"{remote}/{name}", str(dest / name)], env=env, check=True)
     identity = str(Path(b.identity).expanduser())
     with subprocess.Popen(["age", "-d", "-i", identity, str(dest / name)], stdout=subprocess.PIPE) as dec, \
             subprocess.Popen(["zstd", "-d", "-q"], stdin=dec.stdout, stdout=subprocess.PIPE) as unz:
@@ -322,8 +359,8 @@ def parser() -> argparse.ArgumentParser:
     ad.add_argument("nodes", nargs="+", help="node ids")
     common(ad)
 
-    bk = sub.add_parser("backup", help="hourly encrypted backups: install, now, status, fetch")
-    bk.add_argument("action", choices=["install", "now", "status", "fetch"])
+    bk = sub.add_parser("backup", help="hourly encrypted backups: install, now, status, fetch, pull")
+    bk.add_argument("action", choices=["install", "now", "status", "fetch", "pull"])
     bk.add_argument("nodes", nargs="*", help="node ids (default: every node; fetch: exactly one)")
     bk.add_argument("--to", help="fetch: an empty local directory for the decrypted backup")
     bk.add_argument("--name", help="fetch: this backup file instead of the latest")
