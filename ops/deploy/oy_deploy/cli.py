@@ -69,7 +69,50 @@ def binary(s: config.Settings, a) -> str:
     return path
 
 
+def confirm(lines: list[str], question: str, yes: bool) -> None:
+    for line in lines:
+        print("  " + line)
+    if yes:
+        return
+    if not sys.stdin.isatty():
+        raise SystemExit("oy-deploy: not confirmed (no terminal): run again with --yes")
+    if input(f"{question} [y/N] ").strip().lower() not in ("y", "yes"):
+        raise SystemExit("oy-deploy: not confirmed, nothing done")
+
+
+def cmd_add_node(s: config.Settings, a) -> int:
+    """`add NAME`: the node of the network config, complete (addnode.py)."""
+    from . import addnode
+    if a.binary:
+        s.binary = a.binary
+    add = addnode.Add(s, a.name, source=a.source, dry_run=a.dry_run, timeout=a.timeout)
+    print(f"oy-deploy add {a.name}:")
+    if not a.dry_run:
+        confirm(add.summary(), "Go?", a.yes)
+    n = add.run()
+    if not a.dry_run:
+        print(f"\n{n.id} is in the mesh as a {n.role}. Its entry for the network config:\n\n{addnode.snippet(n)}")
+    return 0
+
+
+def cmd_remove(s: config.Settings, a) -> int:
+    """`remove NAME`: out of rotation, `oy remove` on a member, its hub off, its server deleted at the provider."""
+    from . import addnode
+    n = s.node(a.name)
+    print(f"oy-deploy remove {a.name}:")
+    if not a.dry_run:
+        confirm([f"{n.id} ({n.zone}, {n.role}) out of the tunnel's rotation, `oy remove {n.id}` on a member: its key "
+                 "never joins again",
+                 f"then its server is DELETED at {n.provider}" if n.provider and not a.keep_server else
+                 "its server is kept (stopped hub)"], f"Remove {n.id}?", a.yes)
+    addnode.removal(s, a.name, a.source, a.dry_run, a.timeout, delete_server=not a.keep_server)
+    print(f"{n.id} removed. Take its [[node]] out of the network config.")
+    return 0
+
+
 def cmd_add(s: config.Settings, a) -> int:
+    if a.name:
+        return cmd_add_node(s, a)
     if use_tui(a):
         from .tui import AddApp
         return AddApp(s, a, binary(s, a)).run() or 0
@@ -354,6 +397,10 @@ def cmd_restore(s: config.Settings, a) -> int:
 def cmd_status(s: config.Settings, a) -> int:
     if not s.nodes:
         raise SystemExit("oy-deploy: no nodes in the config")
+    if any(n.provider for n in s.nodes):
+        from . import addnode
+        addnode.resolve(s)
+    s.nodes = [n for n in s.nodes if not n.planned and n.ssh]
     if a.watch and use_tui(a):
         from .tui import RunApp
         return RunApp(s, [], "status").run() or 0
@@ -373,13 +420,23 @@ def parser() -> argparse.ArgumentParser:
         q.add_argument("--plain", action="store_true", help="no TUI: lines on stdout")
         q.add_argument("--timeout", type=float, default=3600, help="seconds per step or wait (default 3600)")
 
-    add = sub.add_parser("add", help="provision a bare Ubuntu server and join it to the mesh")
+    add = sub.add_parser("add", help="add a node of the network config, complete (or a bare server by flags)")
+    add.add_argument("name", nargs="?", help="the node's id in the network config ([[node]]): create or adopt its "
+                                            "server, upgrade, tailnet, join, backups, ingress, final check")
+    add.add_argument("--yes", action="store_true", help="no confirmation")
     add.add_argument("--from", dest="source", help="an existing node: its id or SSH login from the config")
     add.add_argument("--ssh", help="SSH login of the new server, e.g. root@192.0.2.10")
     add.add_argument("--id", help="node id of the new server, hub-0 to hub-1023")
     add.add_argument("--zone", help="failure zone of the new server, e.g. eu")
     add.add_argument("--binary", help="the oy binary to install")
     common(add)
+
+    rm = sub.add_parser("remove", help="a node out: rotation, oy remove, hub off, its server deleted at the provider")
+    rm.add_argument("name", help="the node's id")
+    rm.add_argument("--from", dest="source", help="the member that removes it (default: the first voter)")
+    rm.add_argument("--keep-server", action="store_true", help="do not delete the server at the provider")
+    rm.add_argument("--yes", action="store_true", help="no confirmation")
+    common(rm)
 
     fo = sub.add_parser("found", help="the first node of a new network, keys and settings from a legacy Yo hub")
     fo.add_argument("--legacy", help="SSH login of the legacy hub (read only: keys from its /etc/yo)")
@@ -437,8 +494,8 @@ def main(argv: list[str] | None = None) -> int:
     a = parser().parse_args(argv)
     s = config.load(a.config)
     try:
-        return {"add": cmd_add, "found": cmd_found, "update": cmd_update, "apps": cmd_apps, "admin": cmd_admin,
-                "backup": cmd_backup, "restore": cmd_restore, "status": cmd_status}[a.command](s, a)
+        return {"add": cmd_add, "remove": cmd_remove, "found": cmd_found, "update": cmd_update, "apps": cmd_apps,
+                "admin": cmd_admin, "backup": cmd_backup, "restore": cmd_restore, "status": cmd_status}[a.command](s, a)
     except run.Failed as e:
         print(f"oy-deploy: failed: {e}", file=sys.stderr)
         return 1

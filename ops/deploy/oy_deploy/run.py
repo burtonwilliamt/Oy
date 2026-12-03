@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -14,6 +15,9 @@ from .steps import Step, status_script
 
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=accept-new",
        "-o", "ControlMaster=auto", "-o", "ControlPath=~/.ssh/oy-deploy-%C", "-o", "ControlPersist=120"]
+# A rehearsal's own SSH config (its known_hosts apart from the operator's): $OY_DEPLOY_SSH_CONFIG.
+if os.environ.get("OY_DEPLOY_SSH_CONFIG"):
+    SSH[1:1] = ["-F", os.environ["OY_DEPLOY_SSH_CONFIG"]]
 
 
 class Failed(Exception):
@@ -91,6 +95,9 @@ class Runner:
                 self.out("# stdin:\n" + "\n".join("#   " + line for line in value.splitlines()))
             else:
                 for kind, value in (value if kind == "lines" else [(kind, value)]):
+                    if kind == "text":
+                        self.out("# stdin:\n" + "\n".join("#   " + line for line in value.splitlines()))
+                        continue
                     what = {"file": "local file", "secret": "secret from the operator, not shown",
                             "value": "from an earlier step, not shown"}[kind]
                     self.out(f"# stdin: {value} ({what})")
@@ -129,12 +136,15 @@ class Runner:
         if step.capture:
             self.values[step.capture] = out.strip()  # tokens and keys: never logged
         else:
-            for line in out.strip().splitlines()[-3:]:
+            lines = out.strip().splitlines()
+            for line in lines if step.phase == "check" else lines[-3:]:  # the final check: every line
                 self.obs.log(line)
         return out
 
     def wait(self, step: Step) -> None:
         end = time.monotonic() + self.timeout
+        if step.wait == "ssh":
+            return self.wait_ssh(step.node, end)
         while True:
             st = probe(step.node)
             if done(step.wait, st, self.obs, self.voters):
@@ -142,6 +152,25 @@ class Runner:
             if time.monotonic() > end:
                 raise Failed(f"{step.node.id}: not {step.wait} after {self.timeout:g} s")
             time.sleep(self.poll)
+
+    def wait_ssh(self, n: Node, end: float) -> None:
+        """Until the node answers over SSH again (after a reboot: the shared connection is gone; a new one is made)."""
+        if n.ssh == "local":
+            return
+        time.sleep(5)  # a reboot scheduled 2 s after the step that asked for it
+        subprocess.run(SSH + ["-O", "exit", n.ssh], capture_output=True, timeout=15)
+        while True:
+            try:
+                r = subprocess.run(argv(n, "systemctl is-system-running --wait >/dev/null 2>&1 || true; uptime -p\n"),
+                                   capture_output=True, text=True, timeout=120)
+                if r.returncode == 0:
+                    self.obs.log(f"{n.id}: up ({r.stdout.strip()})")
+                    return
+            except subprocess.TimeoutExpired:
+                pass
+            if time.monotonic() > end:
+                raise Failed(f"{n.id}: no SSH after {self.timeout:g} s")
+            time.sleep(self.poll * 2)
 
 
 def done(kind: str, st: dict, obs, voters: int | None = None) -> bool:

@@ -222,10 +222,22 @@ if [ -e {q(state + '/node.key')} ]; then {mesh_cmd(n, "node-key", "public")}; el
 """
 
 
+def json_field(expr: str) -> str:
+    """A pipe stage that prints one value of the JSON on stdin (python3, on every Ubuntu; jq is not everywhere: an
+    in-place node was not provisioned by oy-deploy). `expr` is Python over `s`, the parsed JSON."""
+    return "python3 -I -c " + q('import json,sys; s=json.load(sys.stdin); v=' + expr + '; print("" if v is None else v)')
+
+
+KEY_ID = json_field('s.get("key_id")')
+SAFE = json_field('str((s.get("upgrade") or {}).get("safe")).lower()')
+BLOCKERS = json_field('chr(10).join((s.get("upgrade") or {}).get("blockers") or '
+                      '["the hub names no upgrade state (too old?)"])')
+
+
 def contact(src: Node) -> str:
     """`HOST:PORT=KEYID` of the member to join through: its mesh address and its key id from its running hub."""
     return f"""s=$({mesh_cmd(src, "status", "--json")}) || {{ echo {q("refused: no status from " + src.id)} >&2; exit 1; }}
-k=$(printf '%s' "$s" | jq -r '.key_id // empty')
+k=$(printf '%s' "$s" | {KEY_ID})
 [ -n "$k" ] || {{ echo {q("refused: " + src.id + " names no key id (a hub before Murmur's join authorizations?)")} >&2; exit 1; }}
 printf '%s=%s\\n' {q(src.mesh)} "$k"
 """
@@ -642,9 +654,9 @@ def upgrade_check(n: Node) -> Step:
     """Refuses (exit 1, the plan stops) unless the hub says the mesh is safe to update now (Murmur's upgrade blockers:
     a retired member, a recent removal or join, ...; "cannot tell" when the leader does not answer)."""
     check = f"""s=$({mesh_cmd(n, "status", "--json")}) || {{ echo "refused: no status from {n.id}" >&2; exit 1; }}
-if [ "$(printf '%s' "$s" | jq -r '.upgrade.safe')" != true ]; then
+if [ "$(printf '%s' "$s" | {SAFE})" != true ]; then
   echo "refused: not safe to update now:" >&2
-  printf '%s' "$s" | jq -r '.upgrade.blockers[]? // "the hub names no upgrade state (too old?)"' | sed 's/^/  /' >&2
+  printf '%s' "$s" | {BLOCKERS} | sed 's/^/  /' >&2
   exit 1
 fi
 """
@@ -665,3 +677,393 @@ def update_plan(n: Node, binary: str, leave: bool = True) -> list[Step]:
         Step("sync", "catch up", n, wait="sync"),
     ]
     return steps
+
+
+# --- add NAME: the whole node from the network config, in two stages ----------------------------------------------
+#
+# Stage 1 (the server itself): base, the OS fully upgraded (a reboot if it asks for one), Tailscale. Its mesh address
+# is known after it (the tailnet address, or the provider's), so stage 2 is planned then: the hub's files from the
+# source node, the join as voter or learner, sync, media, backups, ingress, the final check.
+
+def os_upgrade(n: Node) -> list[Step]:
+    """Everything upgraded (not only security updates); a reboot if the system asks for one, waited for."""
+    upgrade = """export DEBIAN_FRONTEND=noninteractive
+apt-get update -q
+apt-get -yq -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold dist-upgrade
+apt-get -yq autoremove
+if [ -e /var/run/reboot-required ]; then
+  echo "reboot required: rebooting"
+  systemd-run --on-active=2 --timer-property=AccuracySec=100ms systemctl reboot
+else
+  echo "no reboot required"
+fi
+"""
+    return [Step("base", "full upgrade (reboot if required)", n, upgrade, capture="upgrade"),
+            Step("base", "back after a reboot", n, wait="ssh")]
+
+
+def tailscale_ip(s: Settings, n: Node) -> list[Step]:
+    if not s.tailscale:
+        return []
+    return [Step("tailscale", "its tailnet address", n, "tailscale ip -4 | head -1\n", capture="tailscale-ip")]
+
+
+def binary_checked(n: Node, binary: str, sha256: str) -> Step:
+    """The pinned oy: uploaded beside the old one, its SHA-256 checked on the node, then swapped in."""
+    new = q(n.bin + ".new")
+    check = f'echo "{sha256}  {n.bin}.new" | sha256sum -c --quiet - || {{ rm -f {new}; echo "refused: checksum" >&2; exit 1; }}\n' \
+        if sha256 else ""
+    return Step("node", "hub binary (checksum checked on the node)", n,
+                f"install -d -m 0755 {q(n.bin.rsplit('/', 1)[0])}\ncat > {new}\nchmod 0755 {new}\n{check}"
+                f"mv -f {new} {q(n.bin)}\n{q(n.bin)} --version\n", stdin=("file", binary))
+
+
+def tables_of(src: Node) -> Step:
+    """The source node's [tables.*] (what the mesh runs: a new node's must be the same)."""
+    return Step("node", f"the mesh's tables (from {src.id})", src,
+                f"sed -n '/^\\[tables\\./,$p' {q(src.etc + '/murmur.toml')}\n", capture="tables")
+
+
+def murmur_header(s: Settings, n: Node, peers: list[Node]) -> str:
+    """murmur.toml without its tables ([node], [cluster]), as `murmur_toml` writes it."""
+    text = murmur_toml(s, n, peers)
+    return text[:text.find("[tables.")].rstrip("\n") + "\n"
+
+
+def node_files_from(s: Settings, src: Node, n: Node, peers: list[Node], binary: str) -> list[Step]:
+    """The hub's files: the pinned binary; hub.toml as the source node has it (every node serves the same); murmur.toml
+    ([node] its own, [cluster] the mesh's, the source's tables); the systemd unit."""
+    return [
+        binary_checked(n, binary, s.binary_sha256),
+        Step("node", f"read hub.toml ({src.id})", src, read_file(f"{src.etc}/hub.toml"), capture="hub.toml"),
+        Step("node", "hub.toml", n, f"base64 -d | {put(n.etc + '/hub.toml')}", stdin=("value", "hub.toml")),
+        tables_of(src),
+        Step("node", "murmur.toml", n, put(f"{n.etc}/murmur.toml"),
+             stdin=("lines", [("text", murmur_header(s, n, peers)), ("value", "tables")])),
+        Step("node", "systemd socket (connections wait through a restart)", n,
+             put(f"/etc/systemd/system/{n.service}.socket", "0644", "root") + "\n", stdin=("text", socket_unit(n))),
+        Step("node", "systemd unit", n, put(f"/etc/systemd/system/{n.service}.service", "0644", "root") + f"""
+systemctl daemon-reload
+# a node from before the socket: its hub holds the port itself; stopped for the switch (the join step starts it)
+if systemctl is-active --quiet {n.service}.service && ! systemctl is-active --quiet {n.service}.socket; then
+  systemctl stop {n.service}.service
+fi
+systemctl enable -q --now {n.service}.socket
+systemctl enable -q {n.service}.service
+""", stdin=("text", socketed(unit(n, s), n))),
+    ]
+
+
+def socket_unit(n: Node) -> str:
+    """The hub's HTTP port held by systemd (the hub takes it as LISTEN_FDS): through a restart or a crash, requests
+    (the tunnel's included) wait in the queue for the few seconds the hub needs, instead of being refused."""
+    return f"""[Unit]
+Description=Oy's HTTP socket (oy-deploy): held through restarts
+
+[Socket]
+ListenStream={n.listen}
+NoDelay=yes
+Backlog=4096
+
+[Install]
+WantedBy=sockets.target
+"""
+
+
+def socketed(text: str, n: Node) -> str:
+    return text.replace("After=network-online.target tailscaled.service\n",
+                        f"After=network-online.target tailscaled.service {n.service}.socket\nRequires={n.service}.socket\n", 1)
+
+
+VOTERS = json_field('len(s.get("members") or [])')
+
+
+def learner_guard(src: Node, n: Node) -> Step:
+    """A learner joins only when the mesh's voter seats are taken: Murmur makes the first `voters` live members voters
+    (no per-node pin in this Murmur). Refused while the mesh has fewer members than its leader's `voters`."""
+    return Step("join", f"{n.id} stays a learner (the mesh's voter seats are taken)", src, f"""s=$({mesh_cmd(src, "status", "--json")}) || {{ echo {q("refused: no status from " + src.id)} >&2; exit 1; }}
+members=$(printf '%s' "$s" | {VOTERS})
+voters=$(sed -n 's/^voters *= *\\([0-9]*\\).*/\\1/p' {q(src.etc + '/murmur.toml')} | head -1)
+echo "members $members, voters $voters"
+if [ "$members" -lt "$voters" ]; then
+  echo "refused: {n.id} would become a voter: the mesh has $members member(s) and voters = $voters (Murmur makes the first $voters live members voters; a learner can only be added once they are there, or with voters lowered on every member)" >&2
+  exit 1
+fi
+""")
+
+
+ROLE = json_field('s.get("role")')
+SUMMARY = json_field('"member %s, role %s, lag %s, sync %s, media %s, members %d" % (s.get("id"), s.get("role"), '
+                     's.get("lag"), s.get("sync"), s.get("media"), len(s.get("members") or []))')
+
+
+def role_check(n: Node) -> Step:
+    want = "learner" if n.role == "learner" else "leader|follower"
+    return Step("online", f"{n.id} is a {n.role}", n, f"""r=$({mesh_cmd(n, "status", "--json")} | {ROLE})
+echo "role: $r"
+case "$r" in {want}) ;; *) echo "refused: {n.id} is $r, not a {n.role}" >&2; exit 1 ;; esac
+""")
+
+
+# --- ingress: a Cloudflare Tunnel connector on the node, in rotation only while the node is healthy ----------------
+
+PROXYD = "/usr/lib/systemd/systemd-socket-proxyd"
+WATCH = "oy-ingress-watch"
+CHECK = "/usr/local/sbin/oy-ingress-check"
+
+
+def ingress_check_script(s: Settings, n: Node) -> str:
+    """Exit 0 while this node may take tunnel traffic: its hub answers and is a member no further behind than
+    max_lag. The connector's ExecStartPre and the watch timer run it."""
+    ig = s.ingress
+    health = json_field('"ok" if s.get("role") in ("leader", "follower", "learner") and int(s.get("lag") or 0) <= '
+                        + str(int(ig.max_lag)) + ' else "role %s lag %s" % (s.get("role"), s.get("lag"))')
+    return f"""#!/bin/bash
+# Written by oy-deploy: may this node take traffic from the tunnel? (exit 0: yes)
+curl --noproxy '*' -fsS -o /dev/null --max-time 3 http://{n.listen}{ig.health_path} || {{ echo "hub does not answer"; exit 1; }}
+s=$(timeout 10 {mesh_cmd(n, "status", "--json")} 2>/dev/null) || {{ echo "no status"; exit 1; }}
+r=$(printf '%s' "$s" | {health}) || exit 1
+[ "$r" = ok ] || {{ echo "$r"; exit 1; }}
+"""
+
+
+def watch_script(s: Settings) -> str:
+    """Every 15 s: healthy -> the connector runs; three failed checks in a row -> it stops (out of rotation)."""
+    unit_ = s.ingress.unit
+    return f"""#!/bin/bash
+f=/run/{WATCH}.fails
+if why=$({CHECK}); then
+  rm -f "$f"
+  systemctl is-active --quiet {unit_} || {{ echo "healthy: starting {unit_}"; systemctl start --no-block {unit_}; }}
+else
+  n=$(( $(cat "$f" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$f"
+  if [ "$n" -ge 3 ] && systemctl is-active --quiet {unit_}; then echo "unhealthy ($why): stopping {unit_}"; systemctl stop {unit_}; fi
+fi
+"""
+
+
+def cloudflared_unit(s: Settings, n: Node) -> str:
+    ig = s.ingress
+    if ig.mode == "quick":
+        run_ = f"--url http://{n.listen}"
+        cred = ""
+    else:
+        run_ = "run --token-file %d/token"
+        cred = f"LoadCredential=token:/etc/cloudflared/{ig.unit}.token\n"
+    return f"""[Unit]
+Description=Cloudflare Tunnel connector of Oy node {n.id} (oy-deploy): in rotation only while the node is healthy
+After=network-online.target {n.service}.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStartPre=+{CHECK}
+ExecStart=/usr/bin/cloudflared --no-autoupdate tunnel --metrics 127.0.0.1:20241 --grace-period 30s {run_}
+{cred}Restart=on-failure
+RestartSec=10
+TimeoutStopSec=40
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=128M
+"""
+
+
+def forward_units(port: int, target: str) -> tuple[str, str]:
+    """127.0.0.1:PORT on this node, passed to TARGET (HOST:PORT on the node that serves it)."""
+    sock = f"""[Unit]
+Description=Oy ingress: 127.0.0.1:{port} served by {target} (oy-deploy)
+
+[Socket]
+ListenStream=127.0.0.1:{port}
+
+[Install]
+WantedBy=sockets.target
+"""
+    svc = f"""[Unit]
+Description=Oy ingress: 127.0.0.1:{port} to {target} (oy-deploy)
+Requires=oy-forward-{port}.socket
+After=oy-forward-{port}.socket
+
+[Service]
+ExecStart={PROXYD} --connections-max=512 {target}
+DynamicUser=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+"""
+    return sock, svc
+
+
+def expose_units(port: int, host: str) -> tuple[str, str]:
+    """HOST:PORT on the serving node (its mesh address) to its own 127.0.0.1:PORT, for the ingress nodes only (each
+    one's address a drop-in: IPAddressAllow; everything else refused before a byte is read)."""
+    sock = f"""[Unit]
+Description=Oy ingress: {host}:{port} to 127.0.0.1:{port} for the ingress nodes (oy-deploy)
+
+[Socket]
+ListenStream={host}:{port}
+FreeBind=yes
+IPAddressDeny=any
+
+[Install]
+WantedBy=sockets.target
+"""
+    svc = f"""[Unit]
+Description=Oy ingress: {host}:{port} to 127.0.0.1:{port} (oy-deploy)
+Requires=oy-expose-{port}.socket
+After=oy-expose-{port}.socket
+
+[Service]
+ExecStart={PROXYD} --connections-max=512 127.0.0.1:{port}
+IPAddressDeny=any
+IPAddressAllow=localhost
+DynamicUser=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+"""
+    return sock, svc
+
+
+def ingress_plan(s: Settings, n: Node, to: Node | None) -> list[Step]:
+    """The connector and what it needs: the ports this node does not serve itself passed to `to` (which admits this
+    node's mesh address for them), cloudflared, its token (quick mode: none), the health check, the connector unit and
+    the watch timer that starts it once the node is healthy (and stops it when it is not)."""
+    ig = s.ingress
+    out: list[Step] = []
+    host = n.mesh.rsplit(":", 1)[0]
+    if ig.forward:
+        if to is None:
+            raise SystemExit("oy-deploy: [ingress] forward needs forward_to (the node that serves those ports)")
+        to_host = to.mesh.rsplit(":", 1)[0]
+        for port in ig.forward:
+            sock, svc = expose_units(int(port), to_host)
+            name = f"oy-expose-{int(port)}"
+            allow = f"[Socket]\nIPAddressAllow={host}\n"
+            allow_svc = f"[Service]\nIPAddressAllow={host}\n"
+            out.append(Step("ingress", f"{to.id}: {to_host}:{port} for {n.id}", to, f"""set -o pipefail
+d=/etc/systemd/system
+new=0
+printf '%s' {q(sock)} > $d/{name}.socket.new; printf '%s' {q(svc)} > $d/{name}.service.new
+install -d $d/{name}.socket.d $d/{name}.service.d
+printf '%s' {q(allow)} > $d/{name}.socket.d/{n.id}.conf.new; printf '%s' {q(allow_svc)} > $d/{name}.service.d/{n.id}.conf.new
+for f in $d/{name}.socket $d/{name}.service $d/{name}.socket.d/{n.id}.conf $d/{name}.service.d/{n.id}.conf; do
+  if cmp -s "$f.new" "$f"; then rm -f "$f.new"; else mv -f "$f.new" "$f"; new=1; fi
+done
+systemctl daemon-reload
+if [ $new = 1 ]; then systemctl stop {name}.service {name}.socket 2>/dev/null || true; fi
+systemctl enable -q --now {name}.socket
+if command -v ufw >/dev/null && ufw status | grep -q 'Status: active'; then ufw allow proto tcp from {q(host)} to any port {int(port)} >/dev/null; fi
+systemctl is-active {name}.socket
+"""))
+        for port in ig.forward:
+            sock, svc = forward_units(int(port), f"{to_host}:{int(port)}")
+            name = f"oy-forward-{int(port)}"
+            out.append(Step("ingress", f"127.0.0.1:{port} -> {to.id}", n,
+                            put(f"/etc/systemd/system/{name}.socket", "0644", "root") + "\n",
+                            stdin=("text", sock)))
+            out.append(Step("ingress", f"127.0.0.1:{port} -> {to.id} (proxy)", n,
+                            put(f"/etc/systemd/system/{name}.service", "0644", "root")
+                            + f"\nsystemctl daemon-reload\nsystemctl enable -q --now {name}.socket\n"
+                            f"code=$(curl --noproxy '*' -s -o /dev/null -w '%{{http_code}}' --max-time 10 http://127.0.0.1:{port}/ || true)\n"
+                            f"echo \"127.0.0.1:{port} -> {to.id}: HTTP $code\"\n"
+                            f"[ \"$code\" != 000 ] || {{ echo 'refused: {to.id} does not answer on {port} for {n.id}' >&2; exit 1; }}\n",
+                            stdin=("text", svc)))
+    out.append(Step("ingress", "cloudflared", n, """if ! command -v cloudflared >/dev/null; then
+  export DEBIAN_FRONTEND=noninteractive
+  install -d -m 0755 /usr/share/keyrings
+  curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg -o /usr/share/keyrings/cloudflare-main.gpg
+  echo 'deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared any main' \\
+    > /etc/apt/sources.list.d/cloudflared.list
+  apt-get update -q && apt-get install -yq cloudflared
+fi
+cloudflared --version
+"""))
+    if ig.mode == "token":
+        out.append(Step("ingress", "the tunnel's token (root only)", n,
+                        f"v=$(cat)\n[ -n \"$v\" ] || {{ echo 'refused: no tunnel token' >&2; exit 1; }}\n"
+                        f"printf '%s' \"$v\" | install -D -m 0600 -o root -g root /dev/stdin /etc/cloudflared/{ig.unit}.token\n",
+                        stdin=("secret", "tunnel-token")))
+    out += [
+        Step("ingress", "health check", n, put(CHECK, "0755", "root"), stdin=("text", ingress_check_script(s, n))),
+        Step("ingress", f"{ig.unit}.service", n, put(f"/etc/systemd/system/{ig.unit}.service", "0644", "root")
+             + "\nsystemctl daemon-reload\n", stdin=("text", cloudflared_unit(s, n))),
+        Step("ingress", "watch (starts the connector once healthy)", n,
+             put(f"/usr/local/sbin/{WATCH}", "0755", "root") + f"""
+cat > /etc/systemd/system/{WATCH}.service <<'EOF'
+[Unit]
+Description=Oy ingress: the connector runs while this node is healthy (oy-deploy)
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/{WATCH}
+EOF
+cat > /etc/systemd/system/{WATCH}.timer <<'EOF'
+[Unit]
+Description=Oy ingress watch, every 15 s (oy-deploy)
+[Timer]
+OnBootSec=30
+OnUnitActiveSec=15
+AccuracySec=1
+[Install]
+WantedBy=timers.target
+EOF
+systemctl daemon-reload
+systemctl enable -q --now {WATCH}.timer
+""", stdin=("text", watch_script(s))),
+        Step("ingress", "into rotation: health check, then the connector", n, f"""{CHECK}
+systemctl start {ig.unit}
+for i in $(seq 60); do
+  r=$(curl -fsS --max-time 2 http://127.0.0.1:20241/ready 2>/dev/null || true)
+  case "$r" in *'"readyConnections":'[1-9]*) echo "connector ready: $r"; exit 0 ;; esac
+  sleep 1
+done
+journalctl -u {ig.unit} -n 20 --no-pager >&2
+echo "refused: the connector has no connection to Cloudflare after 60 s" >&2
+exit 1
+"""),
+    ]
+    return out
+
+
+def final_check(s: Settings, n: Node) -> Step:
+    """What the node is now, in a few lines: member, role, lag, the hub on its hostname, the forwarded ports, the
+    connector, the backup timer."""
+    ig = s.ingress
+    lines = [f"""s=$({mesh_cmd(n, "status", "--json")})
+printf '%s' "$s" | {SUMMARY}
+"""]
+    if n.ingress and ig:
+        host = f"-H {q('Host: ' + ig.hostname)} " if ig.hostname else ""
+        lines.append(f"echo \"hub{' as ' + ig.hostname if ig.hostname else ''}: HTTP $(curl --noproxy '*' -s -o /dev/null -w '%{{http_code}}' "
+                     f"{host}http://{n.listen}{ig.health_path})\"\n")
+        for port in ig.forward:
+            lines.append(f"echo \"127.0.0.1:{port} (forwarded): HTTP $(curl --noproxy '*' -s -o /dev/null -w '%{{http_code}}' --max-time 5 http://127.0.0.1:{port}/ || true)\"\n")
+        lines.append(f"echo \"{ig.unit}: $(systemctl is-active {ig.unit}), $(curl -fsS --max-time 2 http://127.0.0.1:20241/ready || echo not ready)\"\n")
+        if ig.mode == "quick":
+            lines.append(f"journalctl -u {ig.unit} --no-pager | grep -o 'https://[a-z0-9-]*\\.trycloudflare\\.com' | tail -1\n")
+    if s.backup:
+        lines.append(f"echo \"backup timer: $(systemctl is-active {n.service}-backup.timer)\"\n")
+    return Step("check", "final check", n, "".join(lines))
+
+
+def remove_plan(s: Settings, src: Node, n: Node) -> list[Step]:
+    """A node out: its connector off first (out of rotation), `oy remove` on a member (by name; after an unknown
+    outcome: repeat by id and generation, as it says), its hub stopped and disabled, the source's exposure for it gone.
+    The server itself is deleted by the caller (provider API) only after this."""
+    out = []
+    if n.ingress and s.ingress:
+        out.append(Step("remove", "out of rotation", n,
+                        f"systemctl disable --now {WATCH}.timer 2>/dev/null || true\nsystemctl stop {s.ingress.unit} 2>/dev/null || true\n"))
+    out.append(Step("remove", f"oy remove {n.id} (on {src.id})", src, mesh_cmd(src, "remove", n.id)))
+    out.append(Step("remove", f"{n.id}'s hub off", n, f"systemctl disable --now {n.service} 2>/dev/null || true\n"))
+    if s.ingress and s.ingress.forward and s.ingress.forward_to:
+        to = s.node(s.ingress.forward_to)
+        out.append(Step("remove", f"{to.id}: no more forwarding for {n.id}", to, "".join(
+            f"rm -f /etc/systemd/system/oy-expose-{int(p)}.socket.d/{n.id}.conf /etc/systemd/system/oy-expose-{int(p)}.service.d/{n.id}.conf\n"
+            for p in s.ingress.forward) + "systemctl daemon-reload\n" + "".join(
+            f"systemctl try-restart oy-expose-{int(p)}.socket\n" for p in s.ingress.forward)))
+    return out

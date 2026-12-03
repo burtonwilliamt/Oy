@@ -90,7 +90,7 @@ class App:
 class Node:
     id: str
     zone: str
-    ssh: str  # user@host, or "local" for the dev cluster on this machine
+    ssh: str = "auto"  # user@host, "local" for the dev cluster on this machine, "auto" for a provider's server
     mesh: str = ""  # host:port the other nodes dial; default "<id>:<mesh_port>" (MagicDNS)
     listen: str = "127.0.0.1:8080"
     mesh_listen: str = ""  # default 0.0.0.0:<mesh_port>; the firewall keeps it to the tailnet
@@ -101,6 +101,18 @@ class Node:
     run_as: str = "yo"  # "" runs mesh commands as the SSH user (dev cluster)
     # Its systemd unit (NAME.service; the backup NAME-backup): "oy-dev" for the dev hub Oy took over in place.
     service: str = "oy"
+    # "voter" or "learner": what the node is to be in the mesh. A learner joins only when the mesh's voters are all
+    # there (Murmur makes the first `voters` live members voters) and fails its add if it comes up as a voter.
+    role: str = "voter"
+    # Where it runs: a provider's server oy-deploy creates (`provider`, `region`, `plan`), or "" for a server reached
+    # by `ssh` (adopted as it is). `ssh = "auto"`: root at the address the provider gives it.
+    provider: str = ""
+    region: str = ""
+    plan: str = ""
+    # A Cloudflare Tunnel connector on this node ([ingress]), started only once the node is healthy.
+    ingress: bool = False
+    # Not there yet (a node planned in the config): not a seed, not probed.
+    planned: bool = False
 
     @property
     def sudo(self) -> bool:
@@ -156,6 +168,26 @@ class Backup:
                 f"OY_BACKUP_KEEP_HOURS={int(self.keep_hours)}\nOY_BACKUP_KEEP_DAYS={int(self.keep_days)}\n{extra}")
 
 
+@dataclass
+class Ingress:
+    """[ingress]: the Cloudflare Tunnel whose connector runs on every node with `ingress = true`. The tunnel's routes
+    live at Cloudflare (a remotely managed tunnel): any connector gets any of its hostnames. A route to a local port the
+    node does not serve itself (`forward`) is passed over the mesh's network to the same port on `forward_to`, which
+    admits exactly the ingress nodes there. The token comes from `token_command` at run time (a password manager),
+    goes to the node over SSH stdin and is kept there root-only, as cloudflared needs it at every start."""
+    token_command: list = field(default_factory=list)
+    token_var: str = ""  # token_command prints NAME=VALUE lines: this one's value
+    token_base64: bool = False  # the value is the token base64-encoded once more
+    unit: str = "cloudflared-oy"
+    forward: list = field(default_factory=list)  # e.g. [8081, 8090, 8095]
+    forward_to: str = ""  # the node that serves them (hub-1)
+    hostname: str = ""  # a hostname of the tunnel the node serves itself, for the final check (Host header)
+    health_path: str = "/.well-known/yo-hub"
+    max_lag: int = 100  # a node further behind than this is taken out of the tunnel until it caught up
+    # "token" (the tunnel's connector) or "quick" (a throwaway trycloudflare.com tunnel per node: rehearsals only)
+    mode: str = "token"
+
+
 def shell_value(v: str) -> str:
     """A value for a file that bash sources: single-quoted."""
     return "'" + v.replace("'", "'\\''") + "'"
@@ -196,6 +228,15 @@ class Settings:
     modules: dict = field(default_factory=lambda: dict(MODULES))
     apps: list[App] = field(default_factory=list)
     backup: Backup | None = None
+    # The binary's SHA-256 (hex): checked here before it is sent and on the node after; a pinned release.
+    binary_sha256: str = ""
+    # A command that prints a Tailscale auth key (pre-approved, tagged); else $OY_DEPLOY_TS_AUTHKEY, else a prompt.
+    tailscale_auth_key_command: list = field(default_factory=list)
+    # The operator's SSH public keys for a new server (cloud-init): this command's lines (default `ssh-add -L`).
+    ssh_keys_command: list = field(default_factory=lambda: ["ssh-add", "-L"])
+    swap_mb: int = 1024
+    providers: dict = field(default_factory=dict)  # name -> provider.Provider
+    ingress: Ingress | None = None
 
     def node(self, ident: str) -> Node:
         for n in self.nodes:
@@ -228,11 +269,21 @@ def load(arg: str | None = None) -> Settings:
 
 
 def parse(raw: dict) -> Settings:
+    from .provider import Provider
     raw = dict(raw)
     nodes = [Node(**n) for n in raw.pop("node", [])]
     apps = [App(**a) for a in raw.pop("app", [])]
     backup = Backup(**raw.pop("backup")) if "backup" in raw else None
-    s = Settings(**{k: v for k, v in raw.items() if k not in ("limits", "modules")}, backup=backup)
+    providers = {name: Provider(name=name, **p) for name, p in raw.pop("provider", {}).items()}
+    ingress = Ingress(**raw.pop("ingress")) if "ingress" in raw else None
+    s = Settings(**{k: v for k, v in raw.items() if k not in ("limits", "modules")}, backup=backup,
+                 providers=providers, ingress=ingress)
+    for p in providers.values():
+        p.check()
+    if s.binary_sha256 and not re.match(r"^[0-9a-f]{64}$", s.binary_sha256):
+        raise SystemExit("oy-deploy: binary_sha256: 64 hex digits")
+    if ingress and ingress.mode not in ("token", "quick"):
+        raise SystemExit(f"oy-deploy: [ingress] mode {ingress.mode!r}: token or quick")
     if s.mesh_name and not MESH.match(s.mesh_name):
         raise SystemExit(f"oy-deploy: mesh_name {s.mesh_name!r}: lowercase letters, digits, dots and dashes")
     for pin in s.operator_keys:
@@ -279,6 +330,14 @@ def fill(s: Settings, n: Node, index: int) -> Node:
         n.reboot = f"{minutes // 60:02d}:{minutes % 60:02d}"
     if not HHMM.match(n.reboot):
         raise SystemExit(f"oy-deploy: {n.id}: reboot {n.reboot!r}: expected HH:MM")
+    if n.role not in ("voter", "learner"):
+        raise SystemExit(f"oy-deploy: {n.id}: role {n.role!r}: voter or learner")
+    if n.provider and n.provider not in s.providers:
+        raise SystemExit(f"oy-deploy: {n.id}: provider {n.provider!r}: no [provider.{n.provider}] in the config")
+    if n.provider and not (n.region and n.plan):
+        raise SystemExit(f"oy-deploy: {n.id}: a provider's server needs region and plan")
+    if n.ingress and not s.ingress:
+        raise SystemExit(f"oy-deploy: {n.id}: ingress = true needs an [ingress] section")
     return n
 
 

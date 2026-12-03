@@ -1,0 +1,139 @@
+"""`add NAME` from the network config: provider, roles, ingress, the plan's order and its guards (no server, no SSH)."""
+
+import pytest
+
+from oy_deploy import addnode, config, provider, steps
+
+PIN = "ab" * 32
+
+
+def network(**extra):
+    raw = {
+        "mesh_name": "yo", "operator_keys": [PIN], "voters": 1, "tailscale": True, "binary": "oy",
+        "binary_sha256": "cd" * 32, "credentials": ["apns.p8"],
+        "provider": {"vultr": {"token_command": ["op", "read", "op://x/y"], "tags": ["oy-prod"]}},
+        "ingress": {"token_command": ["op", "environment", "read", "E"], "token_var": "T", "token_base64": True,
+                    "forward": [8081, 8090], "forward_to": "hub-1", "hostname": "hub.example.org"},
+        "node": [
+            {"id": "hub-1", "zone": "fsn1", "ssh": "root@hub-one", "mesh": "100.64.0.1:7400", "etc": "/etc/oy",
+             "data": "/var/lib/oy"},
+            {"id": "hub-4", "zone": "nrt", "role": "learner", "provider": "vultr", "region": "nrt",
+             "plan": "vc2-1c-1gb", "ingress": True},
+        ],
+    }
+    raw.update(extra)
+    return config.parse(raw)
+
+
+def test_a_production_provider_never_carries_the_test_tag():
+    with pytest.raises(SystemExit, match="load-test"):
+        network(provider={"vultr": {"token_file": "t", "tags": ["oy-prod", "load-test"]}})
+    s = network(provider={"vultr": {"token_file": "t", "tags": ["tui-test", "load-test"], "throwaway": True}})
+    assert s.providers["vultr"].throwaway
+
+
+def test_node_checks():
+    with pytest.raises(SystemExit, match="role"):
+        network(node=[{"id": "hub-1", "zone": "a", "ssh": "root@x", "role": "observer"}])
+    with pytest.raises(SystemExit, match="region and plan"):
+        network(node=[{"id": "hub-1", "zone": "a", "provider": "vultr"}])
+    with pytest.raises(SystemExit, match="no \\[provider.hetzner\\]"):
+        network(node=[{"id": "hub-1", "zone": "a", "provider": "hetzner", "region": "x", "plan": "y"}])
+
+
+def test_cloud_init_has_keys_firewall_upgrades_swap_and_no_password():
+    text = provider.cloud_init(["ssh-ed25519 AAAA one", "ssh-ed25519 BBBB two"], swap_mb=512)
+    assert text.startswith("#cloud-config\n")
+    assert "ssh_pwauth: false" in text and "PasswordAuthentication no" in text
+    assert "      ssh-ed25519 AAAA one\n      ssh-ed25519 BBBB two" in text
+    assert "package_upgrade: true" in text and "unattended-upgrades" in text
+    assert f"size: {512 * 1024 * 1024}" in text
+    assert "[ufw, allow, 22/tcp]" in text and "[ufw, --force, enable]" in text
+    assert "set-ntp" in text
+
+
+def add_plan(s, mesh="100.64.0.4:7400"):
+    a = addnode.Add(s, "hub-4", dry_run=True)
+    a.n.ssh = "root@192.0.2.4"
+    a.n.mesh = a.n.mesh_listen = mesh
+    return a, a.stage1(), a.stage2()
+
+
+def test_the_plan_upgrades_joins_as_learner_then_ingress_then_checks():
+    a, one, two = add_plan(network())
+    titles = [st.title for st in one]
+    assert titles.index("full upgrade (reboot if required)") < titles.index("up")
+    assert one[-1].capture == "tailscale-ip"
+    phases = [st.phase for st in two]
+    titles = [st.title for st in two]
+    assert titles[0] == "hub-4 stays a learner (the mesh's voter seats are taken)"
+    assert two[0].node.id == "hub-1"
+    # the role is checked once the node is online, before sync, backups and long before any tunnel traffic
+    assert titles.index("bring online") < titles.index("hub-4 is a learner") < titles.index("main sync")
+    assert phases.index("ingress") > phases.index("media") > phases.index("sync")
+    assert two[-1].phase == "check"
+    # the connector only after the health check: the start step runs the check first
+    start = next(st for st in two if st.title.startswith("into rotation"))
+    assert start.script.index(steps.CHECK) < start.script.index("systemctl start cloudflared-oy")
+
+
+def test_the_new_node_takes_hub_toml_and_tables_from_the_source_and_the_pinned_binary():
+    a, _, two = add_plan(network())
+    by = {st.title: st for st in two}
+    assert by["read hub.toml (hub-1)"].node.id == "hub-1"
+    assert by["the mesh's tables (from hub-1)"].script.startswith("sed -n '/^\\[tables\\./,$p' /etc/oy/murmur.toml")
+    kinds = [k for k, _ in by["murmur.toml"].stdin[1]]
+    assert kinds == ["text", "value"]
+    header = by["murmur.toml"].stdin[1][0][1]
+    assert 'listen = "100.64.0.4:7400"' in header and 'seeds = ["100.64.0.1:7400"]' in header
+    assert "[tables." not in header
+    binary = by["hub binary (checksum checked on the node)"]
+    assert "sha256sum -c" in binary.script and "cd" * 32 in binary.script
+    unit = by["systemd unit"].stdin[1]
+    assert "Requires=oy.socket" in unit
+
+
+def test_ingress_forwards_ports_to_the_source_admitting_only_this_node():
+    a, _, two = add_plan(network())
+    expose = [st for st in two if st.node.id == "hub-1" and st.phase == "ingress"]
+    assert len(expose) == 2
+    assert "ListenStream=100.64.0.1:8081" in expose[0].script and "IPAddressDeny=any" in expose[0].script
+    assert "IPAddressAllow=100.64.0.4" in expose[0].script
+    forward = [st for st in two if st.node.id == "hub-4" and st.title.endswith("(proxy)")]
+    assert "systemd-socket-proxyd --connections-max=512 100.64.0.1:8081" in forward[0].stdin[1]
+    token = next(st for st in two if st.title == "the tunnel's token (root only)")
+    assert token.stdin == ("secret", "tunnel-token")
+    assert "0600" in token.script
+
+
+def test_no_secret_on_a_command_line():
+    a, one, two = add_plan(network())
+    for st in one + two:
+        if st.stdin and st.stdin[0] == "secret":
+            assert "cat" in st.script or "$(cat)" in st.script or "read" in st.script
+
+
+def test_a_voter_node_has_no_learner_guard_and_checks_for_follower():
+    s = network()
+    s.node("hub-4").role = "voter"
+    a, _, two = add_plan(s)
+    assert not any("stays a learner" in st.title for st in two)
+    role = next(st for st in two if st.title == "hub-4 is a voter")
+    assert "leader|follower" in role.script
+
+
+def test_tunnel_token_from_an_environment_line(monkeypatch):
+    import base64
+    import subprocess
+    token = "eyJh" + "x" * 60
+    out = f"OTHER=1\nT={base64.b64encode(token.encode()).decode()}\n"
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, out, ""))
+    assert addnode.tunnel_token(network().ingress) == token
+
+
+def test_snippet_names_what_the_config_needs():
+    s = network()
+    n = s.node("hub-4")
+    n.ssh, n.mesh = "root@192.0.2.4", "100.64.0.4:7400"
+    text = addnode.snippet(n)
+    assert 'role = "learner"' in text and 'mesh = "100.64.0.4:7400"' in text and "ingress = true" in text

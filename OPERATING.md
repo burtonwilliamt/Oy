@@ -66,6 +66,27 @@ every step with `sudo -n`.
 Every step is an idempotent shell snippet: after a failure, fix the cause and run the same command again.
 Once done, oy-deploy prints the `[[node]]` entry to add to your config.
 
+### add NAME: a node of the network config, complete
+
+`oy-deploy add hub-4 [--yes] [--dry-run]` takes `[[node]] id = "hub-4"` from the config and does everything:
+
+| Step | What |
+|---|---|
+| preflight (here) | the binary's SHA-256 against `binary_sha256`; the operator key, the Tailscale auth key (`tailscale_auth_key_command`, `$OY_DEPLOY_TS_AUTHKEY` or a prompt), the tunnel token (`[ingress] token_command`): read into memory only; for a learner: the mesh's voter seats are taken (else refused before a server is bought) |
+| server | `provider = "vultr"`, `region`, `plan`: created through the API with cloud-init (the operator's SSH keys from `ssh-add -L`, no password login, ufw, unattended-upgrades, NTP, swap, sysctl), label `<label_prefix><id>`, the provider's `tags` (never the test tag `load-test`); found again by its label on a re-run. Without a provider: the server at `ssh` is adopted |
+| stage 1 | `base` (as for every node), a full upgrade and a reboot if one is required, Tailscale; then the node's mesh address (its tailnet address, or the provider's) |
+| stage 2 | the pinned binary (checksum checked again on the node), `hub.toml` and the mesh's tables from the source node, `oy.socket` + `oy.service`, keys, `oy.env` and credentials from the source node (through memory), the operator-signed join, **the role checked** (a learner that came up a voter fails here, before any traffic), sync, media, backups |
+| ingress | the ports of the tunnel's other routes (`forward`) passed to `forward_to` over the mesh network (there: a socket on its mesh address that admits the ingress nodes only, `IPAddressAllow`), cloudflared and its token (root only), `oy-ingress-check` (hub answers, member, lag ≤ `max_lag`), the connector started only once the check passes, and `oy-ingress-watch.timer` (every 15 s: healthy → connector on; three failed checks → off, out of rotation) |
+| final check | member, role, lag, the hub under the tunnel's hostname, the forwarded ports, the connector's connections, the backup timer |
+
+Every step is idempotent: run the same command again after fixing a failure. `remove NAME` is the reverse: out of
+rotation, `oy remove` on a member, the hub off, the source's forwarding for it gone, the server deleted at the provider
+(`--keep-server` to keep it).
+
+**Learners stay learners only while the voter seats are taken.** Murmur (58fccc4) makes the first `voters` live
+members voters and has no per-node pin; `add` refuses a learner while the mesh has fewer members than its leader's
+`voters`, and fails it if it came up a voter anyway.
+
 ### A lost or restored node never comes back
 
 A node's Murmur state (its data dir, `node.key` in it) is its own and is never restored, copied or reused:

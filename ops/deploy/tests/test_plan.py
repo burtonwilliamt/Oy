@@ -60,7 +60,9 @@ def test_add_dry_run_prints_every_step_in_order(tmp_path, capsys, monkeypatch):
     assert "# [join] node key on hub-3 -- hub-3, ssh root@192.0.2.30" in out
     assert "runuser -u yo -- env YO_CONFIG=/etc/yo/hub.toml" in out and "/opt/yo/oy node-key new" in out
     assert "# [join] contact: hub-1's address and key id -- hub-1, ssh root@192.0.2.10" in out
-    assert "printf '%s=%s\\n' hub-1:7400" in out and ".key_id // empty" in out
+    # the key id read with python3 (on every Ubuntu), not jq (an in-place node was never provisioned with it)
+    assert "printf '%s=%s\\n' hub-1:7400" in out and 's.get("key_id")' in out
+    assert "| jq " not in out
     assert "# [join] sign the join authorization (here, operator key) -- operator, locally" in out
     assert "authorize --operator-key - " in out and f"--pin {PIN}" in out and "--name hub-3 --mesh test" in out
     assert "# stdin: operator-key (secret from the operator, not shown)" in out
