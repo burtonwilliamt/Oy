@@ -13,7 +13,6 @@ from pathlib import Path
 
 from .config import (
     BACKUP_SCRIPT,
-    BACKUP_UNIT,
     ENV_FILE,
     KEYS,
     LEGACY_APP_FILES,
@@ -143,8 +142,8 @@ def node_files(s: Settings, n: Node, peers: list[Node], binary: str) -> list[Ste
         Step("node", "hub.toml", n, put(f"{n.etc}/hub.toml"), stdin=("text", hub_toml(s, n))),
         Step("node", "murmur.toml", n, put(f"{n.etc}/murmur.toml"),
              stdin=("text", murmur_toml(s, n, peers))),
-        Step("node", "systemd unit", n, put(f"/etc/systemd/system/{SERVICE}.service", "0644", "root")
-             + f"\nsystemctl daemon-reload\nsystemctl enable {SERVICE}\n", stdin=("text", unit(n, s))),
+        Step("node", "systemd unit", n, put(f"/etc/systemd/system/{n.service}.service", "0644", "root")
+             + f"\nsystemctl daemon-reload\nsystemctl enable {n.service}\n", stdin=("text", unit(n, s))),
     ]
 
 
@@ -250,11 +249,11 @@ def join(s: Settings, src: Node, n: Node) -> list[Step]:
     trust(s)
     state = f"{n.data}/murmur"
     start = f"""if [ -e {q(state + '/synchronized.db')} ] && [ -e {q(n.data + '/murmur.last-run')} ]; then
-  echo "already a member"; cat >/dev/null; systemctl start {SERVICE}; exit 0
+  echo "already a member"; cat >/dev/null; systemctl start {n.service}; exit 0
 fi
 install -d -m 0700 /run/oy-deploy
 umask 077; {{ printf 'YO_MURMUR_JOIN='; cat; echo; }} > /run/oy-deploy/join.env
-systemctl restart {SERVICE}
+systemctl restart {n.service}
 """
     return [
         Step("join", f"node key on {n.id}", n, node_key(n), capture="node-key"),
@@ -390,11 +389,11 @@ def backup_plan(s: Settings, n: Node) -> list[Step]:
                          stdin=("file", str(Path(b.rclone_conf).expanduser()))))
     plan += [
         Step("backup", "backup.env", n, put(f"{n.etc}/backup.env", "0600", "root"), stdin=("text", b.env())),
-        Step("backup", f"{BACKUP_UNIT}.service", n, put(f"/etc/systemd/system/{BACKUP_UNIT}.service", "0644", "root"),
+        Step("backup", f"{n.service}-backup.service", n, put(f"/etc/systemd/system/{n.service}-backup.service", "0644", "root"),
              stdin=("text", service)),
-        Step("backup", f"{BACKUP_UNIT}.timer, enabled", n,
-             put(f"/etc/systemd/system/{BACKUP_UNIT}.timer", "0644", "root")
-             + f"\nsystemctl daemon-reload\nsystemctl enable --now {BACKUP_UNIT}.timer\n", stdin=("text", timer)),
+        Step("backup", f"{n.service}-backup.timer, enabled", n,
+             put(f"/etc/systemd/system/{n.service}-backup.timer", "0644", "root")
+             + f"\nsystemctl daemon-reload\nsystemctl enable --now {n.service}-backup.timer\n", stdin=("text", timer)),
     ]
     return plan
 
@@ -402,7 +401,7 @@ def backup_plan(s: Settings, n: Node) -> list[Step]:
 def backup_now(n: Node) -> list[Step]:
     """One backup now, waited for; prints what it uploaded."""
     return [Step("backup", "a backup now", n,
-                 f"systemctl start {BACKUP_UNIT}.service\ncat {q(n.data + '/backup/last.json')}\n")]
+                 f"systemctl start {n.service}-backup.service\ncat {q(n.data + '/backup/last.json')}\n")]
 
 
 def backup_status_script(n: Node) -> str:
@@ -440,7 +439,7 @@ chown -R yo:yo {q(work)}
 {as_yo} env MURMUR_CONFIG={q(n.etc + '/murmur.toml')} {q(n.bin)} migrate --from {q(work + '/export/yo-hub.sqlite')}
 rm -rf {q(work)}
 """, stdin=("file", snapshot_tar)))
-    plan += [Step("restore", "start", n, f"systemctl start {SERVICE}\n"), Step("online", "bring online", n, wait="online")]
+    plan += [Step("restore", "start", n, f"systemctl start {n.service}\n"), Step("online", "bring online", n, wait="online")]
     plan += backup_plan(s, n) if s.backup else []
     return plan
 
@@ -484,7 +483,7 @@ def admin_env(n: Node) -> str:
     return f"""# Written by oy-deploy admin: the admin page reads this Oy node. Secrets stay in {ADMIN_SECRETS}.
 YO_HUB_DB={n.data}/murmur
 YO_HUB_ENV_FILE={n.etc}/{ENV_FILE}
-YO_HUB_UNIT={SERVICE_UNIT}
+YO_HUB_UNIT={n.service}.service
 # The dev hub beside it stays a legacy Yo hub (its database: YO_HUB_DEV_DB in {ADMIN_SECRETS}, as before).
 YO_HUB_DEV_UNIT=yo-hub-dev.service
 YO_HUB_VERSION_FILE={STATUS_DIR}/version
@@ -510,7 +509,7 @@ ReadWritePaths={n.data}/murmur
 def admin_status_unit(n: Node) -> str:
     return f"""[Unit]
 Description=Oy's status for the admin page (oy-deploy admin)
-After={SERVICE_UNIT}
+After={n.service}.service
 
 [Service]
 User={n.run_as or "root"}
@@ -613,7 +612,7 @@ def update_plan(n: Node, binary: str, leave: bool = True) -> list[Step]:
     if leave:
         steps.append(Step("update", "leave: hand over leadership and stray copies", n, mesh_cmd(n, "leave")))
     steps += [
-        Step("update", "restart", n, f"systemctl restart {SERVICE}\n"),
+        Step("update", "restart", n, f"systemctl restart {n.service}\n"),
         Step("online", "wait healthy", n, wait="online"),
         Step("sync", "catch up", n, wait="sync"),
     ]

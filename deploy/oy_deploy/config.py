@@ -99,6 +99,8 @@ class Node:
     data: str = "/var/lib/yo"
     bin: str = "/opt/yo/oy"
     run_as: str = "yo"  # "" runs mesh commands as the SSH user (dev cluster)
+    # Its systemd unit (NAME.service; the backup NAME-backup): "oy-dev" for the dev hub Oy took over in place.
+    service: str = "oy"
 
     @property
     def sudo(self) -> bool:
@@ -328,10 +330,10 @@ BACKUP_UNIT = "oy-backup"
 
 
 def backup_units(n: Node, b: Backup) -> tuple[str, str]:
-    """oy-backup.service (one backup, as root: the snapshot itself runs as the hub's user) and its timer."""
+    """NAME-backup.service (one backup, as root: the snapshot itself runs as the hub's user) and its timer."""
     service = f"""[Unit]
 Description=Oy backup: snapshot, encrypt, upload (oy-deploy)
-After=network-online.target {SERVICE_UNIT}
+After=network-online.target {n.service}.service
 Wants=network-online.target
 ConditionPathExists={n.etc}/backup.env
 

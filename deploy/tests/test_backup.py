@@ -32,6 +32,23 @@ def setup(tmp_path, remote="storagebox:oy"):
     return str(path)
 
 
+def test_a_dev_node_has_its_own_units(tmp_path):
+    """The dev hub Oy took over in place beside live (service = "oy-dev"): its backup, admin and restarts are its own."""
+    path = setup(tmp_path)
+    text = open(path).read().replace('mesh = "192.0.2.10:7400"', 'mesh = "192.0.2.10:7410"\nservice = "oy-dev"\n'
+                                     'etc = "/etc/oy-dev"\ndata = "/var/lib/oy-dev"\nrun_as = "yo-dev"\n'
+                                     'listen = "127.0.0.1:8090"')
+    open(path, "w").write(text)
+    s = config.load(path)
+    n = s.node("hub-1")
+    scripts = "\n".join(st.script + (st.stdin[1] if st.stdin and st.stdin[0] == "text" else "")
+                        for st in steps.backup_plan(s, n) + steps.admin_plan(n) + steps.update_plan(n, "oy"))
+    assert "oy-dev-backup.timer" in scripts and "After=network-online.target oy-dev.service" in scripts
+    assert "YO_HUB_UNIT=oy-dev.service" in scripts and "YO_HUB_DB=/var/lib/oy-dev/murmur" in scripts
+    assert "systemctl restart oy-dev\n" in scripts and "OY_ETC=/etc/oy-dev OY_USER=yo-dev" in scripts
+    assert "oy-backup.timer" not in scripts and "oy.service" not in scripts.replace("oy-dev.service", "")
+
+
 def test_install_sends_only_the_public_key_and_enables_the_timer(tmp_path, capsys):
     path = setup(tmp_path)
     assert cli.main(["--config", path, "backup", "install", "--dry-run"]) == 0
