@@ -119,8 +119,11 @@ class Settings:
     # False: no tailnet; the nodes dial each other's `mesh` addresses (public or a provider's private network) and
     # the firewall admits the mesh port from those hosts only. Murmur's link is mutual TLS by node key either way.
     tailscale: bool = True
-    # Behind Cloudflare (cloudflared on each node to 127.0.0.1): the client's address from CF-Connecting-IP.
-    trust_cloudflare: bool = False
+    # Behind Cloudflare (cloudflared on each node to 127.0.0.1): the client's address from CF-Connecting-IP. On by
+    # default, as production runs: without it every client is 127.0.0.1 and shares one address's limits (10 new
+    # accounts a day per node). The hub listens on 127.0.0.1, so only the node's own processes set that header. Off
+    # only for a network whose clients reach the hub directly.
+    trust_cloudflare: bool = True
     credentials: list = field(default_factory=list)  # of CREDENTIALS: e.g. ["apns.p8", "fcm.json", "assetlinks.json"]
     # The mesh's name ([cluster] mesh): every join authorization names it, and is valid for it only.
     mesh_name: str = ""

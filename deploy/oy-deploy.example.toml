@@ -13,6 +13,7 @@ binary = "target/release/oy" # what add and update install
 timezone = "UTC"
 tailscale_tags = ""              # e.g. "tag:oy-deploy"
 public_ssh = true                # false: SSH only over the tailnet once it is up
+trust_cloudflare = true          # cloudflared on each node: client addresses from CF-Connecting-IP (default)
 
 # [limits] and module switches for every hub.toml (defaults: server/oy.example.toml)
 [limits]

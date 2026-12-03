@@ -74,6 +74,13 @@ def test_unit_passes_every_key_as_credential():
     assert "EnvironmentFile=-/run/oy-deploy/join.env" in u
 
 
+def test_unit_trusts_cloudflared_unless_the_network_says_not():
+    s = settings()
+    assert "Environment=YO_TRUST_CLOUDFLARE=1" in config.unit(s.nodes[0], s)
+    off = config.parse({**RAW, "trust_cloudflare": False})
+    assert "YO_TRUST_CLOUDFLARE" not in config.unit(off.nodes[0], off)
+
+
 def test_unit_does_not_restart_a_node_murmur_refused_for_good():
     u = config.unit(settings().nodes[0])
     assert "Restart=always" in u and "RestartPreventExitStatus=78" in u
