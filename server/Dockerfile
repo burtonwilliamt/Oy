@@ -3,7 +3,7 @@
 FROM rust:1.100.0-slim-trixie AS build
 WORKDIR /yo
 COPY . .
-RUN cargo build --release --locked -p oy
+RUN cargo build --release --locked -p oy-hub --bin oy
 
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
