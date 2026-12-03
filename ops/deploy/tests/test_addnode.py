@@ -172,6 +172,32 @@ def test_tunnel_token_from_an_environment_line(monkeypatch):
     assert addnode.tunnel_token(network().ingress) == token
 
 
+def test_preflight_reads_every_secret_the_plan_needs(monkeypatch, tmp_path):
+    """Every ("secret", NAME) a step of the plan reads is in the preflight's secrets: nothing fails half way."""
+    import subprocess
+    from oy_deploy import cli, offsite
+    binary = tmp_path / "oy"
+    binary.write_bytes(b"x")
+    monkeypatch.delenv("OY_DEPLOY_TS_AUTHKEY", raising=False)
+    monkeypatch.delenv("TS_AUTHKEY", raising=False)
+    s = network(binary=str(binary), binary_sha256="", tailscale_auth_key_command=["op", "item", "get", "x"],
+                backup={"remote": "local", "recipients": "r", "local_dir": str(tmp_path), "offsite": "r2:b/oy",
+                        "offsite_conf_command": ["op", "read", "x"]})
+    monkeypatch.setattr(cli, "operator_key", lambda s: "op-key")
+    monkeypatch.setattr(addnode, "first_line", lambda c, w: "tskey-auth-x")
+    monkeypatch.setattr(offsite, "conf", lambda b: "[r2]\n")
+    monkeypatch.setattr(addnode, "tunnel_token", lambda ig: "eyJ" + "a" * 60)
+    a = addnode.Add(s, "hub-4")
+    a.preflight()
+    a.n.ssh, a.n.mesh = "root@192.0.2.4", "100.64.0.4:7400"
+    needed = set()
+    for st in a.stage1() + a.stage2():
+        parts = st.stdin[1] if st.stdin and st.stdin[0] == "lines" else [st.stdin] if st.stdin else []
+        needed |= {name for kind, name in parts if kind == "secret"}
+    assert needed <= set(a.secrets), needed - set(a.secrets)
+    assert {"operator-key", "tailscale-auth-key", "tunnel-token", steps.OFFSITE_CONF} <= set(a.secrets)
+
+
 def test_snippet_names_what_the_config_needs():
     s = network()
     n = s.node("hub-4")

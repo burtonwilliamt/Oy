@@ -122,6 +122,13 @@ class Add:
                 key = first_line(s.tailscale_auth_key_command, "tailscale_auth_key_command")
             self.secrets["tailscale-auth-key"] = key or getpass.getpass("Tailscale auth key (pre-approved): ")
             self.log("tailscale auth key: read (in memory)")
+        if s.backup and s.backup.offsite:  # the off-site remote's rclone.conf, as `backup install` reads it
+            from . import offsite
+            try:
+                self.secrets[steps.OFFSITE_CONF] = offsite.conf(s.backup)
+            except offsite.Failed as e:
+                raise SystemExit(f"oy-deploy add: {e}") from None
+            self.log("off-site backup credentials: read (in memory)")
         if n.ingress and s.ingress and s.ingress.mode == "token":
             self.secrets["tunnel-token"] = tunnel_token(s.ingress)
             self.log("tunnel token: read (in memory)")
