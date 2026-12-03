@@ -239,31 +239,29 @@ Clients SHOULD fetch the list after registration (a new account after one day) a
 - **Media.** A blob ack means stored, not viewed. Clients SHOULD delete file and key after viewing and SHOULD NOT resend a `Media` among the last 64 per recipient; new members still get theirs.
 
 ```
-Content { uint16 version = 1; uint64 sent_at; uint16 type; opaque body<V>; }
+Frame { uint16 version = 1; uint64 sent_at; uint16 type; opaque body<V>; }
 With { uint16 kind; opaque data<V>; }
 Media { opaque id[16], key[32], sha256[32]; uint32 size; uint16 width, height; }
 GroupTag { opaque key[32]; uint32 revision; }
 Read { optional<UserId> user; optional<GroupIdentifier> group; uint64 through_sent_at; }
 ```
+A message is a `Frame`. OyIP defines the control types below, which every client handles alike, and two attachment kinds every client reads on any app message. Every other type, and every other attachment kind, is the app's (§4.4): Yo's are YoIP's, in the Yo repository (type 1 a Yo, with a photo or a video; type 14 a service's connection).
 
 | Type / kind | Body | Shown | Rule |
 |---|---|---|---|
-| 1 Yo | empty or `With with<V>` | yes | sorted, unique by kind |
-| ↳ `With` 4 photo | `Media` | | ≤ 2048 px; wins over a later video |
-| ↳ `With` 5 video | `Media media; uint32 duration_ms` | | ≤ 10 s, ≤ 9 MB, below `MAX_BLOB_LEN` |
+| app types (1, 3–5, 7, 9, 14 and up) | empty or `With with<V>` | the app's | sorted, unique by kind |
 | ↳ `With` 6 group | `GroupTag` | | §3.4 |
 | ↳ `With` 7 `🔑 profile key` | `opaque key[32]; uint32 generation` | | §3.3 |
+| 2 Profile | `opaque name<1..32>` | no | the sender's display name |
 | 6 Receipt | empty | no | one per contact per sync |
 | 8 Group | `GroupTag` | no | change notice (§3.4) |
 | 10 ProfileKey | `opaque key[32]` | no | §3.3 |
-| 11 Probe, 12 ProbeReply | `opaque token[32]` | no | PING; no events or state |
+| 11 Probe, 12 ProbeReply | `opaque token[32]` | no | round trip; no events or state |
 | 13 Sync | `uint8 kind`, body | no | own account only |
-| 14 Connect | `uint8 kind; opaque code[32]` | no | services; matched by code |
 
 - Sync kinds: 0 Read (`Read reads<V>`, 1–100; clears sibling notifications through `sent_at`) · 1 StorageChanged (§4.3) · unknown: skipped, kept.
-- Connect kinds: 0 connect by link code · 1 end by fresh code · 2 connected · 3 refused · 4 ended · 5 decline without reply.
-- Reserved: types 2, 3–5, 7; `With` 1–3. Receivers MUST reject an unknown version; unknown types and kinds follow §4.1.
-- View-once media uses a fresh ChaCha20-Poly1305 key, zero nonce and empty AAD (§4.3); the blob holds only ciphertext. Receivers MUST check sizes against the decoded bytes. The app's list is not protocol (`app/core/product/src/list.rs`).
+- Receivers MUST reject an unknown version; unknown types and kinds follow §4.1.
+- Media a message names uses a fresh ChaCha20-Poly1305 key, zero nonce and empty AAD (§4.3); the blob holds only ciphertext. Receivers MUST check sizes against the decoded bytes.
 
 **Decryption errors.** The receiver asks the sender to start over. Senders resend only their own, still-held content (§5).
 ```mermaid
@@ -353,15 +351,7 @@ sequenceDiagram
 - `GroupAnswer` returns endorsements for keyed entries in order, valid 25–49 h (zkgroup `default_expiration`). Clients SHOULD refresh with < 1 h left and MUST refresh after `403`.
 - Receivers SHOULD hold ≤ 64 Yos for an unknown group or newer revision and fetch after the inbox read. They MUST accept a nonmember tag at most one revision ahead, MUST drop nonmember Yos and MUST skip undecryptable entries. `403` or `404` marks the group left. Clients SHOULD track ≤ 256 groups per device.
 ### 3.5 Services
-Services are bots whose Yo account lives on our server. They are **not end-to-end** with the service: the executor holds the account and decrypts what you send it. A script decides the answer; it gets no keys, no network and not who you are.
-```
-Yo        phone ◄─encrypted─► hub ◄─► executor ◄─► script
-Bridge    other service ──► api.justyo.app/NAME/… ──► entrance ──► executor ──► script
-```
-- The executor MUST keep per Yo only service, direction and time. It MAY keep the user id only while a reminder waits or for a connected user; a finished reminder's user stays readable 7 days, then only the count remains.
-- Content MUST NOT be stored; the script answers and its input is discarded.
-- Bridges: a connection stores only hashes of the call secret and the id the other side knows; connect requests expire after 600 s, OAuth codes after 300 s. For a connected user the executor keeps the last 50 items for the other side to fetch.
-- Each service declares its names, triggers and allowed calls in its manifest (`yo-services`); anything else is refused.
+Helpers an app runs on servers (bots) are clients with accounts of their own in that app (§4.4): the hub treats them as any client. What they keep and how they answer is the app's (Yo's services: YoIP). Whoever writes to a bot is end to end with the bot's account, not with a person.
 ## 4. Net
 ### 4.1 Transport
 The hub is reached only over HTTPS (plain HTTP redirects, HSTS 6 months).

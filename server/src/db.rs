@@ -17,7 +17,7 @@ use schema::{
 
 use oyip::net::api;
 use oyip::net::handle::{KIND_ACCOUNT_KEY, KIND_USER, KIND_USERNAME};
-use oyip::seal::content::BlobId;
+use oyip::seal::control::BlobId;
 use oyip::{DeviceId, UserId, KEY_LEN};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 

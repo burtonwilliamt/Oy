@@ -12,7 +12,7 @@
 //! this hub is gone for good the photo still goes with its time. Every hub settles its own such notes.
 use super::{array, Db};
 use crate::murmur::statement;
-use oyip::seal::content::BlobId;
+use oyip::seal::control::BlobId;
 use oyip::{DeviceId, UserId};
 use rusqlite::params;
 

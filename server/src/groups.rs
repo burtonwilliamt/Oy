@@ -9,7 +9,7 @@ use axum::http::StatusCode;
 use bytes::Bytes;
 use libsignal_protocol::{Aci, Pni, ServiceId};
 use oyip::net::api::{self, GroupAction, GroupAnswer, GroupMember, GroupState, NewGroup, NewMember};
-use oyip::seal::content::MAX_GROUP;
+use oyip::seal::control::MAX_GROUP;
 use oyip::{decode, encode, UserId, VLBytes};
 use zkgroup::auth::{AnyAuthCredentialPresentation, AuthCredentialWithPniZkcResponse};
 use zkgroup::groups::{GroupPublicParams, GroupSendDerivedKeyPair, GroupSendEndorsementsResponse, UuidCiphertext};

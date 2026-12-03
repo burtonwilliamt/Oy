@@ -412,7 +412,7 @@ impl AppConfig {
             name: name.into(),
             disabled: false,
             limits: Limits::unlimited(),
-            group_size: oyip::seal::content::MAX_GROUP,
+            group_size: oyip::seal::control::MAX_GROUP,
             total_accounts: None,
             total_blob_bytes: None,
             min_app: Vec::new(),

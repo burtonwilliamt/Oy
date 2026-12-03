@@ -18,7 +18,7 @@ pub mod net {
 pub mod seal {
     pub mod aead;
     pub mod backup;
-    pub mod content;
+    pub mod control;
     pub mod envelope;
     pub mod media;
     pub mod sealed;

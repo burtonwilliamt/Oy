@@ -3,7 +3,31 @@ use crate::{sha256, Error};
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::ChaCha20Poly1305;
 
-pub use crate::seal::content::Media;
+use serde::{Deserialize, Serialize};
+
+/// A photo, video or file a message names: a blob at the hub (spec 4.3), encrypted under `key` (ChaCha20-Poly1305,
+/// nonce zero: the key is used once); `sha256` and `size` are the ciphertext's. Only the receiver's devices learn the
+/// key.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Media {
+    pub id: crate::seal::control::BlobId,
+    pub key: [u8; 32],
+    pub sha256: [u8; 32],
+    pub size: u32,
+    pub width: u16,
+    pub height: u16,
+}
+
+/// No key in a log.
+impl std::fmt::Debug for Media {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Media")
+            .field("size", &self.size)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish_non_exhaustive()
+    }
+}
 
 /// ChaCha20-Poly1305's tag.
 const TAG: usize = 16;
@@ -19,7 +43,7 @@ pub fn seal(
     width: u16,
     height: u16,
     key: impl FnOnce() -> [u8; 32],
-    id: impl FnOnce() -> crate::seal::content::BlobId,
+    id: impl FnOnce() -> crate::seal::control::BlobId,
 ) -> Result<(Media, Vec<u8>), Error> {
     if plain.is_empty() || plain.len() > MAX_MEDIA_LEN {
         return Err(Error::Size);

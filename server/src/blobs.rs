@@ -13,7 +13,7 @@ use axum::response::Response;
 use bytes::Bytes;
 use futures_core::Stream;
 use oyip::net::api::HEADER_BODY_HASH;
-use oyip::seal::content::{BlobId, BLOB_ID_LEN};
+use oyip::seal::control::{BlobId, BLOB_ID_LEN};
 use oyip::{net::limits, UserId};
 use std::collections::HashSet;
 use std::io;
