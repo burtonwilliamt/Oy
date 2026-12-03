@@ -15,7 +15,7 @@ id = "hub-2"
 zone = "us"
 ssh = "admin@192.0.2.20"
 """
-SECRET = "tskey-auth-NEVER-PRINTED"
+SECRET = "test-auth-key-NEVER-PRINTED"
 
 
 def write_config(tmp_path):
