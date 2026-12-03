@@ -108,9 +108,19 @@ fn config(config_arg: Option<&str>) -> Result<(Config, String, Option<std::path:
     let path = hub_config_path(config_arg);
     let file_config = path.as_ref().map(|path| read_file_config(path)).transpose()?;
     let base = path.as_deref().and_then(|p| p.parent()).unwrap_or(std::path::Path::new(".")).to_path_buf();
+    // A join authorization (`oy authorize`): its text in YO_MURMUR_JOIN (oy-deploy's join.env), or a file.
+    let join = match (var("YO_MURMUR_JOIN"), var("YO_MURMUR_JOIN_FILE")) {
+        (Some(_), Some(_)) => return Err("YO_MURMUR_JOIN and YO_MURMUR_JOIN_FILE: set one".into()),
+        (Some(text), None) => Some(text),
+        (None, Some(file)) => Some(std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?),
+        (None, None) => None,
+    };
+    if var("YO_MURMUR_INVITE_FILE").is_some() {
+        eprintln!("oy: YO_MURMUR_INVITE_FILE is ignored: invites are gone (oy node-key new, oy authorize)");
+    }
     let node_config = node_config_path(path.as_deref()).map(|config| oy_hub::config::MurmurConfig {
         config,
-        join: var("YO_MURMUR_JOIN"),
+        join,
         new_mesh: var("YO_MURMUR_NEW_MESH").as_deref() == Some("1"),
     });
     let credential = |env: &str, name: &str| var(env).map(std::path::PathBuf::from).unwrap_or_else(|| base.join(name));
@@ -571,12 +581,55 @@ async fn main() {
     {
         return or_exit(tool(&args));
     }
-    if let Some((command, args)) = args
-        .split_first()
-        .filter(|(cmd, _)| matches!(cmd.as_str(), "invite" | "leave" | "remove" | "status" | "reload"))
+    // The operator's machine: the operator key and the join authorizations it signs (no node config).
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["operator-key", rest @ ..] => {
+            let pin = or_exit(oy_hub::ops::operator_key_command(rest).map_err(|e| e.to_string()));
+            if rest.first() == Some(&"new") {
+                eprintln!(
+                    "oy: operator key written to {}: keep it in a password manager and delete the file; pin it in \
+                     every node's murmur.toml: [cluster] operator_keys = [\"{pin}\"]",
+                    rest[1]
+                );
+            }
+            println!("{pin}");
+            return;
+        }
+        ["authorize", rest @ ..] => {
+            let text = or_exit(oy_hub::ops::authorize(rest).map_err(|e| e.to_string()));
+            if !text.is_empty() {
+                println!("{text}");
+            }
+            return;
+        }
+        ["invite", ..] => {
+            return or_exit(Err("invites are gone: the new node makes its key (`oy node-key new` there), the \
+                 operator signs a join authorization for it on their own machine (`oy authorize`, or `oy-deploy add`) \
+                 and the new node starts with it in YO_MURMUR_JOIN"
+                .into()))
+        }
+        _ => {}
+    }
+    // This node's Murmur key, made on its machine before it joins (its key id is what an authorization names).
+    if let ["node-key", args @ ..] = words.as_slice() {
+        const USAGE: &str = "usage: oy node-key new|public [--config DIR]";
+        let config_arg = match args {
+            [_] => None,
+            [_, "--config", path] => Some(*path),
+            _ => return or_exit(Err(USAGE.into())),
+        };
+        let path = or_exit(
+            node_config_path(hub_config_path(config_arg).as_deref()).ok_or_else(|| "missing Murmur config".to_owned()),
+        );
+        println!("{}", or_exit(oy_hub::ops::node_key(args[0], &path).map_err(|e| e.to_string())));
+        return;
+    }
+    if let Some((command, args)) =
+        args.split_first().filter(|(cmd, _)| matches!(cmd.as_str(), "leave" | "remove" | "status" | "reload"))
     {
         const USAGE: &str =
-            "usage: oy {invite|leave|remove NODE|remove --id ID --generation G|status --json|reload} [--config DIR]";
+            "usage: oy {leave|remove NODE|remove --id ID --generation G|status --json|reload} [--config DIR]";
         // The command as the running hub takes it, and what is left for `--config`.
         let (sent, args): (Vec<&str>, Option<&[String]>) = match (command.as_str(), args) {
             ("status", [flag, rest @ ..]) if flag == "--json" => (vec!["status"], Some(rest)),
@@ -641,13 +694,6 @@ async fn main() {
     if let Err(error) = hub.note_apps() {
         eprintln!("oy: noting the apps in the mesh: {error}");
     }
-    // Once per data dir: the file stays, and the variable often stays in the unit. Asking again on every start
-    // would fail at `write_new` (exit 2, restarted every two seconds for good).
-    if let Some(path) = var("YO_MURMUR_INVITE_FILE").filter(|path| !std::path::Path::new(path).exists()) {
-        let node = or_exit(hub.murmur().ok_or_else(|| "invite requires MURMUR_CONFIG".to_owned()));
-        let token = or_exit(node.invite().await.map_err(|err| err.to_string()));
-        or_exit(write_new(&path, token.as_bytes(), None));
-    }
     let listener = match or_exit(from_systemd()) {
         Some(listener) => {
             eprintln!("oy: listening on the socket from systemd");
@@ -690,7 +736,10 @@ async fn main() {
     if left.load(std::sync::atomic::Ordering::SeqCst) {
         // Like a removed node: starting again cannot serve (Murmur refuses it), so 78, which the units do not
         // restart; 0 would be restarted by `Restart=always` only to be refused.
-        eprintln!("oy: this node left the mesh; it serves again only after joining with a new token");
+        eprintln!(
+            "oy: this node left the mesh; its key never joins again: it serves again only from an empty data dir, \
+             with a new node key and a new join authorization"
+        );
         std::process::exit(78);
     }
 }

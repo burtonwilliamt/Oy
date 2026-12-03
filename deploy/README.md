@@ -19,7 +19,25 @@ oy-deploy update --all --dry-run                 # blocked without --dry-run
 [oy-deploy.example.toml](oy-deploy.example.toml). Hostnames, addresses and tailnet names live there only, never in
 the repo. Secrets live nowhere: the Tailscale auth key comes from `OY_DEPLOY_TS_AUTHKEY` / `TS_AUTHKEY` or is typed
 into the TUI and goes to the server over SSH stdin; the hub's keys go from the existing node to the new one
-through memory.
+through memory; the operator key never leaves this machine (below).
+
+### The mesh's trust: node keys and the operator key
+
+Murmur's nodes speak TLS 1.3 with ML-KEM-1024 only and know each other by ML-DSA-87 node keys; nobody joins
+without a join authorization signed by an operator key the nodes pin. The config says:
+
+| Key | What |
+|---|---|
+| `mesh_name` | the mesh's name (`[cluster] mesh`); an authorization is for this mesh only |
+| `operator_keys` | SHA-256 pins (hex) of the operator keys whose authorizations the nodes take (`[cluster] operator_keys`); a second pin is how a new operator key comes in (rotation: pins in the config, every node's `murmur.toml` again, a restart each) |
+| `operator_key_command` | a command that prints the operator key (its seed, hex), e.g. `["op", "read", "op://Private/oy-operator-key/password"]`; else `$OY_DEPLOY_OPERATOR_KEY`, else a prompt (or the TUI's field) |
+| `local_binary` | an `oy` that runs on this machine, to sign (default: `binary`) |
+| `authorization_valid` | how long an authorization admits its node (default `1h`) |
+
+The operator key is made once, on the operator's machine: `oy operator-key new op.key` prints its pin; put the file's
+one line (the seed) into the password manager, delete the file, and the pin into `operator_keys`. It is held in
+memory only to sign, never written to disk, never sent to a server. A node's key is made on that node
+(`oy node-key new`) and never leaves it.
 
 SSH logins are key-based (`ssh` with `BatchMode`, one shared connection per host). A login other than root runs
 every step with `sudo -n`.
@@ -30,9 +48,12 @@ every step with `sudo -n`.
 |---|---|---|
 | base | new | packages, user `yo`, SSH by key only, ufw (all in on `tailscale0`, SSH public unless `public_ssh = false`), unattended-upgrades for every origin with a reboot time per node (staggered 20 min, so two nodes never reboot together) |
 | tailscale | new | install, `tailscale up --auth-key=file:…` (a file in `/run`, removed at once), hostname = node id |
-| node | new | `/opt/yo/oy`, `/etc/yo/hub.toml` (Oy: listen, `[limits]`, modules), `/etc/yo/murmur.toml` (`[node]`, `[cluster]` voters and the other nodes as seeds, the tables of [`server/murmur.toml`](../server/murmur.toml)), the keys (`hub.key`, `server.cert`, `zk.params`, `ohttp.key`, copied from the existing node), `oy.service` |
-| join | existing, new | `oy invite` on the existing node; the token into `/run/oy-deploy/join.env` (`YO_MURMUR_JOIN`) on the new one, start |
-| online | new | wait until the hub answers and has a Raft role; drop the used token |
+| node | new | `/opt/yo/oy`, `/etc/yo/hub.toml` (Oy: listen, `[limits]`, modules), `/etc/yo/murmur.toml` (`[node]`, `[cluster]` mesh, operator keys, voters and the other nodes as seeds, the tables of [`server/murmur.toml`](../server/murmur.toml)), the keys (`hub.key`, `server.cert`, `zk.params`, `ohttp.key`, copied from the existing node), `oy.service` |
+| join | new | `oy node-key new` as user `yo` (a key there from a try before is kept): its key id |
+| join | existing | its mesh address and key id (`oy status --json`: `key_id`) |
+| join | here | `oy authorize` with the operator key on stdin: this key may join this mesh as this node id, through the existing node, for `authorization_valid`; refused unless the key is one of `operator_keys` |
+| join | new | the authorization into `/run/oy-deploy/join.env` (`YO_MURMUR_JOIN`) over SSH stdin, start |
+| online | new | wait until the hub answers and has a Raft role; drop the used authorization |
 | sync | new | wait for the main sync |
 | media | new | the countdown until media distribution starts (always after the main sync), then its progress |
 
@@ -48,11 +69,13 @@ A node's Murmur state (its data dir, `node.key` in it) is its own and is never r
   and log entries the mesh counted; Murmur refuses most of them itself, but not every one (a copy of the founder's
   single-node image, a copy younger than its last mark).
 - **A lost or restored node is removed and joins anew**: `oy remove NAME` on another node, then delete the
-  node's whole data dir (`node.key` included) and `oy-deploy add` it again: a NEW key, an EMPTY data dir, a new invite.
+  node's whole data dir (`node.key` included) and `oy-deploy add` it again: a NEW key, an EMPTY data dir, a new
+  authorization. A key that was ever a member never joins again: Murmur's leader refuses it ("was a member").
 - **The hub refuses at start (exit 78, not restarted)** a data dir marked `restored-from-backup` (in it or beside
   it: put that file there if you ever restored one by hand), a data dir older than the runs it recorded beside
-  itself (`<data dir>.last-run`, written at start and every minute), and a `node.key` without its data (a lost disk
-  with the key kept). The join step refuses the marker and a lone `node.key` before it asks for an invite.
+  itself (`<data dir>.last-run`, written at start and every minute), and a `node.key` without its data on a start
+  that does not join (a lost disk with the key kept). The join step refuses the marker before it makes a key; a join
+  with a kept key of a member is refused by the mesh (exit 78, "was a member").
 - **Not caught** by those checks: a whole-machine or whole-volume snapshot (the data dir and its ledger restored
   together) and a copy younger than the ledger's last write (at most a minute). The rule covers them: never restore.
 
@@ -133,7 +156,7 @@ if any node is unreachable or down. `--json` for scripts, `--watch` for the TUI.
 
 oy-deploy talks to the running hub as user `yo` with `YO_CONFIG` and `MURMUR_CONFIG` set:
 
-- `oy invite`: prints a join token (Murmur's admin socket in `data_dir`)
+- `oy node-key new|public`: makes this node's key in its data dir (never over one) / prints its key id
 - `oy leave`: hands over, then the hub stops
 - `oy remove NAME` (on another node): removes the member of that name by its member id and generation and names
   both; after an unknown outcome check `oy status --json`, then repeat only with
@@ -141,9 +164,14 @@ oy-deploy talks to the running hub as user `yo` with `YO_CONFIG` and `MURMUR_CON
 - `oy status --json`: one line, e.g.
   `{"role":"leader","lag":0,"sync":{"done":120,"total":120},"media":{"starts_in":0,"done":7,"total":9}}`
   (also `member_id`, `generation`, `leaving`, `leader_heard_ms`, `read_barrier_failed` (Murmur's reason and how long
-  ago), `upgrade` (`safe` and its `blockers`), and `handover_pending`: rows a leaving or removed node still hands over, null if none);
+  ago), `upgrade` (`safe` and its `blockers`), `handover_pending`: rows a leaving or removed node still hands over, null
+  if none, `key_id` and `addr`: this node's key id and the address the others dial, `trust`: `mesh` and
+  `operator_keys` as its config has them);
   a missing field is shown as `?` and a wait without it falls back to `lag` (sync) or is skipped (media)
-- `YO_MURMUR_JOIN=<token>` at start (exists today)
+- `YO_MURMUR_JOIN=<authorization>` at start (or `YO_MURMUR_JOIN_FILE`); a hub that is a member already starts as
+  that member with it still set
+- on this machine: `oy authorize --operator-key - --node-pub KEYID --name NODE --mesh MESH --via HOST:PORT=KEYID
+  [--valid 1h] [--pin PIN ...]` and `oy operator-key new|public`
 
 ## Try it locally
 

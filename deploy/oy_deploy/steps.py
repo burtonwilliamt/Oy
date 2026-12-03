@@ -1,8 +1,8 @@
 """The plans: lists of idempotent shell snippets, each run on one node over SSH.
 
 A step's stdin is ("text", str), ("file", path), ("secret", name) or ("value", name): a secret comes from the
-operator (never written to disk), a value from an earlier step's captured output. Nothing secret is ever part
-of a command line.
+operator (never written to disk), a value from an earlier step's captured output; ("lines", [(kind, name), ...])
+is several of those, one per line. Nothing secret is ever part of a command line.
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ import shlex
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config import (ENV_FILE, KEYS, LEGACY_APP_FILES, LEGACY_CREDENTIALS, LEGACY_ENV, LEGACY_KEYS, LEGACY_UNIT,
+from .config import (ENV_FILE, trust, KEYS, LEGACY_APP_FILES, LEGACY_CREDENTIALS, LEGACY_ENV, LEGACY_KEYS, LEGACY_UNIT,
                      SERVICE_UNIT, App, Node, Settings, hub_toml, murmur_toml, unit)
 
 SERVICE = "oy"
@@ -23,7 +23,7 @@ class Step:
     title: str
     node: Node
     script: str = ""
-    stdin: tuple[str, str] | None = None
+    stdin: tuple[str, object] | None = None
     capture: str | None = None  # keep stdout under this name (in memory only)
     wait: str | None = None  # "online", "sync" or "media": poll the node's status until done
 
@@ -185,17 +185,53 @@ def app_keys(s: Settings, src: Node, n: Node) -> list[Step]:
 REFUSE_JOIN = "refused: {why}; remove the old member (oy remove {id} on another node), delete {state} entirely " \
     "(node.key included) and add the node again"
 
+# The operator's machine, where a join authorization is signed with the operator key (from the password manager,
+# held in memory): never a server.
+OPERATOR = Node(id="operator", zone="-", ssh="local", run_as="")
 
-def join(src: Node, n: Node) -> list[Step]:
+
+def node_key(n: Node) -> str:
+    """The new node's Murmur key, made on it (`oy node-key new`, as the hub's user): its key id on stdout. A key there
+    already (a join tried before) is kept; if it was a member's (a lost disk with the key kept), the mesh's leader
+    refuses the join ("was a member") and the hub exits 78."""
     state = f"{n.data}/murmur"
     refuse = lambda why: q(REFUSE_JOIN.format(why=why, id=n.id, state=state))  # noqa: E731
-    start = f"""for m in {q(state + '/restored-from-backup')} {q(n.data + '/restored-from-backup')}; do
-  if [ -e "$m" ]; then echo {refuse("the data dir was restored from a backup")} >&2; cat >/dev/null; exit 78; fi
+    owner = f" -o {q(n.run_as)} -g {q(n.run_as)}" if n.run_as else ""
+    return f"""for m in {q(state + '/restored-from-backup')} {q(n.data + '/restored-from-backup')}; do
+  if [ -e "$m" ]; then echo {refuse("the data dir was restored from a backup")} >&2; exit 78; fi
 done
-if [ -e {q(state + '/node.key')} ] && [ ! -e {q(state + '/synchronized.db')} ]; then
-  echo {refuse("node.key without its data (a lost disk)")} >&2; cat >/dev/null; exit 78
-fi
-if [ -n "$(ls -A {q(state)} 2>/dev/null)" ]; then
+install -d -m 0750{owner} {q(n.data)}
+if [ -e {q(state + '/node.key')} ]; then {mesh_cmd(n, "node-key", "public")}; else {mesh_cmd(n, "node-key", "new")}; fi
+"""
+
+
+def contact(src: Node) -> str:
+    """`HOST:PORT=KEYID` of the member to join through: its mesh address and its key id from its running hub."""
+    return f"""s=$({mesh_cmd(src, "status", "--json")}) || {{ echo {q("refused: no status from " + src.id)} >&2; exit 1; }}
+k=$(printf '%s' "$s" | jq -r '.key_id // empty')
+[ -n "$k" ] || {{ echo {q("refused: " + src.id + " names no key id (a hub before Murmur's join authorizations?)")} >&2; exit 1; }}
+printf '%s=%s\\n' {q(src.mesh)} "$k"
+"""
+
+
+def sign(s: Settings, n: Node) -> str:
+    """On the operator's machine: a join authorization for the new node's key, signed with the operator key (stdin's
+    first line; then the node's key id and the contact). `--pin`: only an operator key the mesh pins signs."""
+    oy = q(s.local_binary or s.binary)
+    pins = "".join(f" --pin {q(p)}" for p in s.operator_keys)
+    return f"""IFS= read -r op; IFS= read -r node; IFS= read -r via
+printf '%s\\n' "$op" | {oy} authorize --operator-key - --node-pub "$node" --name {q(n.id)} --mesh {q(s.mesh_name)} \\
+  --via "$via" --valid {q(s.authorization_valid)}{pins}
+"""
+
+
+def join(s: Settings, src: Node, n: Node) -> list[Step]:
+    """The new node makes its key; the operator's machine signs a join authorization for exactly that key (operator
+    key from the password manager, in memory), through `src`; the authorization goes to the new node over SSH
+    stdin (/run/oy-deploy/join.env, YO_MURMUR_JOIN) and the hub joins with it."""
+    trust(s)
+    state = f"{n.data}/murmur"
+    start = f"""if [ -e {q(state + '/synchronized.db')} ] && [ -e {q(n.data + '/murmur.last-run')} ]; then
   echo "already a member"; cat >/dev/null; systemctl start {SERVICE}; exit 0
 fi
 install -d -m 0700 /run/oy-deploy
@@ -203,10 +239,14 @@ umask 077; {{ printf 'YO_MURMUR_JOIN='; cat; echo; }} > /run/oy-deploy/join.env
 systemctl restart {SERVICE}
 """
     return [
-        Step("join", f"invite on {src.id}", src, mesh_cmd(src, "invite"), capture="invite"),
-        Step("join", f"join on {n.id}", n, start, stdin=("value", "invite")),
+        Step("join", f"node key on {n.id}", n, node_key(n), capture="node-key"),
+        Step("join", f"contact: {src.id}'s address and key id", src, contact(src), capture="contact"),
+        Step("join", "sign the join authorization (here, operator key)", OPERATOR, sign(s, n),
+             stdin=("lines", [("secret", "operator-key"), ("value", "node-key"), ("value", "contact")]),
+             capture="authorization"),
+        Step("join", f"join on {n.id}", n, start, stdin=("value", "authorization")),
         Step("online", "bring online", n, wait="online"),
-        Step("online", "drop the used invite", n, "rm -f /run/oy-deploy/join.env\n"),
+        Step("online", "drop the used authorization", n, "rm -f /run/oy-deploy/join.env\n"),
         Step("sync", "main sync", n, wait="sync"),
         Step("media", "media distribution", n, wait="media"),
     ]
@@ -235,7 +275,7 @@ def add_plan(s: Settings, src: Node, n: Node, binary: str) -> list[Step]:
         plan += [Step("join", f"firewall on {p.id}: mesh port from {n.id}", p,
                       f"if command -v ufw >/dev/null; then ufw allow proto tcp from {host} to any port {s.mesh_port}; fi\n")
                  for p in s.nodes if p.id != n.id]
-    plan += join(src, n)
+    plan += join(s, src, n)
     return copies_no_data_dir(plan, n)
 
 
@@ -277,6 +317,7 @@ def found_plan(s: Settings, legacy: Node, n: Node, binary: str) -> list[Step]:
     """A bare server made the first node of a new network from a legacy hub: base, tailscale, the hub's files (no
     seeds: `oy migrate` takes only a first node), every key and the server's settings from the legacy /etc/yo, and an
     empty data dir. It starts nothing: the data comes next (`oy migrate`), then `systemctl start oy`."""
+    trust(s)  # the operator keys pinned from the start: every later node joins with an authorization they sign
     plan = base(s, n) + tailscale(s, n) + node_files(s, n, [n], binary)
     for name, source in LEGACY_KEYS.items():
         plan += copy_value(legacy, n, name, legacy_read(legacy, source), f"{n.etc}/{name}", "0600", "root")

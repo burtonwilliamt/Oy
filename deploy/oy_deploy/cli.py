@@ -6,6 +6,7 @@ import argparse
 import getpass
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -16,6 +17,23 @@ AUTH_KEY_ENV = ("OY_DEPLOY_TS_AUTHKEY", "TS_AUTHKEY")
 
 def auth_key() -> str | None:
     return next((os.environ[k] for k in AUTH_KEY_ENV if os.environ.get(k)), None)
+
+
+OPERATOR_KEY_ENV = "OY_DEPLOY_OPERATOR_KEY"
+
+
+def operator_key(s: config.Settings) -> str | None:
+    """The operator key (its seed, hex) for signing join authorizations here: `operator_key_command`'s first line
+    (a password manager's CLI), else $OY_DEPLOY_OPERATOR_KEY; None: ask. Held in memory only."""
+    if s.operator_key_command:
+        try:
+            r = subprocess.run(s.operator_key_command, capture_output=True, text=True, timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise SystemExit(f"oy-deploy: operator_key_command: {e}") from None
+        if r.returncode != 0:
+            raise SystemExit(f"oy-deploy: operator_key_command: exit {r.returncode}")
+        return (r.stdout.strip().splitlines() or [""])[0].strip()
+    return os.environ.get(OPERATOR_KEY_ENV) or None
 
 
 def new_node(s: config.Settings, ssh: str, ident: str, zone: str) -> config.Node:
@@ -63,6 +81,11 @@ def cmd_add(s: config.Settings, a) -> int:
     secrets = {}
     if not a.dry_run and s.tailscale:
         secrets["tailscale-auth-key"] = auth_key() or getpass.getpass("Tailscale auth key: ")
+    if not a.dry_run:
+        local = s.local_binary or s.binary
+        if not Path(local).is_file():
+            raise SystemExit(f"oy-deploy: {local}: no oy here to sign the join authorization (local_binary)")
+        secrets["operator-key"] = operator_key(s) or getpass.getpass("Operator key (from the password manager): ")
     run.Runner(secrets, dry_run=a.dry_run, timeout=a.timeout, voters=s.voters).run(plan)
     if not a.dry_run:
         print(f"\n{n.id} is in the mesh. Add it to your oy-deploy config:\n\n{snippet(n)}")

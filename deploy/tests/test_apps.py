@@ -18,6 +18,8 @@ alert = "You may have received a Yo"
 """
 
 CFG = """
+mesh_name = "test"
+operator_keys = ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
 [[node]]
 id = "hub-1"
 zone = "eu"

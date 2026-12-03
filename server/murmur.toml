@@ -3,9 +3,12 @@ id       = "hub-1"                 # unique hub-0 through hub-1023
 zone     = "local"                 # failure zone
 listen   = "127.0.0.1:7400"        # peer listener
 data_dir = "murmur-data"      # SQLite files and Raft log
-key      = "node.key"              # generated on first start
+key      = "node.key"              # own ML-DSA-87 key (oy node-key new; the founder's made at found), never copied
 
 [cluster]
+mesh   = "local"                   # the mesh's name; join authorizations name it
+# SHA-256 of each operator public key whose join authorizations count (oy operator-key public); needed for any join
+operator_keys = []
 voters = 3                         # nodes that elect the leader
 seeds  = []                        # bootstrap the first node
 

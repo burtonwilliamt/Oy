@@ -18,9 +18,10 @@ pub async fn request(command: &[&str], config: &Path) -> io::Result<String> {
     let dir = config.node.data_dir;
     let mut stream = match UnixStream::connect(dir.join("admin.sock")).await {
         Err(e) if command == ["leave"] && matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
-            // Nothing to leave: this node left already, or it never had a key. A hub that is stopped, crashed or
-            // refused at start is still a member (a voter, maybe): "ok" would tell the operator it is gone.
-            if dir.join(LEFT).exists() || !dir.join(&config.node.key).exists() {
+            // Nothing to leave: this node left already, or it never joined (no member state; its key may be made
+            // already, `oy node-key new` comes before the join). A hub that is stopped, crashed or refused at start is
+            // still a member (a voter, maybe): "ok" would tell the operator it is gone.
+            if dir.join(LEFT).exists() || !dir.join("synchronized.db").exists() {
                 return Ok("ok".into());
             }
             return Err(io::Error::new(
@@ -39,6 +40,124 @@ pub async fn request(command: &[&str], config: &Path) -> io::Result<String> {
     let mut reply = Vec::new();
     stream.read_to_end(&mut reply).await?;
     serde_json::from_slice::<Result<String, String>>(&reply)?.map_err(io::Error::other)
+}
+
+/// `oy node-key new`: makes this node's Murmur key (the ML-DSA-87 seed, mode 0600) in its data dir, never over one
+/// that is there; `oy node-key public`: its key id. Both print the key id (hex), what a join authorization names.
+/// Every node but a mesh's founder makes its key so, on its own machine, before it joins; the key never leaves it.
+pub fn node_key(command: &str, config: &Path) -> io::Result<String> {
+    let config = load_config(config)?;
+    let path = crate::murmur::node_key_path(&config);
+    match command {
+        "new" => {
+            fs::create_dir_all(&config.node.data_dir)?;
+            fs::set_permissions(&config.node.data_dir, fs::Permissions::from_mode(0o700))?;
+            murmur::new_node_key(&path)
+        }
+        "public" => murmur::node_key_id(&path),
+        _ => Err(io::Error::new(ErrorKind::InvalidInput, "usage: oy node-key new|public [--config DIR]")),
+    }
+}
+
+/// An operator key's text (the seed in hex) from a file, or from stdin for `-` (a password manager's output piped
+/// in: never written to the machine's disk).
+fn operator_key(source: &str) -> io::Result<murmur::OperatorKey> {
+    let text = match source {
+        "-" => io::read_to_string(io::stdin().lock())?,
+        file => fs::read_to_string(file)?,
+    };
+    murmur::OperatorKey::from_text(text.lines().next().unwrap_or(""))
+}
+
+/// `oy operator-key new FILE` (a new operator key: the seed in hex, mode 0600; it prints the pin) and `oy
+/// operator-key public FILE|-` (the pin: SHA-256 of the public key, hex, what `[cluster] operator_keys` lists). The
+/// operator's machine only: the key belongs in a password manager, never on a node.
+pub fn operator_key_command(args: &[&str]) -> io::Result<String> {
+    match args {
+        ["new", file] => murmur::new_operator_key(Path::new(file)),
+        ["public", source] => Ok(operator_key(source)?.pin()),
+        _ => Err(io::Error::new(ErrorKind::InvalidInput, "usage: oy operator-key new FILE | public FILE|-")),
+    }
+}
+
+const AUTHORIZE: &str = "usage: oy authorize --operator-key FILE|- --node-pub KEYID|FILE --name NODE --mesh MESH \
+     --via HOST:PORT=KEYID [--via ...] [--valid 1h] [--pin PIN ...] [--out FILE]";
+
+/// Seconds of "90s", "30m", "1h", "2d".
+fn duration(text: &str) -> io::Result<u64> {
+    let wrong = || io::Error::new(ErrorKind::InvalidInput, format!("{text}: a duration like 1h, 30m or 90s"));
+    let (n, unit) = text.split_at(text.len().saturating_sub(1));
+    let unit = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86400,
+        _ => return Err(wrong()),
+    };
+    n.parse::<u64>().ok().and_then(|n| n.checked_mul(unit)).filter(|&s| s > 0).ok_or_else(wrong)
+}
+
+/// A node key id: 64 hex digits, or a file that holds them (`oy node-key public`'s output).
+fn key_id(text: &str) -> io::Result<Vec<u8>> {
+    let hex = if text.len() == 64 { text.to_owned() } else { fs::read_to_string(text)? };
+    let key = murmur::from_hex(&hex)?;
+    if key.len() != 32 {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "a key id is 64 hex digits (oy node-key public)"));
+    }
+    Ok(key)
+}
+
+/// `oy authorize`, on the operator's machine: signs a join authorization (Murmur's) with the operator key: node key
+/// KEYID may join mesh MESH as NODE until now + `--valid` (1 h by default), through the members `--via` names (their
+/// address and key id, `oy status --json`'s `addr` and `key_id`; the joiner pins them). `--pin`: refuse unless the
+/// operator key is one of these (the mesh's `operator_keys`), so a wrong key from the password manager signs nothing.
+/// Returns the authorization's text, for `YO_MURMUR_JOIN` (or a file for `YO_MURMUR_JOIN_FILE`) on the new node;
+/// nothing with `--out FILE`, a new file it writes instead.
+pub fn authorize(args: &[&str]) -> io::Result<String> {
+    let usage = || io::Error::new(ErrorKind::InvalidInput, AUTHORIZE);
+    let (mut operator, mut node, mut name, mut mesh, mut out) = (None, None, None, None, None);
+    let (mut valid, mut via, mut pins) = (3600, Vec::new(), Vec::new());
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        let value = *it.next().ok_or_else(usage)?;
+        match *flag {
+            "--operator-key" => operator = Some(operator_key(value)?),
+            "--node-pub" => node = Some(key_id(value)?),
+            "--name" => name = Some(value.to_owned()),
+            "--mesh" => mesh = Some(value.to_owned()),
+            "--valid" => valid = duration(value)?,
+            "--out" => out = Some(value.to_owned()),
+            "--pin" => pins.push(value.trim().to_ascii_lowercase()),
+            "--via" => {
+                let (addr, key) = value.rsplit_once('=').ok_or_else(usage)?;
+                via.push(murmur::Contact { addr: addr.to_owned(), key: key_id(key)? });
+            }
+            _ => return Err(usage()),
+        }
+    }
+    let (Some(operator), Some(node), Some(name), Some(mesh)) = (operator, node, name, mesh) else {
+        return Err(usage());
+    };
+    if via.is_empty() || mesh.is_empty() || name.is_empty() {
+        return Err(usage());
+    }
+    if !pins.is_empty() && !pins.contains(&operator.pin()) {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!("the operator key's pin {} is none the mesh trusts ({})", operator.pin(), pins.join(", ")),
+        ));
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?;
+    let grant = murmur::Grant { mesh, node, name, expires: now.as_secs() + valid, via };
+    let text = operator.authorize(&grant)?.to_text()?;
+    if let Some(file) = out {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(file)?;
+        file.write_all(format!("{text}\n").as_bytes())?;
+        return Ok(String::new());
+    }
+    Ok(text)
 }
 
 pub struct Admin {
@@ -111,7 +230,6 @@ impl Admin {
             // Murmur's refusals (a remove or leave that would take away the voters' majority) go back as they are:
             // they name the voters that do not answer and what to do first.
             let result = match cmd.as_slice() {
-                ["invite"] => store.handle.invite().await,
                 ["leave"] => store.handle.leave().await.map(|_| "ok".into()).map_err(|e| {
                     // The node keeps running: perhaps retired already (a voter whose last count could not be made
                     // and whom the leader does not call removed). It answers 503 meanwhile; it is not gone.
@@ -221,8 +339,13 @@ impl Admin {
                     "zone": m.zone, "reachable": m.live, "retired": m.retired})
             })
             .collect();
+        // Who this node is to the mesh: its key id (SHA-256 of its ML-DSA-87 public key, what a join authorization's
+        // `--via` pins) and the address the others dial; the mesh it belongs to and the operator keys it trusts.
+        let contact = node.contact();
+        let trust = json!({"mesh": store.mesh, "operator_keys": store.operator_keys});
         Ok(json!({
             "id": my_name, "member_id": node.id().to_string(), "generation": my_generation, "zone": my_zone, "role": role, "members": members,
+            "key_id": murmur::key_id_hex(&contact.key), "addr": contact.addr, "trust": trust,
             "leaving": node.leaving(), "handover_pending": handover_pending,
             "lag": sync.behind, "sync": {"done": done, "total": committed.max(done)},
             "leader_heard_ms": sync.leader_heard.map(|d| d.as_millis() as u64),

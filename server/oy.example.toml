@@ -2,6 +2,9 @@
 # its name (NAME/server.cert from `oy trust-root server ROOT KEY_ID NAME/server.cert`, NAME/zk.params from
 # `oy zk new NAME/zk.params`), each app's certificate with a key id of its own under the one trust root.
 # `oy reload` (or SIGHUP) reads [apps.*] again; everything else takes a restart.
+# The mesh is murmur.toml's: [cluster] mesh (its name) and operator_keys (the pins of the operator keys whose join
+# authorizations count, `oy operator-key public`); the node key is made on this server (`oy node-key new`) and a
+# new server joins once with YO_MURMUR_JOIN (or YO_MURMUR_JOIN_FILE) = an authorization from `oy authorize`.
 listen = "127.0.0.1:8080"
 
 # The server's own limits and every app's defaults.

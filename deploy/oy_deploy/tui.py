@@ -93,7 +93,7 @@ class Board(App):
     @work(thread=True, exclusive=True, group="plan")
     def execute(self) -> None:
         try:
-            run.Runner(self.secrets, observer=Observer(self)).run(self.plan)
+            run.Runner(self.secrets, observer=Observer(self), voters=self.s.voters).run(self.plan)
             self.call_from_thread(self.finished, "done. q to quit")
         except run.Failed as e:
             self.call_from_thread(self.finished, f"failed: {e}. Fix it and run again (every step is idempotent).")
@@ -130,11 +130,11 @@ class RunApp(Board):
 
 
 class Form(Screen):
-    """The new server: SSH logins, id, zone and the Tailscale auth key (in memory only)."""
+    """The new server: SSH logins, id, zone, the Tailscale auth key and the operator key (in memory only)."""
 
-    def __init__(self, s: config.Settings, a, key: str | None):
+    def __init__(self, s: config.Settings, a, key: str | None, operator: str | None = None):
         super().__init__()
-        self.s, self.a, self.key = s, a, key
+        self.s, self.a, self.key, self.operator = s, a, key, operator
 
     def compose(self) -> ComposeResult:
         ids = ", ".join(n.id for n in self.s.nodes) or "none in the config"
@@ -147,9 +147,12 @@ class Form(Screen):
             yield Label("New node id (hub-0 to hub-1023) and zone")
             yield Input(self.a.id or "", id="id")
             yield Input(self.a.zone or "", id="zone")
-            if not self.key:
+            if not self.key and self.s.tailscale:
                 yield Label("Tailscale auth key (kept in memory, never written)")
                 yield Input(password=True, id="key")
+            if not self.operator:
+                yield Label("Operator key, from the password manager (signs the join here; never written or sent)")
+                yield Input(password=True, id="operator")
             yield Label("", id="error")
             yield Button("Start", variant="primary", id="start")
 
@@ -161,10 +164,13 @@ class Form(Screen):
         except SystemExit as e:
             self.query_one("#error", Label).update(str(e))
             return
-        if not (self.key or v.get("key")):
+        if self.s.tailscale and not (self.key or v.get("key")):
             self.query_one("#error", Label).update("the Tailscale auth key is missing")
             return
-        self.dismiss((src, n, self.key or v["key"]))
+        if not (self.operator or v.get("operator")):
+            self.query_one("#error", Label).update("the operator key is missing")
+            return
+        self.dismiss((src, n, self.key or v.get("key", ""), self.operator or v["operator"]))
 
 
 class AddApp(Board):
@@ -174,11 +180,12 @@ class AddApp(Board):
 
     def on_mount(self) -> None:
         super().on_mount()
-        self.push_screen(Form(self.s, self.a, cli.auth_key()), self.begin)
+        self.push_screen(Form(self.s, self.a, cli.auth_key(), cli.operator_key(self.s)), self.begin)
 
     def begin(self, result) -> None:
-        src, n, key = result
+        src, n, key, operator = result
         self.secrets["tailscale-auth-key"] = key
+        self.secrets["operator-key"] = operator
         if n not in self.nodes:
             self.nodes.append(n)
         self.plan = steps.add_plan(self.s, src, n, self.binary)

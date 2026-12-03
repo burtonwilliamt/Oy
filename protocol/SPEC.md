@@ -385,7 +385,8 @@ envelope = SealedSenderV1(UnidentifiedSenderMessageContent {
 | 🔐 Hub key (+ spare) | Curve25519 XEdDSA | yes, current and spare | signed answers (§4.1) |
 | 🔐 Trust root (+ spare) | Curve25519, kept offline | yes, current and spare | signs the server certificate |
 | 🎟️ Server signing key and its certificate | Curve25519, certificate signed by the trust root | no | signs 🎟️ sender certificates (§4.1) |
-| 🔐 Mesh CA (+ one certificate per server) | Ed25519 X.509, root kept offline | no | mutual TLS between the operator's servers |
+| 🔐 Node key (one per server) | ML-DSA-87 (FIPS 204), made on its server, never copied | no | mutual TLS 1.3 between the operator's servers, ML-KEM-1024 key exchange only; Murmur names a member by the SHA-256 of its public key |
+| 🔐 Operator key (+ a second during a rotation) | ML-DSA-87, in the operator's password manager, never on a server | no; servers pin its SHA-256 | signs a join authorization: this node key may join this mesh under this name until then (Murmur) |
 | 🔐 zkgroup `ServerSecretParams` | zkgroup | public params | group credentials and endorsements (§3.4) |
 | 🔑 APNs key, FCM service account | provider credentials | no | push (§4.2) |
 | 🔑 Play Integrity keys | Google-issued | no | attestation (§4.2) |

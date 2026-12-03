@@ -12,7 +12,7 @@ def local(tmp_path):
     hub = tmp_path / "oy"
     hub.write_text("#!/bin/sh\necho '{\"role\":\"follower\",\"lag\":0,\"sync\":{\"done\":2,\"total\":2}}'\n")
     hub.chmod(0o755)
-    return config.parse({"node": [{"id": "hub-1", "zone": "z", "ssh": "local", "bin": str(hub), "run_as": "",
+    return config.parse({"mesh_name": "test", "operator_keys": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], "node": [{"id": "hub-1", "zone": "z", "ssh": "local", "bin": str(hub), "run_as": "",
                                    "listen": "127.0.0.1:1"}]})
 
 
@@ -43,7 +43,7 @@ def test_add_form_checks_its_fields(tmp_path, monkeypatch):
 
     async def go():
         app = tui.AddApp(s, a, "oy")
-        async with app.run_test() as pilot:
+        async with app.run_test(size=(120, 60)) as pilot:
             await pilot.pause(0.2)
             await pilot.click("#start")
             await pilot.pause(0.1)

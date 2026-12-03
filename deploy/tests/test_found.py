@@ -1,5 +1,8 @@
 """oy-deploy found: the first node of a new network from a legacy Yo hub; oy.env; a network without a tailnet."""
 import subprocess
+import tomllib
+
+import pytest
 
 from oy_deploy import cli, config, run, steps
 
@@ -19,6 +22,8 @@ play_verify_key_file = "yo/play-verify.key"
 """
 
 CFG = """
+mesh_name = "test"
+operator_keys = ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
 tailscale = false
 trust_cloudflare = true
 credentials = ["apns.p8", "fcm.json", "assetlinks.json"]
@@ -118,7 +123,7 @@ def test_add_without_a_tailnet_opens_the_members_firewalls_and_copies_oy_env(tmp
     opens = [st for st in plan if st.title.startswith("firewall on")]
     assert {st.node.id for st in opens} == {"hub-1", "hub-2"}
     assert all("from 192.0.2.30 to any port 7400" in st.script for st in opens)
-    assert titles.index(opens[-1].title) < titles.index("invite on hub-1")
+    assert titles.index(opens[-1].title) < titles.index("node key on hub-3")
     assert not any(st.phase == "tailscale" for st in plan)
 
 
@@ -129,3 +134,13 @@ def test_a_learner_is_online():
     assert not run.done("online", learner, obs, voters=4)  # still to be made a voter
     assert not run.done("online", learner, obs)
     assert not run.done("online", {"healthy": True, "status": {"role": "candidate"}}, obs, voters=3)
+
+
+def test_found_needs_the_mesh_name_and_the_operator_keys(tmp_path):
+    s = config.load(setup(tmp_path))
+    legacy = config.Node(id="legacy", zone="legacy", ssh="root@198.51.100.1", run_as="")
+    m = tomllib.loads(config.murmur_toml(s, s.node("hub-1"), [s.node("hub-1")]))
+    assert m["cluster"]["mesh"] == "test" and m["cluster"]["operator_keys"] == ["a" * 64]
+    s.operator_keys = []
+    with pytest.raises(SystemExit, match="operator_keys"):
+        steps.found_plan(s, legacy, s.node("hub-1"), "oy")

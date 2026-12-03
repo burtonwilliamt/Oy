@@ -5,6 +5,8 @@ import pytest
 from oy_deploy import config
 
 RAW = {
+    "mesh_name": "test",
+    "operator_keys": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
     "voters": 5,
     "limits": {"new_contacts_per_day": 7},
     "modules": {"support": True},
@@ -57,7 +59,8 @@ def test_murmur_toml_matches_repo_tables():
     m = tomllib.loads(config.murmur_toml(s, new, s.nodes + [new]))
     assert m["node"] == {"id": "hub-3", "zone": "asia", "listen": "0.0.0.0:7400",
                          "data_dir": "/var/lib/yo/murmur", "key": "node.key"}
-    assert m["cluster"] == {"voters": 5, "seeds": ["hub-1:7400", "198.51.100.2:7400"]}
+    assert m["cluster"] == {"mesh": "test", "operator_keys": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], "voters": 5,
+                            "seeds": ["hub-1:7400", "198.51.100.2:7400"]}
     repo = tomllib.loads(config.TABLES.read_text())
     assert m["tables"] == repo["tables"]  # the shared table list, unchanged
 
@@ -85,3 +88,19 @@ def test_config_lookup(tmp_path, monkeypatch):
     assert config.load().nodes[0].id == "hub-0"
     with pytest.raises(SystemExit):
         config.load("missing.toml")
+
+
+def test_mesh_and_operator_keys_are_checked():
+    with pytest.raises(SystemExit, match="64 hex"):
+        config.parse({"operator_keys": ["not-a-pin"]})
+    with pytest.raises(SystemExit, match="mesh"):
+        config.parse({"mesh_name": "Has Spaces"})
+    with pytest.raises(SystemExit, match="a list"):
+        config.parse({"operator_key_command": "op read op://x"})
+    s = config.parse({"node": [{"id": "hub-1", "zone": "eu", "ssh": "root@192.0.2.10"}]})
+    with pytest.raises(SystemExit, match="set mesh_name"):
+        config.murmur_toml(s, s.nodes[0], s.nodes)
+    s.mesh_name = "test"
+    with pytest.raises(SystemExit, match="operator_keys"):
+        config.trust(s)
+    assert 'operator_keys = []' in config.murmur_toml(s, s.nodes[0], s.nodes)  # a first node may come first

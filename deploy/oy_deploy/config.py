@@ -122,6 +122,18 @@ class Settings:
     # Behind Cloudflare (cloudflared on each node to 127.0.0.1): the client's address from CF-Connecting-IP.
     trust_cloudflare: bool = False
     credentials: list = field(default_factory=list)  # of CREDENTIALS: e.g. ["apns.p8", "fcm.json", "assetlinks.json"]
+    # The mesh's name ([cluster] mesh): every join authorization names it, and is valid for it only.
+    mesh_name: str = ""
+    # SHA-256 pins of the operator keys whose join authorizations the nodes take (`oy operator-key public`), hex.
+    operator_keys: list = field(default_factory=list)
+    # How to get the operator key (its seed, hex) on this machine: a command that prints it, e.g.
+    # ["op", "read", "op://Private/oy-operator-key/password"]; else $OY_DEPLOY_OPERATOR_KEY, else a prompt. Held in
+    # memory to sign one join authorization here; never written to disk, never sent to a server.
+    operator_key_command: list = field(default_factory=list)
+    # An oy binary that runs on this machine, to sign (`oy authorize`); default: `binary`.
+    local_binary: str = ""
+    # How long a join authorization admits its node (oy authorize --valid).
+    authorization_valid: str = "1h"
     limits: dict = field(default_factory=lambda: dict(LIMITS))
     modules: dict = field(default_factory=lambda: dict(MODULES))
     apps: list[App] = field(default_factory=list)
@@ -134,6 +146,9 @@ class Settings:
 
 
 ID = re.compile(r"^hub-([0-9]|[1-9][0-9]{1,2}|10[01][0-9]|102[0-3])$")
+PIN = re.compile(r"^[0-9a-f]{64}$")
+MESH = re.compile(r"^[a-z0-9][a-z0-9.-]{0,62}$")
+VALID = re.compile(r"^[1-9][0-9]*[smhd]$")
 HHMM = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
 
 
@@ -158,6 +173,15 @@ def parse(raw: dict) -> Settings:
     nodes = [Node(**n) for n in raw.pop("node", [])]
     apps = [App(**a) for a in raw.pop("app", [])]
     s = Settings(**{k: v for k, v in raw.items() if k not in ("limits", "modules")})
+    if s.mesh_name and not MESH.match(s.mesh_name):
+        raise SystemExit(f"oy-deploy: mesh_name {s.mesh_name!r}: lowercase letters, digits, dots and dashes")
+    for pin in s.operator_keys:
+        if not isinstance(pin, str) or not PIN.match(pin):
+            raise SystemExit(f"oy-deploy: operator_keys: {pin!r}: 64 hex digits (oy operator-key public)")
+    if isinstance(s.operator_key_command, str):
+        raise SystemExit("oy-deploy: operator_key_command: a list, e.g. [\"op\", \"read\", \"op://...\"]")
+    if not VALID.match(s.authorization_valid):
+        raise SystemExit(f"oy-deploy: authorization_valid {s.authorization_valid!r}: e.g. 30m, 1h, 2d")
     for c in s.credentials:
         if c not in CREDENTIALS:
             raise SystemExit(f"oy-deploy: credentials: {c!r}: one of {', '.join(CREDENTIALS)}")
@@ -244,19 +268,31 @@ def tables(path: str) -> str:
     return text[start:].strip("\n") + "\n"
 
 
+def trust(s: Settings, joins: bool = True) -> None:
+    """The mesh's name, and the operator keys a join needs: refused without (Murmur would refuse every join)."""
+    if not s.mesh_name:
+        raise SystemExit('oy-deploy: set mesh_name = "NAME" in the config (the mesh\'s name; join authorizations name it)')
+    if joins and not s.operator_keys:
+        raise SystemExit("oy-deploy: set operator_keys = [\"PIN\"] in the config (oy operator-key public): without a "
+                         "pinned operator key no node can join")
+
+
 def murmur_toml(s: Settings, n: Node, peers: list[Node]) -> str:
-    """murmur.toml: [node] for this server, [cluster] with the others as seeds, then the shared tables."""
+    """murmur.toml: [node] for this server, [cluster] with the mesh's name, the operator keys it trusts for joins and
+    the others as seeds, then the shared tables."""
+    trust(s, joins=False)
     node = {
         "id": n.id,
         "zone": n.zone,
         "listen": n.mesh_listen,
         "data_dir": f"{n.data}/murmur",
-        "key": "node.key",
+        "key": "node.key",  # made on this server (oy node-key new), never copied
     }
     seeds = [p.mesh for p in peers if p.id != n.id]
     out = ["# Written by oy-deploy; only [node] differs between servers.", "[node]"]
     out += [f"{k} = {toml_value(v)}" for k, v in node.items()]
-    out += ["", "[cluster]", f"voters = {s.voters}", f"seeds = {toml_value(seeds)}", ""]
+    out += ["", "[cluster]", f"mesh = {toml_value(s.mesh_name)}", f"operator_keys = {toml_value(list(s.operator_keys))}",
+            f"voters = {s.voters}", f"seeds = {toml_value(seeds)}", ""]
     return "\n".join(out) + "\n" + tables(s.tables)
 
 

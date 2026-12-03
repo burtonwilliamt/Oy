@@ -90,9 +90,10 @@ class Runner:
             if kind == "text":
                 self.out("# stdin:\n" + "\n".join("#   " + line for line in value.splitlines()))
             else:
-                what = {"file": "local file", "secret": "secret from the operator, not shown",
-                        "value": "from an earlier step, not shown"}[kind]
-                self.out(f"# stdin: {value} ({what})")
+                for kind, value in (value if kind == "lines" else [(kind, value)]):
+                    what = {"file": "local file", "secret": "secret from the operator, not shown",
+                            "value": "from an earlier step, not shown"}[kind]
+                    self.out(f"# stdin: {value} ({what})")
         if step.capture:
             self.out(f"# output kept in memory as {step.capture}")
             self.values[step.capture] = f"<{step.capture}>"
@@ -104,6 +105,8 @@ class Runner:
         if not step.stdin:
             return None
         kind, value = step.stdin
+        if kind == "lines":
+            return b"".join(self.stdin(Step(step.phase, step.title, step.node, stdin=part)) + b"\n" for part in value)
         if kind == "text":
             return value.encode()
         if kind == "file":

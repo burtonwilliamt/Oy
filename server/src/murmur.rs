@@ -8,8 +8,9 @@ pub(crate) fn sql_err(e: impl Into<Box<dyn std::error::Error + Send + Sync>>) ->
     rusqlite::Error::ToSqlConversionFailure(e.into())
 }
 /// Whether an error of `Node::start`/`Node::join` is a refusal for good: starting again with the same data dir, key
-/// and token cannot succeed, the operator has to act (a data dir restored from an older copy, a node removed from the
-/// mesh, a key whose disk is gone). Murmur says so with `ErrorKind::PermissionDenied` (oy14/murmur-api-final.md, 1;
+/// and join authorization cannot succeed, the operator has to act (a data dir restored from an older copy, a node
+/// removed from the mesh, a key that was a member, an authorization expired, for another key or by an operator key
+/// the mesh does not pin, a missing node key). Murmur says so with `ErrorKind::PermissionDenied` (oy14/murmur-api-final.md, 1;
 /// an OS refusal on the data dir has that kind too, and a restart does not fix it either). Only for start and join:
 /// a running node's calls can be `PermissionDenied` in passing.
 pub(crate) fn refused_for_good(error: &std::io::Error) -> bool {
@@ -45,7 +46,27 @@ pub(crate) const RESTORED_MARKER: &str = "restored-from-backup";
 
 /// What to do with a data dir the hub will not start on: Murmur's own advice for an older copy.
 const START_ANEW: &str = "remove this member (`oy remove NAME` on a member), then join anew with a NEW key and an \
-     EMPTY data dir (delete the whole data dir, node.key included, and use a new invite)";
+     EMPTY data dir (delete the whole data dir, node.key included; `oy node-key new`, and a new join authorization \
+     for that key signed with the operator key)";
+
+/// A join authorization (`oy authorize`, Murmur's `Authorization` in its text form): from `YO_MURMUR_JOIN` itself, or
+/// from the file `YO_MURMUR_JOIN_FILE` names. Not secret: it admits only the node that holds the key it names.
+pub(crate) fn authorization(text: &str) -> std::io::Result<murmur::Authorization> {
+    murmur::Authorization::from_text(text).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!(
+                "{e} (Murmur's invite tokens are gone: a node joins with an operator's join authorization for its \
+                 own key, `oy authorize`)"
+            ),
+        )
+    })
+}
+
+/// The node key file of a node config: `key` in its data dir (the 32-byte ML-DSA-87 seed, mode 0600).
+pub(crate) fn node_key_path(cfg: &murmur::Config) -> std::path::PathBuf {
+    cfg.node.data_dir.join(&cfg.node.key)
+}
 
 /// The run ledger beside the data dir (`<data_dir>.last-run`, outside it): every run of the data dir's Murmur marks
 /// (`synchronized.db`, table `marks`: a random run id and its counter, counted up every 30 s and on disk before any
@@ -102,13 +123,14 @@ pub(crate) fn record_runs(dir: &std::path::Path) -> std::io::Result<()> {
 /// Refuses, for good, a start the operator tools forbid because Murmur cannot tell (or it breaks the mesh):
 /// - a data dir marked `restored-from-backup` (in it or beside it);
 /// - a data dir older than its last recorded run (`ledger_path`): restored from a backup or snapshot;
-/// - a `node.key` without the data it belongs to (no `synchronized.db`): a lost disk with the key kept or copied
-///   back. Its old member is in the mesh with that key; coming back with it would let it vote as that member.
+/// - a `node.key` without the data it belongs to (no `synchronized.db`) on a start that does not join: a lost disk
+///   with the key kept or copied back. A join with a lone key is how every node but the founder begins (`oy node-key
+///   new`, then the authorization for it); one whose key was a member is refused by the mesh's leader ("was a member").
 ///
 /// Not caught: the data dir and the ledger restored together (a whole-machine or whole-volume snapshot, the founder's
 /// single-node image), and a copy younger than the ledger's last write (at most a minute). Murmur catches many of
 /// those itself once a member heard of a later run (its marks); for the rest the rule stands: never restore.
-fn refuse_restored(cfg: &murmur::Config) -> std::io::Result<()> {
+fn refuse_restored(cfg: &murmur::Config, joining: bool) -> std::io::Result<()> {
     let dir = &cfg.node.data_dir;
     let refused = |why: String| -> std::io::Result<()> {
         let error = std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("{why}: {START_ANEW}"));
@@ -119,9 +141,9 @@ fn refuse_restored(cfg: &murmur::Config) -> std::io::Result<()> {
             return refused(format!("{} says this data dir was restored from a backup", marker.display()));
         }
     }
-    let key = dir.join(&cfg.node.key);
+    let key = node_key_path(cfg);
     let has_data = dir.join("synchronized.db").exists();
-    if key.exists() && !has_data {
+    if key.exists() && !has_data && !joining {
         return refused(format!(
             "{} is there but the data it belongs to is gone (a lost disk); its old member still has that key",
             key.display()
@@ -133,8 +155,8 @@ fn refuse_restored(cfg: &murmur::Config) -> std::io::Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    if !key.exists() && !has_data {
-        // A new, empty data dir (the old one deleted to join anew): the ledger was the old node's.
+    if !has_data {
+        // A new, empty data dir (the old one deleted to join anew, its new key made): the ledger was the old node's.
         return std::fs::remove_file(ledger);
     }
     let now = marks(dir)?;
@@ -173,6 +195,10 @@ pub(crate) struct Store {
     /// Murmur's data dir (`record_runs`).
     pub(crate) data_dir: std::path::PathBuf,
     name: String,
+    /// The mesh's name and the operator keys (SHA-256 pins, hex) whose join authorizations this node takes, as its
+    /// config says (`oy status`; a change takes a restart).
+    pub(crate) mesh: String,
+    pub(crate) operator_keys: Vec<String>,
     pub(crate) clock: std::sync::atomic::AtomicU64,
     pub(crate) clock_limit: std::sync::atomic::AtomicU64,
     /// Why the last read barrier failed and when (`fresh`): no leader, leader unreachable, no read point, no majority,
@@ -212,10 +238,19 @@ pub(crate) fn load_config(path: &std::path::Path) -> std::io::Result<murmur::Con
 impl Store {
     pub(crate) fn open(options: &MurmurConfig) -> rusqlite::Result<Self> {
         let cfg = load_config(&options.config).map_err(sql_err)?;
-        Self::start(cfg, options.join.as_deref(), options.new_mesh)
+        // A text that is no authorization (an invite token of before) is refused for good: no restart reads it better.
+        let join = match options.join.as_deref().map(authorization).transpose() {
+            Ok(join) => join,
+            Err(e) => return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(RefusedForGood(e)))),
+        };
+        Self::start(cfg, join.as_ref(), options.new_mesh)
     }
 
-    pub(crate) fn start(cfg: murmur::Config, join: Option<&str>, new_mesh: bool) -> rusqlite::Result<Self> {
+    pub(crate) fn start(
+        cfg: murmur::Config,
+        join: Option<&murmur::Authorization>,
+        new_mesh: bool,
+    ) -> rusqlite::Result<Self> {
         // Replicated rows include every SQL column. Align existing holders with fresh nodes
         // before Murmur caches the schema, keeping outstanding completion rows.
         let stray = cfg.node.data_dir.join("stray.db");
@@ -232,30 +267,40 @@ impl Store {
             }
             tx.commit()?;
         }
-        refuse_restored(&cfg).map_err(|e| match e.get_ref().is_some_and(|inner| inner.is::<RefusedForGood>()) {
-            true => rusqlite::Error::ToSqlConversionFailure(e.into_inner().expect("checked above")),
-            false => sql_err(e),
+        refuse_restored(&cfg, join.is_some()).map_err(|e| {
+            match e.get_ref().is_some_and(|inner| inner.is::<RefusedForGood>()) {
+                true => rusqlite::Error::ToSqlConversionFailure(e.into_inner().expect("checked above")),
+                false => sql_err(e),
+            }
         })?;
         let data_dir = cfg.node.data_dir.clone();
         let has_data = data_dir.join("synchronized.db").exists();
         let name = cfg.node.id.clone();
+        let (mesh, operator_keys) = (cfg.cluster.mesh.clone(), cfg.cluster.operator_keys.clone());
         let node_tag = Self::node_tag(&name)?;
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().map_err(sql_err)?;
         let result = std::thread::scope(|s| {
             s.spawn(|| {
                 rt.block_on(async {
                     let started = match join {
-                        // A hub that joined already and starts again with its invite still set (the unit's join
-                        // environment not dropped yet): the invite is spent, which Murmur refuses for good. Its data
-                        // dir holds a member's state, so it starts as that member; the start asks the leader.
-                        Some(token) if has_data => match Node::join(cfg.clone(), token).await {
-                            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                                eprintln!("oy: join refused ({e}); this data dir is a member's: starting it");
-                                Node::start(cfg).await
+                        // A hub that joined already and starts again with its authorization still set (the unit's
+                        // join environment not dropped yet): Murmur refuses a join of a data dir that has a member
+                        // list, for good. Its data dir holds a member's state, so it starts as that member; the start
+                        // asks the leader. A data dir a join left without a member list (a join refused, or cut off)
+                        // has no mesh to start: then the join's own refusal is the one that says why.
+                        Some(authorization) if has_data => match Node::join(cfg.clone(), authorization).await {
+                            Err(joining) if joining.kind() == std::io::ErrorKind::PermissionDenied => {
+                                eprintln!("oy: join refused ({joining}); starting this data dir as a member");
+                                match Node::start(cfg).await {
+                                    Err(e) if refused_for_good(&e) && e.to_string().starts_with("no mesh in") => {
+                                        Err(joining)
+                                    }
+                                    started => started,
+                                }
                             }
                             joined => joined,
                         },
-                        Some(token) => Node::join(cfg, token).await,
+                        Some(authorization) => Node::join(cfg, authorization).await,
                         None if new_mesh => Node::found(cfg).await,
                         None => Node::start(cfg).await,
                     };
@@ -280,6 +325,8 @@ impl Store {
                 data_dir,
                 handle,
                 name,
+                mesh,
+                operator_keys,
                 node_tag,
                 clock: 0.into(),
                 clock_limit: 0.into(),
@@ -391,12 +438,16 @@ mod tests {
         for text in [
             "this data dir is an older copy of this node's, members know a later state of it: remove this member and \
              join with an empty data dir and a new key",
-            "removed from the mesh; join again with a new token",
-            "removed from the mesh; join again with a new token; 3 rows in this data dir were not handed over, \
-             joining from it saves them",
-            "this key was a member and its disk is gone: remove the old member, delete node.key and join with a new key",
-            "removed more than 23 hours ago: join with an empty data dir and a new key",
-            "invite belongs to an unknown leader",
+            "removed from the mesh; a removed key never joins again: join with an empty data dir, a new node key and \
+             a new authorization",
+            "this key was a member: a removed node, or one whose disk or key is gone, joins with an empty data dir, a \
+             new node key (murmur node-key new) and a new authorization",
+            "this data dir belongs to a mesh already: start it",
+            "the join authorization has expired",
+            "the join authorization is for another node key",
+            "the join authorization is signed by an operator key this mesh does not trust",
+            "no node key at /var/lib/yo/murmur/node.key: create one with `murmur node-key new`",
+            "the node key /var/lib/yo/murmur/node.key may be read by others (mode 644): only its owner may read it",
         ] {
             assert!(super::refused_for_good(&Error::new(ErrorKind::PermissionDenied, text)), "{text}");
             assert!(!super::refused_for_good(&Error::other(text)), "the kind decides: {text}");
@@ -409,6 +460,28 @@ mod tests {
             (ErrorKind::Other, "no Murmur leader"),
         ] {
             assert!(!super::refused_for_good(&Error::new(kind, text)), "{text}");
+        }
+    }
+
+    /// `YO_MURMUR_JOIN` holds a join authorization; an invite token of before (or anything else) is refused for
+    /// good, and says that invites are gone.
+    #[test]
+    fn a_join_takes_an_authorization_and_refuses_an_invite_token() {
+        let (operator, _) = murmur::OperatorKey::generate().unwrap();
+        let grant = murmur::Grant {
+            mesh: "test".into(),
+            node: vec![7; 32],
+            name: "hub-2".into(),
+            expires: u64::MAX,
+            via: vec![murmur::Contact { addr: "127.0.0.1:7400".into(), key: vec![9; 32] }],
+        };
+        let text = operator.authorize(&grant).unwrap().to_text().unwrap();
+        let read = super::authorization(&format!("{text}\n")).unwrap();
+        assert_eq!(read.operator, operator.public_key());
+        for token in ["", "aW52aXRl", "not base64 at all!"] {
+            let refused = super::authorization(token).unwrap_err();
+            assert!(super::refused_for_good(&refused), "{token}: {refused}");
+            assert!(refused.to_string().contains("invite tokens are gone"), "{refused}");
         }
     }
 }

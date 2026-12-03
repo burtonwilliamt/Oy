@@ -1,4 +1,5 @@
-//! Three Yo hub processes on Murmur (real TCP on localhost, invite+join):
+//! Three Yo hub processes on Murmur (real TCP on localhost; each joiner makes its node key, the test's operator key
+//! signs its join authorization):
 //! register, prekeys (take without duplicates), send at A / fetch at C / ack everywhere,
 //! blob upload at A / download & delete at C, concurrent username race, and device limits.
 
@@ -23,6 +24,8 @@ struct MurmCluster {
     hubs: Vec<Child>,
     urls: Vec<String>,
     add_devices: bool,
+    /// The mesh's name (one per cluster: another cluster's authorization is for another mesh).
+    mesh: String,
 }
 
 impl Drop for MurmCluster {
@@ -73,23 +76,15 @@ impl MurmCluster {
         let bin = env!("CARGO_BIN_EXE_oy");
         let keys = root.join("keys");
         assert!(Command::new(bin).env_clear().arg("test-keys").arg(&keys).status().unwrap().success());
-        let mut cluster = Self { root: root.clone(), hubs: vec![], urls: vec![], add_devices };
+        let mesh = format!("test-{}-{seq}", std::process::id());
+        let mut cluster = Self { root: root.clone(), hubs: vec![], urls: vec![], add_devices, mesh };
+        // The operator's key (on the operator's machine in a real mesh, never on a node); every config pins it.
+        let pin = cluster.operator_key("operator.key");
         for (i, region) in REGIONS.iter().enumerate() {
-            let mut config: toml::Table = toml::from_str(include_str!("../murmur.toml")).unwrap();
-            let node = config["node"].as_table_mut().unwrap();
-            node.insert("id".into(), format!("hub-{i}").into());
-            node.insert("zone".into(), (*region).into());
-            // A fixed port: a hub started again must come back at the address the mesh admitted.
-            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-            node.insert("listen".into(), format!("127.0.0.1:{port}").into());
-            node.insert("data_dir".into(), format!("../hub-{i}").into());
-            let config_dir = root.join(format!("config-{i}"));
-            fs::create_dir(&config_dir).unwrap();
-            let path = config_dir.join("murmur.toml");
-            fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+            cluster.configure(i, region, &pin);
             let launch = match i {
                 0 => Launch::New,
-                _ => Launch::Join(cluster.command(i - 1, &["invite"]).trim().to_owned()),
+                _ => Launch::Join(cluster.authorize(i, i - 1, &[])),
             };
             let (hub, url) = cluster.spawn(i, launch).await;
             cluster.hubs.push(hub);
@@ -97,6 +92,57 @@ impl MurmCluster {
             cluster.wait_serving(i).await;
         }
         cluster
+    }
+
+    /// A new operator key in the test's root: its pin (what `[cluster] operator_keys` lists).
+    fn operator_key(&self, file: &str) -> String {
+        let output = Command::new(env!("CARGO_BIN_EXE_oy"))
+            .env_clear()
+            .args(["operator-key", "new"])
+            .arg(self.root.join(file))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    /// Hub `i`'s murmur.toml (config-i/), its data dir hub-i/, pinning operator key `pin`.
+    fn configure(&self, i: usize, zone: &str, pin: &str) {
+        let mut config: toml::Table = toml::from_str(include_str!("../murmur.toml")).unwrap();
+        let node = config["node"].as_table_mut().unwrap();
+        node.insert("id".into(), format!("hub-{i}").into());
+        node.insert("zone".into(), zone.into());
+        // A fixed port: a hub started again must come back at the address the mesh admitted.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        node.insert("listen".into(), format!("127.0.0.1:{port}").into());
+        node.insert("data_dir".into(), format!("../hub-{i}").into());
+        let cluster = config["cluster"].as_table_mut().unwrap();
+        cluster.insert("mesh".into(), self.mesh.clone().into());
+        cluster.insert("operator_keys".into(), toml::Value::Array(vec![pin.into()]));
+        let config_dir = self.root.join(format!("config-{i}"));
+        fs::create_dir(&config_dir).unwrap();
+        fs::write(config_dir.join("murmur.toml"), toml::to_string(&config).unwrap()).unwrap();
+    }
+
+    /// Hub `i` makes its node key (`oy node-key new`, or `public` if it has one), and the operator signs a join
+    /// authorization for it (`oy authorize`, with operator.key) through member `via` (its `addr` and `key_id` from its
+    /// status). `extra`: more flags for `oy authorize` (they come last and win).
+    fn authorize(&self, i: usize, via: usize, extra: &[&str]) -> String {
+        let made = self.try_command(i, &["node-key", "new"]);
+        let key = match made.0 {
+            Some(0) => made.1,
+            _ => self.command(i, &["node-key", "public"]),
+        };
+        let member = self.status(via);
+        let contact = format!("{}={}", member["addr"].as_str().unwrap(), member["key_id"].as_str().unwrap());
+        let operator = self.root.join("operator.key");
+        let mut args = vec!["authorize", "--operator-key", operator.to_str().unwrap(), "--node-pub", key.trim()];
+        let name = format!("hub-{i}");
+        args.extend(["--name", &name, "--mesh", &self.mesh, "--via", &contact]);
+        args.extend(extra);
+        let output = Command::new(env!("CARGO_BIN_EXE_oy")).env_clear().args(&args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
     }
 
     /// Starts hub `i`'s process on a fresh HTTP listener; `wait_serving` waits until it answers.
@@ -136,8 +182,8 @@ impl MurmCluster {
             Launch::New => {
                 cmd.env("YO_MURMUR_NEW_MESH", "1");
             }
-            Launch::Join(token) => {
-                cmd.env("YO_MURMUR_JOIN", token);
+            Launch::Join(authorization) => {
+                cmd.env("YO_MURMUR_JOIN", authorization);
             }
             Launch::Again => {}
         }
@@ -1514,21 +1560,55 @@ async fn an_ack_at_a_home_that_missed_the_envelope_deletes_it_where_it_is() {
     }
 }
 
-/// `YO_MURMUR_INVITE_FILE` asks for one invite and writes it to a new file. The variable stays in the unit: a later
-/// start found the file there, failed with "File exists" (exit 2) and was restarted every two seconds for good.
+/// A fourth hub joins with its own key and an authorization the operator signed for it, and only so: an invite
+/// token of before, an expired authorization, one for another key, one by an operator key the mesh does not pin and
+/// one for another mesh are each refused for good (exit 78, the reason said), and `oy invite` says invites are gone.
+/// Its status names its key id (what the authorization named), its address, the mesh and the pinned operator keys.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_hub_started_again_with_its_invite_file_serves_and_asks_no_second_invite() {
+async fn a_hub_joins_only_with_an_operator_authorization_for_its_own_key() {
     let mut cluster = MurmCluster::start(false).await;
-    let hub = 2;
-    let file = cluster.root.join("invite-file");
-    let env = [("YO_MURMUR_INVITE_FILE", file.to_str().unwrap())];
-    cluster.kill(hub);
-    cluster.restart_with(hub, &env).await;
-    let token = fs::read_to_string(&file).unwrap();
-    assert!(!token.trim().is_empty(), "the first start writes an invite");
-    cluster.kill(hub);
-    cluster.restart_with(hub, &env).await;
-    assert_eq!(fs::read_to_string(&file).unwrap(), token, "and only that one");
+    let pin = fs::read_to_string(cluster.root.join("config-0/murmur.toml")).unwrap();
+    let pin = pin.split("operator_keys = [\"").nth(1).unwrap().split('"').next().unwrap().to_owned();
+    cluster.configure(3, "eu", &pin);
+    let (code, _, said) = cluster.try_command(0, &["invite"]);
+    assert!(code != Some(0) && said.contains("invites are gone"), "{code:?} {said}");
+
+    cluster.operator_key("stranger.key");
+    let stranger = cluster.root.join("stranger.key");
+    let other = MurmCluster::start(false).await;
+    let foreign_mesh = other.mesh.clone();
+    let refused = [
+        ("aW52aXRl".to_owned(), "invite tokens are gone"),
+        (cluster.authorize(3, 0, &["--valid", "1s"]), "expired"),
+        (cluster.authorize(3, 0, &["--node-pub", &"ab".repeat(32)]), "is for node key"),
+        (
+            cluster.authorize(3, 0, &["--operator-key", stranger.to_str().unwrap()]),
+            "operator key this mesh does not trust",
+        ),
+        (cluster.authorize(3, 0, &["--mesh", &foreign_mesh]), "for mesh"),
+    ];
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for (authorization, why) in refused {
+        let (code, said) = cluster.run_to_exit(3, Launch::Join(authorization), 40).await;
+        assert_eq!(code, Some(78), "{why}: {said}");
+        assert!(said.contains(why), "{why}: {said}");
+    }
+
+    let authorization = cluster.authorize(3, 1, &[]);
+    let (hub, url) = cluster.spawn(3, Launch::Join(authorization)).await;
+    cluster.hubs.push(hub);
+    cluster.urls.push(url);
+    cluster.wait_serving(3).await;
+    let st = cluster.status(3);
+    assert_eq!(st["key_id"].as_str().unwrap(), cluster.command(3, &["node-key", "public"]).trim(), "{st}");
+    assert_eq!(st["trust"], serde_json::json!({"mesh": cluster.mesh, "operator_keys": [pin]}), "{st}");
+    assert!(st["addr"].as_str().unwrap().starts_with("127.0.0.1:"), "{st}");
+    let ids: HashSet<String> = (0..4).map(|i| cluster.status(i)["key_id"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(ids.len(), 4, "every hub its own key: {ids:?}");
+    wait_for("four members", Duration::from_secs(20), || {
+        cluster.status(0)["members"].as_array().unwrap().iter().any(|m| m["id"] == "hub-3")
+    })
+    .await;
 }
 
 /// A photo for two, deleted while the node its id hashes to is down: both DELETEs count once each and answer 204 (a
@@ -1613,10 +1693,11 @@ async fn a_data_dir_older_than_its_recorded_runs_does_not_start() {
     assert!(said.contains("older than its last recorded run"), "{said}");
 }
 
-/// A node that lost its disk but kept (or copied back) its node.key does not join with it: its old member is in the
-/// mesh with that key. The hub refuses before it asks the mesh anything, exit 78, saying to delete node.key.
+/// A node that lost its disk but kept (or copied back) its node.key does not join with it, even with a fresh
+/// authorization for that key: its old member is in the mesh with that key, and a key that was a member never joins
+/// again (Murmur's leader refuses it). Exit 78, saying so. Started without a join, the hub refuses the lone key itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_join_with_node_key_but_no_data_is_refused() {
+async fn a_join_with_a_key_that_was_a_member_is_refused() {
     let mut cluster = MurmCluster::start(false).await;
     let leader = cluster.leader().await;
     let follower = (leader + 1) % 3;
@@ -1632,10 +1713,13 @@ async fn a_join_with_node_key_but_no_data_is_refused() {
             }
         }
     }
-    let token = cluster.command(leader, &["invite"]).trim().to_owned();
-    let (code, said) = cluster.run_to_exit(follower, Launch::Join(token), 40).await;
+    let (code, said) = cluster.run_to_exit(follower, Launch::Again, 30).await;
     assert_eq!(code, Some(78), "{said}");
     assert!(said.contains("node.key is there but the data it belongs to is gone"), "{said}");
+    let authorization = cluster.authorize(follower, leader, &[]);
+    let (code, said) = cluster.run_to_exit(follower, Launch::Join(authorization), 40).await;
+    assert_eq!(code, Some(78), "{said}");
+    assert!(said.contains("was a member"), "{said}");
 }
 
 /// `PUT /v1/storage` sent again after its first try was stored (its answer lost, or "later" with the outcome unknown
@@ -1654,16 +1738,17 @@ async fn a_storage_write_sent_again_after_it_was_stored_is_done() {
     assert_eq!(put(write(b"other")).await, 409, "another write at the old version");
 }
 
-/// A hub that joined already and starts again with an invite Murmur refuses for good (spent, or another mesh's, as
-/// here): its data dir holds a member's state, so it starts as that member instead of exiting 78 for good.
+/// A hub that joined already and starts again with its join authorization still set (the unit's join environment not
+/// dropped yet): Murmur refuses a join of a data dir that has a member list, for good, so the hub starts it as the
+/// member it is instead of exiting 78.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_member_started_again_with_a_refused_invite_starts_as_the_member() {
+async fn a_member_started_again_with_its_authorization_still_set_starts_as_the_member() {
     let mut cluster = MurmCluster::start(false).await;
-    let other = MurmCluster::start(false).await;
-    let foreign = other.command(0, &["invite"]).trim().to_owned();
-    let follower = (cluster.leader().await + 1) % 3;
+    let leader = cluster.leader().await;
+    let follower = (leader + 1) % 3;
+    let authorization = cluster.authorize(follower, leader, &[]);
     cluster.kill(follower);
-    let (hub, url) = cluster.spawn(follower, Launch::Join(foreign)).await;
+    let (hub, url) = cluster.spawn(follower, Launch::Join(authorization)).await;
     cluster.hubs[follower] = hub;
     cluster.urls[follower] = url;
     cluster.wait_serving(follower).await;

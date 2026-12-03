@@ -205,11 +205,16 @@ def main():
     template = MURMUR_TOML.read_text()
     tables = template[template.index("[tables."):]
     peer1 = port()
+    # The operator key (the operator's machine and password manager in a real mesh, never a server): every node
+    # pins it, and it signs the joins of hub-2 and hub-3.
+    operator_key = W / "operator.key"
+    pin = run([OY, "operator-key", "new", str(operator_key)]).stdout.strip()
 
     def murmur_toml(d, ident, peer, seeds):
         d.joinpath("murmur.toml").write_text(
             f'[node]\nid = "{ident}"\nzone = "{ident}"\nlisten = "127.0.0.1:{peer}"\ndata_dir = "data"\n'
-            f'key = "node.key"\n\n[cluster]\nvoters = 3\nseeds = {json.dumps(seeds)}\n\n{tables}')
+            f'key = "node.key"\n\n[cluster]\nmesh = "rehearsal"\noperator_keys = {json.dumps([pin])}\nvoters = 3\n'
+            f'seeds = {json.dumps(seeds)}\n\n{tables}')
 
     murmur_toml(n1, "hub-1", peer1, [])
     r = run([OY, "migrate", "--from", str(db)], env={**keys.env(), "MURMUR_CONFIG": str(n1 / "murmur.toml"),
@@ -271,8 +276,13 @@ def main():
         d.mkdir(parents=True)
         peer = port()
         murmur_toml(d, f"hub-{i}", peer, [f"127.0.0.1:{peer1}"])
-        token = run([OY, "invite"], env={**keys.env(), "MURMUR_CONFIG": str(n1 / "murmur.toml")}).stdout.strip()
-        _, url = start(d, peer, {"YO_MURMUR_JOIN": token})
+        # Its own key, made where it runs; an authorization for exactly that key, through hub-1.
+        key_id = run([OY, "node-key", "new"], env={"MURMUR_CONFIG": str(d / "murmur.toml")}).stdout.strip()
+        member = json.loads(run([OY, "status", "--json"], env={**keys.env(), "MURMUR_CONFIG": str(n1 / "murmur.toml")}).stdout)
+        authorization = run([OY, "authorize", "--operator-key", str(operator_key), "--node-pub", key_id,
+                             "--name", f"hub-{i}", "--mesh", "rehearsal", "--pin", pin,
+                             "--via", f"127.0.0.1:{peer1}={member['key_id']}"]).stdout.strip()
+        _, url = start(d, peer, {"YO_MURMUR_JOIN": authorization})
         check(wait_http(url + "/", 120), f"hub-{i} joined and serves")
         urls.append(url)
     time.sleep(3)

@@ -9,7 +9,8 @@
 3. Row by row, byte for byte: every synced table, every waiting envelope (id, device, bytes, time), every blob file;
    accounts, names, reserved names and groups are the app `yo`.
 4. Three Oy nodes on the same keys (hub key, server certificate, zk params, OHTTP key; the trust root's public key is
-   the one the apps pin): the imported one and two that join by invite.
+   the one the apps pin): the imported one and two that join with a join authorization
+   for their own node key, signed by the rehearsal's operator key.
 5. Yo `main`'s CLI, unchanged, against the new nodes, each account on another node: waiting Yos, photo and group Yo
    arrive; the migrated photo's blob comes byte for byte from both joined nodes; new Yos, a new photo and a group Yo
    go both ways; a recovery-key sign-in finds its backup; the reserved name is still taken.

@@ -1,10 +1,15 @@
 import json
+import os
+import subprocess
 
 import pytest
 
 from oy_deploy import cli, config, run, steps
 
+PIN = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 CFG = """
+mesh_name = "test"
+operator_keys = ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
 tailscale_tags = "tag:oy-deploy"
 [[node]]
 id = "hub-1"
@@ -16,6 +21,8 @@ zone = "us"
 ssh = "admin@192.0.2.20"
 """
 SECRET = "test-auth-key-NEVER-PRINTED"
+OPERATOR_KEY = "0f" * 32  # the operator key's seed: never on a command line, never printed
+TRUST = {"mesh_name": "test", "operator_keys": [PIN]}
 
 
 def write_config(tmp_path):
@@ -33,7 +40,7 @@ def test_add_dry_run_prints_every_step_in_order(tmp_path, capsys, monkeypatch):
     monkeypatch.setenv("OY_DEPLOY_TS_AUTHKEY", SECRET)
     out = dry(tmp_path, capsys, "add", "--from", "hub-1", "--ssh", "root@192.0.2.30", "--id", "hub-3",
               "--zone", "asia", "--dry-run")
-    s = config.parse({"tailscale_tags": "tag:oy-deploy", "node": [
+    s = config.parse({**TRUST, "tailscale_tags": "tag:oy-deploy", "node": [
         {"id": "hub-1", "zone": "eu", "ssh": "root@192.0.2.10"},
         {"id": "hub-2", "zone": "us", "ssh": "admin@192.0.2.20"}]})
     n = cli.new_node(s, "root@192.0.2.30", "hub-3", "asia")
@@ -48,10 +55,18 @@ def test_add_dry_run_prints_every_step_in_order(tmp_path, capsys, monkeypatch):
     assert "--hostname=hub-3 --advertise-tags=tag:oy-deploy" in out
     assert "# stdin: tailscale-auth-key (secret from the operator, not shown)" in out
     assert SECRET not in out
-    # invite on the existing node, the token into the new node's join.env, then online, sync, media
-    assert "# [join] invite on hub-1 -- hub-1, ssh root@192.0.2.10" in out
-    assert "runuser -u yo -- env YO_CONFIG=/etc/yo/hub.toml" in out and "/opt/yo/oy invite" in out
-    assert out.index("YO_MURMUR_JOIN") < out.index("# [online] bring online")
+    # the new node makes its key; the existing node's address and key id; the authorization signed here with the
+    # operator key (stdin, never shown), only by a pinned one; into the new node's join.env; then online, sync, media
+    assert "# [join] node key on hub-3 -- hub-3, ssh root@192.0.2.30" in out
+    assert "runuser -u yo -- env YO_CONFIG=/etc/yo/hub.toml" in out and "/opt/yo/oy node-key new" in out
+    assert "# [join] contact: hub-1's address and key id -- hub-1, ssh root@192.0.2.10" in out
+    assert "printf '%s=%s\\n' hub-1:7400" in out and ".key_id // empty" in out
+    assert "# [join] sign the join authorization (here, operator key) -- operator, locally" in out
+    assert "authorize --operator-key - " in out and f"--pin {PIN}" in out and "--name hub-3 --mesh test" in out
+    assert "# stdin: operator-key (secret from the operator, not shown)" in out
+    assert "# stdin: node-key (from an earlier step, not shown)" in out
+    assert "invite" not in out
+    assert out.index("sign the join authorization") < out.index("YO_MURMUR_JOIN") < out.index("# [online] bring online")
     assert out.index("# [sync] main sync") < out.index("# [media] media distribution")
     # keys go node to node, configs are shown in full
     assert "base64 -w0 /etc/yo/hub.key" in out and "# stdin: key:hub.key (from an earlier step" in out
@@ -62,7 +77,7 @@ def test_add_dry_run_prints_every_step_in_order(tmp_path, capsys, monkeypatch):
 def test_existing_non_root_node_uses_sudo(tmp_path, capsys):
     out = dry(tmp_path, capsys, "add", "--from", "hub-2", "--ssh", "root@192.0.2.30", "--id", "hub-3",
               "--zone", "asia", "--dry-run")
-    assert "# [join] invite on hub-2 -- hub-2, ssh admin@192.0.2.20 (sudo)" in out
+    assert "# [join] contact: hub-2's address and key id -- hub-2, ssh admin@192.0.2.20 (sudo)" in out
     assert run.argv(config.Node("hub-2", "us", "admin@192.0.2.20"), "true")[-1].startswith("sudo -n bash -c ")
 
 
@@ -79,16 +94,22 @@ def test_update_dry_run_is_rolling_with_leave(tmp_path, capsys):
 
 
 def test_no_secret_on_any_command_line():
-    s = config.parse({"node": [{"id": "hub-1", "zone": "eu", "ssh": "root@192.0.2.10"}]})
+    s = config.parse({**TRUST, "node": [{"id": "hub-1", "zone": "eu", "ssh": "root@192.0.2.10"}]})
     n = cli.new_node(s, "root@192.0.2.30", "hub-3", "asia")
     plan = steps.add_plan(s, s.nodes[0], n, "oy")
-    secret = [st for st in plan if st.stdin and st.stdin[0] in ("secret", "value")]
-    assert {st.stdin[1] for st in secret} == {"tailscale-auth-key", "invite"} | {f"key:{k}" for k in config.KEYS} | {
-        f"key:{config.ENV_FILE}"}
+    names = set()
+    for st in plan:
+        if st.stdin and st.stdin[0] in ("secret", "value", "lines"):
+            names |= {name for _, name in (st.stdin[1] if st.stdin[0] == "lines" else [st.stdin])}
+    assert names == {"tailscale-auth-key", "operator-key", "node-key", "contact", "authorization",
+                     f"key:{config.ENV_FILE}"} | {f"key:{k}" for k in config.KEYS}
     lines = []
-    runner = run.Runner({"tailscale-auth-key": SECRET}, dry_run=True, out=lines.append)
+    runner = run.Runner({"tailscale-auth-key": SECRET, "operator-key": OPERATOR_KEY}, dry_run=True, out=lines.append)
     runner.run(plan)
-    assert SECRET not in "\n".join(lines) and all("key:" not in st.script for st in plan)
+    shown = "\n".join(lines)
+    assert SECRET not in shown and OPERATOR_KEY not in shown and all("key:" not in st.script for st in plan)
+    # The operator key goes to the operator's machine only: the one step that reads it runs locally.
+    assert [st.node.ssh for st in plan if "operator-key" in str(st.stdin)] == ["local"]
 
 
 def test_steps_run_locally_with_values_passed_through_stdin(tmp_path):
@@ -98,9 +119,10 @@ def test_steps_run_locally_with_values_passed_through_stdin(tmp_path):
         steps.Step("x", "produce", n, "echo token-123", capture="invite"),
         steps.Step("x", "consume", n, f"cat > {out}", stdin=("value", "invite")),
         steps.Step("x", "secret", n, f"cat >> {out}", stdin=("secret", "k")),
+        steps.Step("x", "lines", n, f"cat >> {out}", stdin=("lines", [("secret", "k"), ("value", "invite")])),
     ]
     run.Runner({"k": "-s3cret"}).run(plan)
-    assert out.read_text() == "token-123-s3cret"
+    assert out.read_text() == "token-123-s3cret-s3cret\ntoken-123\n"
 
 
 def test_failed_step_stops_the_plan(tmp_path):
@@ -164,7 +186,7 @@ def test_update_is_blocked(tmp_path, monkeypatch, args):
 
 
 def plans(tmp_path):
-    s = config.parse({"tailscale_tags": "tag:oy-deploy", "node": [
+    s = config.parse({**TRUST, "tailscale_tags": "tag:oy-deploy", "node": [
         {"id": "hub-1", "zone": "eu", "ssh": "root@192.0.2.10"},
         {"id": "hub-2", "zone": "us", "ssh": "admin@192.0.2.20"}]})
     n = cli.new_node(s, "root@192.0.2.30", "hub-3", "asia")
@@ -176,6 +198,7 @@ def test_add_never_copies_a_data_dir_from_another_node(tmp_path):
     src = s.node("hub-1")
     plan = steps.add_plan(s, src, n, "oy")
     assert not [st for st in plan if st.node.id != n.id and (src.data in st.script or "node.key" in st.script)]
+    assert not [st for st in plan if st.node.id != n.id and "node-key" in st.script]  # only the new node's own
     copied = plan + [steps.Step("node", "copy the data dir", src, f"tar -C {src.data}/murmur -c .", capture="state")]
     with pytest.raises(ValueError, match="Murmur state"):
         steps.copies_no_data_dir(copied, n)
@@ -183,11 +206,12 @@ def test_add_never_copies_a_data_dir_from_another_node(tmp_path):
         steps.copies_no_data_dir(plan + [steps.Step("node", "key", src, f"cat {src.data}/murmur/node.key")], n)
 
 
-def run_join(tmp_path, state_files):
-    """The join step's start script on a fake node: its data dir holds `state_files`; systemctl is a stub."""
-    import subprocess
+def run_join(tmp_path, state_files, step=0, stdin=""):
+    """A join step's script on a fake node (step 0: its node key, 3: the join itself): its data dir holds
+    `state_files`; systemctl and oy are stubs (oy prints what it was asked)."""
     s, n = plans(tmp_path)
     n.data = str(tmp_path / "data")
+    n.run_as = ""
     state = tmp_path / "data" / "murmur"
     state.mkdir(parents=True)
     for name in state_files:
@@ -196,27 +220,75 @@ def run_join(tmp_path, state_files):
     bin_dir.mkdir()
     (bin_dir / "systemctl").write_text("#!/bin/sh\necho systemctl \"$@\"\n")
     (bin_dir / "systemctl").chmod(0o755)
-    script = steps.join(s.node("hub-1"), n)[1].script.replace("/run/oy-deploy", str(tmp_path / "run"))
+    (bin_dir / "oy").write_text("#!/bin/sh\necho oy \"$@\"\n")
+    (bin_dir / "oy").chmod(0o755)
+    n.bin = str(bin_dir / "oy")
+    script = steps.join(s, s.node("hub-1"), n)[step].script.replace("/run/oy-deploy", str(tmp_path / "run"))
     env = {"PATH": f"{bin_dir}:/usr/bin:/bin"}
-    return subprocess.run(["sh", "-c", script], input="TOKEN", capture_output=True, text=True, env=env)
+    return subprocess.run(["sh", "-c", script], input=stdin, capture_output=True, text=True, env=env)
 
 
-@pytest.mark.parametrize("files,why", [
-    (["murmur/node.key"], "node.key without its data"),
-    (["murmur/node.key", "murmur/synchronized.db", "murmur/restored-from-backup"], "restored from a backup"),
-    (["restored-from-backup", "murmur/node.key", "murmur/synchronized.db"], "restored from a backup"),
+@pytest.mark.parametrize("files", [
+    ["murmur/node.key", "murmur/synchronized.db", "murmur/restored-from-backup"],
+    ["restored-from-backup", "murmur/node.key", "murmur/synchronized.db"],
 ])
-def test_join_refuses_a_lost_or_restored_data_dir(tmp_path, files, why):
+def test_join_refuses_a_restored_data_dir(tmp_path, files):
     done = run_join(tmp_path, files)
-    assert done.returncode == 78 and why in done.stderr and "oy remove hub-3" in done.stderr, done
-    assert "systemctl" not in done.stdout, "nothing started"
+    assert done.returncode == 78 and "restored from a backup" in done.stderr and "oy remove hub-3" in done.stderr, done
+    assert "oy node-key" not in done.stdout, "no key made"
 
 
-def test_join_starts_a_member_and_joins_an_empty_dir(tmp_path):
-    member = run_join(tmp_path / "a", ["murmur/node.key", "murmur/synchronized.db"])
+def test_the_new_node_makes_its_own_key_once(tmp_path):
+    fresh = run_join(tmp_path / "a", [])
+    assert fresh.returncode == 0 and "oy node-key new" in fresh.stdout, fresh
+    # A key there (a join tried before; or a lost disk with the key kept, which the mesh's leader refuses: "was a
+    # member"): kept, its key id printed again.
+    kept = run_join(tmp_path / "b", ["murmur/node.key"])
+    assert kept.returncode == 0 and "oy node-key public" in kept.stdout, kept
+
+
+def test_join_starts_a_member_and_joins_with_the_authorization(tmp_path):
+    member = run_join(tmp_path / "a", ["murmur/node.key", "murmur/synchronized.db", "murmur.last-run"], 3, "AUTH")
     assert member.returncode == 0 and "already a member" in member.stdout, member
-    fresh = run_join(tmp_path / "b", [])
-    assert fresh.returncode == 0 and "systemctl restart" in fresh.stdout, fresh
+    for name, files in (("b", []), ("c", ["murmur/node.key", "murmur/synchronized.db"])):  # c: a join tried before
+        fresh = run_join(tmp_path / name, files, 3, "AUTH")
+        assert fresh.returncode == 0 and "systemctl restart" in fresh.stdout, fresh
+        assert (tmp_path / name / "run" / "join.env").read_text() == "YO_MURMUR_JOIN=AUTH\n"
+
+
+def test_the_authorization_is_signed_locally_with_the_key_on_stdin(tmp_path):
+    s, n = plans(tmp_path)
+    fake = tmp_path / "oy"
+    fake.write_text('#!/bin/sh\necho "args: $*"; echo "stdin: $(cat)"\n')
+    fake.chmod(0o755)
+    s.local_binary = str(fake)
+    sign = steps.join(s, s.node("hub-1"), n)[2]
+    assert sign.node is steps.OPERATOR and sign.capture == "authorization"
+    node, via = "cd" * 32, "hub-1:7400=" + "ef" * 32
+    done = subprocess.run(["bash", "-c", sign.script], input=f"{OPERATOR_KEY}\n{node}\n{via}\n", capture_output=True,
+                          text=True)
+    assert done.returncode == 0, done
+    args, stdin = done.stdout.splitlines()
+    assert stdin == f"stdin: {OPERATOR_KEY}" and OPERATOR_KEY not in args
+    assert args == (f"args: authorize --operator-key - --node-pub {node} --name hub-3 --mesh test --via {via} "
+                    f"--valid 1h --pin {PIN}")
+
+
+@pytest.mark.skipif(not os.environ.get("OY_DEPLOY_TEST_OY"), reason="OY_DEPLOY_TEST_OY: an oy binary to sign with")
+def test_the_sign_step_with_the_real_oy(tmp_path):
+    oy = os.environ["OY_DEPLOY_TEST_OY"]
+    made = subprocess.run([oy, "operator-key", "new", str(tmp_path / "op.key")], capture_output=True, text=True)
+    pin, seed = made.stdout.strip(), (tmp_path / "op.key").read_text().strip()
+    s, n = plans(tmp_path)
+    s.local_binary, s.operator_keys = oy, [pin]
+    script = steps.join(s, s.node("hub-1"), n)[2].script
+    lines = f"{seed}\n{'cd' * 32}\nhub-1:7400={'ef' * 32}\n"
+    done = subprocess.run(["bash", "-c", script], input=lines, capture_output=True, text=True)
+    assert done.returncode == 0 and len(done.stdout.strip()) > 9000, done  # an ML-DSA-87 authorization, base64url
+    s.operator_keys = [PIN]  # a key the mesh does not pin signs nothing
+    refused = subprocess.run(["bash", "-c", steps.join(s, s.node("hub-1"), n)[2].script], input=lines,
+                             capture_output=True, text=True)
+    assert refused.returncode != 0 and "none the mesh trusts" in refused.stderr and not refused.stdout, refused
 
 
 @pytest.mark.parametrize("status,ok", [

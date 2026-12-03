@@ -1,4 +1,5 @@
-//! Import a schema-11 or schema-12 backup into a fresh first node, before inviting other hubs. A schema-11 store
+//! Import a schema-11 or schema-12 backup into a fresh first node (it founds the mesh and makes its node key), before
+//! other hubs join it with join authorizations. A schema-11 store
 //! knows no apps: every account, name, group and help thread it has becomes the app `yo`'s (the column's default).
 use crate::{blobs::hex, murmur::Store};
 use murmur::Value;

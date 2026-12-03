@@ -40,6 +40,22 @@ cargo run -p oy-hub --bin oy -- --version
 
 Murmur and libsignal come by git; Cargo.lock pins their commits.
 
+## Mesh
+
+The servers of one network form a Murmur mesh: TLS 1.3 with ML-KEM-1024 only, each server known by its own
+ML-DSA-87 node key. A server joins only with a join authorization for its key, signed by an operator key the
+servers pin (`[cluster] mesh` and `operator_keys` in `murmur.toml`):
+
+```sh
+oy operator-key new op.key        # once, on the operator's machine: prints the pin; the key goes to a password manager
+oy node-key new                   # on the new server: its key, never copied; prints its key id
+oy authorize --operator-key - --node-pub KEYID --name hub-2 --mesh NAME --via HOST:7400=MEMBER_KEYID  # operator's machine
+YO_MURMUR_JOIN=<authorization> oy  # on the new server, once
+```
+
+`oy-deploy add` does these steps over SSH ([deploy/README.md](deploy/README.md)). A key that was ever a member never
+joins again: a lost or removed server comes back with a new key and an empty data dir.
+
 ## History
 
 The code came from [YoAgain/yo](https://github.com/YoAgain/yo) with its history (tag `import/yo-2e56caf`);

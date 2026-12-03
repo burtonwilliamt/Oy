@@ -1,6 +1,12 @@
 # Copy to oy-deploy.toml (ignored) or ~/.config/oy-deploy/config.toml and fill in your own servers.
 # Addresses below are documentation placeholders (RFC 5737); no secret ever goes in here.
 
+mesh_name = "example"            # the mesh's name ([cluster] mesh); join authorizations name it
+# SHA-256 of each operator public key whose join authorizations count (oy operator-key public). Placeholder:
+operator_keys = ["0000000000000000000000000000000000000000000000000000000000000000"]
+# operator_key_command = ["op", "read", "op://Private/oy-operator-key/password"]  # else $OY_DEPLOY_OPERATOR_KEY or a prompt
+# local_binary = "target/release/oy"    # an oy that runs here, to sign join authorizations (default: binary)
+# authorization_valid = "1h"
 mesh_port = 7400                 # Murmur sync service, reachable over the tailnet only
 voters = 3                       # [cluster] voters
 binary = "target/release/oy" # what add and update install
