@@ -195,7 +195,8 @@ a=$( { sed "$ENVSED" /etc/yo/$LENV; cat $ETC/oy.env.extra 2>/dev/null; } | sha25
 b=$(sha256sum < $ETC/oy.env | cut -c1-64)
 [ "$a" = "$b" ] && echo "  file oy.env                   equal ($LENV, credential paths $OY's, + $(grep -c . $ETC/oy.env.extra 2>/dev/null || echo 0) of oy.env.extra: $(cut -d= -f1 $ETC/oy.env.extra 2>/dev/null | tr '\n' ' '))" || { echo "  file oy.env DIFFERENT"; bad=1; }
 # Every credential path oy.env names is one this unit loads.
-loaded=$(systemctl show -p LoadCredential --value $OY.service | tr ' ' '\n' | cut -d: -f1)
+# (from the unit and its drop-ins: `systemctl show` prints LoadCredential as "[unprintable]")
+loaded=$(systemctl cat $OY.service | sed -n 's/^LoadCredential=\([^:]*\):.*/\1/p')
 for c in $(grep -o "/run/credentials/[^/]*/[^\" ]*" $ETC/oy.env | sort -u); do
   unit=${c#/run/credentials/}; unit=${unit%%/*}; name=${c##*/}
   if [ "$unit" = "$OY.service" ] && echo "$loaded" | grep -qx "$name"; then echo "  cred $name: loaded by $OY"
@@ -284,7 +285,7 @@ reset)
     ssh_ "$host" "set -e
       if systemctl is-active -q $OY.service $OY.socket; then echo 'refused: $OY runs (inplace.sh back first)' >&2; exit 1; fi
       rm -rf $STATE/murmur $STATE/murmur.last-run $STATE/import $STATE/blobs
-      echo '$OY: the attempt's mesh is gone ($STATE/murmur, .last-run, import); next: stop, import, start'" ;;
+      echo \"$OY: this attempt's mesh is gone ($STATE/murmur, .last-run, import); next: stop, import, start\"" ;;
 status)
     ssh_ "$host" "echo \"$LEGACY: \$(systemctl is-active $LEGACY.service) \$(systemctl is-enabled $LEGACY.service 2>&1); $OY: \$(systemctl is-active $OY.service) \$(systemctl is-enabled $OY.service 2>&1)\"
       runuser -u $USER_ -- env YO_CONFIG=$ETC/hub.toml $BIN status --json 2>/dev/null || echo '(no oy status)'

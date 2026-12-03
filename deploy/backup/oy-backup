@@ -9,7 +9,7 @@
 #   3. rclone to $OY_BACKUP_REMOTE/<node id>/, then retention there: every backup of the last OY_BACKUP_KEEP_HOURS
 #      hours, the last of each day for OY_BACKUP_KEEP_DAYS days, nothing older. This node's directory only.
 #
-# Settings: /etc/yo/backup.env (root, 0600), or the environment:
+# Settings: $OY_ETC/backup.env (root, 0600; oy-deploy writes it beside the node's hub.toml), or the environment:
 #   OY_BACKUP_REMOTE      required: an rclone remote path, e.g. "storagebox:oy" or ":s3,provider=AWS,env_auth:bucket/oy"
 #   OY_BACKUP_RECIPIENTS  file of age public keys (default /etc/yo/backup.age-recipients)
 #   RCLONE_CONFIG         rclone's config with the remote's credentials (default /etc/yo/rclone.conf if present)
@@ -20,11 +20,12 @@
 set -euo pipefail
 umask 077
 
-ENV_FILE=${OY_BACKUP_ENV:-/etc/yo/backup.env}
+OY_ETC=${OY_ETC:-/etc/yo}
+# Beside the node's own configuration (oy-deploy puts it in the node's etc: /etc/oy, /etc/oy-dev for a hub in place).
+ENV_FILE=${OY_BACKUP_ENV:-$OY_ETC/backup.env}
 # shellcheck disable=SC1090
 [ -f "$ENV_FILE" ] && . "$ENV_FILE"
 OY_BIN=${OY_BIN:-/opt/yo/oy}
-OY_ETC=${OY_ETC:-/etc/yo}
 OY_USER=${OY_USER-yo}
 SPOOL=${OY_BACKUP_SPOOL:-/var/lib/yo/backup}
 RECIPIENTS=${OY_BACKUP_RECIPIENTS:-$OY_ETC/backup.age-recipients}
@@ -41,7 +42,8 @@ as_node() {  # the hub's own user, so the databases' -shm files stay its own
   if [ -n "$OY_USER" ] && [ "$(id -un)" != "$OY_USER" ]; then runuser -u "$OY_USER" -- "$@"; else "$@"; fi
 }
 
-exec 9>"${OY_BACKUP_LOCK:-/run/oy-backup.lock}"
+# One lock per node configuration: two nodes on one server (live and dev in place) back up side by side.
+exec 9>"${OY_BACKUP_LOCK:-/run/oy-backup$(printf %s "$OY_ETC" | tr / -).lock}"
 flock -n 9 || { echo "oy-backup: another backup is running" >&2; exit 1; }
 
 node=$(sed -n 's/^id *= *"\(.*\)"/\1/p' "$OY_ETC/murmur.toml" | head -1)
