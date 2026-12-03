@@ -4,6 +4,9 @@
 //! served by every node throughout. Then a rolling restart (a new binary): each node stopped and started again on its
 //! data dir, the others serving meanwhile.
 
+#[path = "support/ports.rs"]
+mod ports;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -110,7 +113,7 @@ async fn until(what: &str, secs: u64, mut ok: impl AsyncFnMut() -> bool) {
 }
 
 fn port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    ports::free_port()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

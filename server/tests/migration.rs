@@ -1,5 +1,8 @@
+#[path = "support/ports.rs"]
+mod ports;
+
 use rusqlite::{params, Connection};
-use std::{fs, net::TcpListener, process::Command};
+use std::{fs, process::Command};
 
 /// Today's store taken back to schema 11, as the live single-node hub has it: no apps.
 fn schema_11(db: &Connection) {
@@ -82,7 +85,7 @@ async fn imports_schema_11_without_modifying_the_source() {
     let dst = dir.path().join("new");
     let mut cfg: toml::Table = toml::from_str(include_str!("../murmur.toml")).unwrap();
     cfg["node"]["data_dir"] = "new".into();
-    cfg["node"]["listen"] = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string().into();
+    cfg["node"]["listen"] = format!("127.0.0.1:{}", ports::free_port()).into();
     fs::write(dir.path().join("murmur.toml"), toml::to_string(&cfg).unwrap()).unwrap();
     let run = || {
         Command::new(env!("CARGO_BIN_EXE_oy"))

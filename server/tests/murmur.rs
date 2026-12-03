@@ -3,6 +3,9 @@
 //! register, prekeys (take without duplicates), send at A / fetch at C / ack everywhere,
 //! blob upload at A / download & delete at C, concurrent username race, and device limits.
 
+#[path = "support/ports.rs"]
+mod ports;
+
 use libsignal_protocol::KeyPair;
 use oy_hub::now_ms;
 use oyip::net::{api, cert, devices, handle::Handle, request};
@@ -113,7 +116,7 @@ impl MurmCluster {
         node.insert("id".into(), format!("hub-{i}").into());
         node.insert("zone".into(), zone.into());
         // A fixed port: a hub started again must come back at the address the mesh admitted.
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = ports::free_port();
         node.insert("listen".into(), format!("127.0.0.1:{port}").into());
         node.insert("data_dir".into(), format!("../hub-{i}").into());
         let cluster = config["cluster"].as_table_mut().unwrap();

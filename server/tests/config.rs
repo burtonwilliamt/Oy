@@ -1,6 +1,9 @@
 //! oy.toml with [apps.NAME] (SPEC.md, Apps): the binary `oy` reads each app's section and its key files, serves
 //! them, and reads [apps.*] again on SIGHUP; a section that does not check is refused and the apps stay.
 
+#[path = "support/ports.rs"]
+mod ports;
+
 use std::fs;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -94,7 +97,7 @@ async fn apps_come_from_their_sections_and_a_sighup_reads_them_again() {
     oy(dir, &["hub-key", "new", "hub.key"]);
     app_keys(dir, "yo", "1");
     app_keys(dir, "alpha", "2");
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = ports::free_port();
     let url = format!("http://127.0.0.1:{port}");
     let base = BASE.replace("LISTEN", &format!("127.0.0.1:{port}"));
     fs::write(dir.join("oy.toml"), &base).unwrap();
@@ -102,8 +105,7 @@ async fn apps_come_from_their_sections_and_a_sighup_reads_them_again() {
     let mut murmur: toml::Table = toml::from_str(include_str!("../murmur.toml")).unwrap();
     let node = murmur["node"].as_table_mut().unwrap();
     node.insert("id".into(), "hub-0".into());
-    let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    node.insert("listen".into(), peer.to_string().into());
+    node.insert("listen".into(), format!("127.0.0.1:{}", ports::free_port()).into());
     node.insert("data_dir".into(), "data".into());
     fs::write(dir.join("murmur.toml"), toml::to_string(&murmur).unwrap()).unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_oy"))
