@@ -148,8 +148,11 @@ async fn register(
         hub.limit_account_creation(app, peer, headers)?;
         Hub::long_enough(request.username.as_slice(), Hub::name_min(app, attested))?;
         // An app at its `totals.accounts`: no new account, whoever asks.
-        if app.config.total_accounts.is_some_and(|most| hub.db.accounts_of(app.name()).is_ok_and(|n| n >= most)) {
-            return Err(refuse(StatusCode::INSUFFICIENT_STORAGE));
+        // Asked early, so a full app spends nothing more; held where the account is written (`register_within`).
+        if let Some(most) = app.config.total_accounts {
+            if hub.db.accounts_of(app.name())? >= most {
+                return Err(refuse(StatusCode::INSUFFICIENT_STORAGE));
+            }
         }
     }
     Hub::check_prekeys(&device.prekeys, true)?;
@@ -171,7 +174,19 @@ async fn register(
     let most = PREKEY_TARGET * 2;
     let registered = hub
         .db
-        .register(app.name(), &skeleton, spelling, &fresh, account_key, &new, &device.prekeys, most, replace, now)
+        .register_within(
+            app.name(),
+            &skeleton,
+            spelling,
+            &fresh,
+            account_key,
+            &new,
+            &device.prekeys,
+            most,
+            replace,
+            now,
+            app.config.total_accounts,
+        )
         .await?;
     // Past the account's devices (a hub that adds them): `409 device_limit` with the devices, for the owner to
     // choose the one that goes (`RegisterReplacing`). Only the account key's holder gets here (its proof above).
@@ -426,7 +441,13 @@ pub(crate) async fn get_backup(
     let now = now_ms();
     // Signed below as this hub's answer: never an older record, nor "none" for a new one, from a copy behind.
     hub.db.fresh().await?;
-    let found = hub.db.backup(&id)?;
+    // Only the app the request names, admitted (a disabled one `410`), finds its accounts' records: another app's
+    // is none, as for no record.
+    let app = hub.request_app(&headers)?;
+    let found = match hub.db.backup_app(&id)? {
+        Some(owner) if owner == app.name() => hub.db.backup(&id)?,
+        _ => None,
+    };
     let (time, signature) = signature_of(&headers, now).ok_or_else(not_found)?;
     let auth = found.as_ref().map(|(_, auth)| auth.clone()).unwrap_or_default();
     let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");

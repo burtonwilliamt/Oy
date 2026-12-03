@@ -221,6 +221,9 @@ pub struct Hub {
     push_transport: Arc<dyn push::Transport>,
     /// Reads the apps' configuration again (`oy reload`): set by whoever started the hub from a file.
     reloader: std::sync::OnceLock<Reloader>,
+    /// Held by a reload from its check to its last write: two at once never leave one's apps served and the other's
+    /// noted.
+    reloading: Mutex<()>,
     /// To the writer, which stores deliveries in group commits (`mail::writer`).
     deliveries: Vec<std::sync::mpsc::SyncSender<Delivery>>,
     /// The bytes of the deliveries waiting for the writer (`mail::QUEUED_BYTES` at most).
@@ -351,6 +354,7 @@ impl Hub {
             apps: std::sync::RwLock::new(Arc::new(apps)),
             push_transport,
             reloader: std::sync::OnceLock::new(),
+            reloading: Mutex::default(),
             deliveries,
             queued_bytes: Arc::default(),
             events: Default::default(),
@@ -693,7 +697,8 @@ impl Hub {
         let apps = self.apps();
         let Some(app) = apps.get(name) else {
             // One another node of the mesh serves (its [apps.*] newer than ours, a reload under way): "later".
-            if self.db.murm.is_some() && self.db.app_known_in_mesh(name).unwrap_or(false) {
+            // One that cannot be told now is "later" too, never "none such" (a client gives that up).
+            if self.db.murm.is_some() && self.db.app_known_in_mesh(name).unwrap_or(true) {
                 return Err(error::refuse(StatusCode::SERVICE_UNAVAILABLE));
             }
             return Err(error::refuse(StatusCode::NOT_FOUND));
@@ -720,6 +725,7 @@ impl Hub {
 
     /// Serves `configs` from the next request on (`reload_apps`, tests).
     pub fn set_apps(&self, configs: Vec<config::AppConfig>) -> Result<String, String> {
+        let _one = self.reloading.lock().unwrap_or_else(PoisonError::into_inner);
         let before = self.apps();
         let apps = apps::Apps::build(
             &configs,
@@ -733,14 +739,17 @@ impl Hub {
             }
         }
         let digest = apps.digest().to_owned();
-        self.db.set_linking(configs.iter().filter(|app| app.add_devices).map(|app| app.name.clone()));
-        if let Err(error) = self.db.set_blob_limits(&db::most_blob_quota(configs.iter().map(|app| &app.limits))) {
-            eprintln!("oy: the mesh's upload limits: {error}");
-        }
+        // Written before anything is served by it: failed, the reload is refused and the old apps stay whole.
+        self.db
+            .set_blob_limits(&db::most_blob_quota(configs.iter().map(|app| &app.limits)))
+            .map_err(|error| format!("the mesh's upload limits: {error}: nothing changed"))?;
+        let names: Vec<String> = apps.names().into_iter().map(str::to_owned).collect();
         *self.apps.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(apps);
-        if let Err(error) = self.db.note_apps(&self.apps().names(), &digest) {
-            eprintln!("oy: noting the apps in the mesh: {error}");
-        }
+        self.db.set_linking(configs.iter().filter(|app| app.add_devices).map(|app| app.name.clone()));
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        self.db.note_apps(&names, &digest).map_err(|error| {
+            format!("apps {digest} served here, but not noted in the mesh ({error}): run `oy reload` again")
+        })?;
         Ok(digest)
     }
 

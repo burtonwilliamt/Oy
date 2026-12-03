@@ -361,15 +361,34 @@ impl Admin {
 /// whose `[apps.*]` differ (a reload under way, or one forgotten).
 fn apps_status(hub: &Hub) -> Value {
     let apps = hub.apps();
-    let nodes: Vec<Value> = hub
-        .db
-        .nodes_apps()
-        .unwrap_or_default()
-        .into_iter()
+    let members = hub.db.mesh_members().unwrap_or_default();
+    apps_drift(&apps.names(), apps.digest(), hub.db.nodes_apps(), &members)
+}
+
+/// `apps_status` from what the mesh holds (`rows`: node, names, digest; `members`: the mesh's members by name). Rows
+/// of nodes no longer members are left out (a removed node's row stays behind); a member without a row, or rows that
+/// cannot be read, are no "same everywhere".
+pub fn apps_drift(
+    names: &[&str],
+    digest: &str,
+    rows: rusqlite::Result<Vec<(String, String, String)>>,
+    members: &[String],
+) -> Value {
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(error) => {
+            return json!({"names": names, "digest": digest, "nodes": [], "same_everywhere": false,
+                "error": format!("the mesh's apps cannot be read: {error}")})
+        }
+    };
+    let nodes: Vec<Value> = rows
+        .iter()
+        .filter(|(node, _, _)| members.contains(node))
         .map(|(node, names, digest)| json!({"node": node, "apps": names.split(',').collect::<Vec<_>>(), "digest": digest}))
         .collect();
-    let same = nodes.iter().all(|n| n["digest"] == apps.digest());
-    json!({"names": apps.names(), "digest": apps.digest(), "nodes": nodes, "same_everywhere": same})
+    let missing: Vec<&String> = members.iter().filter(|m| !rows.iter().any(|(node, _, _)| node == *m)).collect();
+    let same = missing.is_empty() && nodes.iter().all(|n| n["digest"] == digest);
+    json!({"names": names, "digest": digest, "nodes": nodes, "missing": missing, "same_everywhere": same})
 }
 
 /// `oy remove NAME`: the member this node knows by that name, removed by its id and generation (`remove_id`): a

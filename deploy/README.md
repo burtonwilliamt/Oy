@@ -119,8 +119,9 @@ another node. Never restart it as if it had left.
 `oy-deploy apps push [NODE ...] [--dry-run]`: the apps of the config onto every node, one after the other: each
 app's key files (`server.cert`, `zk.params` and the files its section names) from its local `keys` directory to
 `/etc/yo/NAME/` over SSH stdin, `hub.toml` with an `[apps.NAME]` per app (its `section` file, kept in the app's
-repo without secrets), then `oy reload`. A section that does not check is refused on the node, which keeps the apps
-it had; a node that does not know an app yet answers its requests "later" meanwhile. Each app's certificate is made
+repo without secrets), each staged as `FILE.new`, then into place and `oy reload` in one step. A section that does
+not check is refused on the node, which keeps the apps it had, and its files go back to what they were (the next
+start reads what the node serves, never the refused files); a node that does not know an app yet answers its requests "later" meanwhile. Each app's certificate is made
 where the trust root is (`oy trust-root server ROOT KEY_ID NAME/server.cert`, a key id per app), its zk params
 with `oy zk new NAME/zk.params`.
 

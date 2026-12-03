@@ -446,22 +446,55 @@ rm -rf {q(work)}
 
 # --- apps: their sections and keys on every node, then a reload, one node at a time -----------------------------
 
-def app_files(n: Node, app: App) -> list[Step]:
-    """An app's key files from the operator's key directory to the node (over SSH stdin, never a command line)."""
+STAGED = ".new"
+
+
+def app_files(n: Node, app: App, staged: str = "") -> list[Step]:
+    """An app's key files from the operator's key directory to the node (over SSH stdin, never a command line), each
+    beside its place with `staged` appended (`apps_plan`), or in place."""
     out = []
     for name in app.files():
         local = str(Path(app.keys).expanduser() / name)
-        out.append(Step("apps", f"{app.name}/{name}", n, put(f"{n.etc}/{app.name}/{name}"), stdin=("file", local)))
+        target = f"{n.etc}/{app.name}/{name}{staged}"
+        out.append(Step("apps", f"{app.name}/{name}", n, put(target), stdin=("file", local)))
     return out
 
 
+def reload_staged(n: Node, targets: list[str]) -> str:
+    """Moves the staged files (`<target>.new`) into place and runs `oy reload`. Refused (a section or key that does
+    not check, a change a reload never makes), every target goes back to what it was, so the node's next start (a
+    restart, the nightly reboot) reads the configuration it serves, never the refused one; exit 1."""
+    files = " ".join(q(t) for t in targets)
+    return f"""for f in {files}; do
+  [ -e "$f{STAGED}" ] || {{ echo "refused: $f{STAGED} is missing" >&2; exit 1; }}
+done
+for f in {files}; do
+  if [ -e "$f" ]; then mv -f "$f" "$f.prev"; else rm -f "$f.prev"; : > "$f.none"; fi
+  mv -f "$f{STAGED}" "$f"
+done
+if out=$({mesh_cmd(n, "reload")}); then
+  for f in {files}; do rm -f "$f.prev" "$f.none"; done
+  printf '%s\\n' "$out"
+else
+  for f in {files}; do
+    if [ -e "$f.none" ]; then rm -f "$f" "$f.none"; else mv -f "$f.prev" "$f"; fi
+  done
+  echo "refused: oy reload on {n.id}; its files are as before" >&2
+  exit 1
+fi
+"""
+
+
 def apps_plan(s: Settings, n: Node) -> list[Step]:
-    """The apps of the config onto one node: their key files, hub.toml with their sections, then `oy reload` (a
-    section that does not check is refused there, and the node keeps serving the apps it had). Run node by node: a
-    node that does not know an app yet answers its requests "later" meanwhile."""
-    plan = [st for app in s.apps for st in app_files(n, app)]
-    plan.append(Step("apps", "hub.toml with the apps", n, put(f"{n.etc}/hub.toml"), stdin=("text", hub_toml(s, n))))
-    plan.append(Step("apps", "reload", n, mesh_cmd(n, "reload"), capture=f"digest:{n.id}"))
+    """The apps of the config onto one node: their key files and hub.toml with their sections, each staged beside its
+    place, then into place and `oy reload` in one step (`reload_staged`: a section that does not check is refused
+    there, the old files come back, and the node keeps serving the apps it had). Run node by node: a node that does
+    not know an app yet answers its requests "later" meanwhile."""
+    plan = [st for app in s.apps for st in app_files(n, app, STAGED)]
+    hub = f"{n.etc}/hub.toml"
+    plan.append(Step("apps", "hub.toml with the apps", n, put(hub + STAGED), stdin=("text", hub_toml(s, n))))
+    targets = [f"{n.etc}/{app.name}/{name}" for app in s.apps for name in app.files()] + [hub]
+    plan.append(Step("apps", "reload", n, reload_staged(n, targets), capture=f"digest:{n.id}"))
     plan.append(Step("online", "wait healthy", n, wait="online"))
     return plan
 

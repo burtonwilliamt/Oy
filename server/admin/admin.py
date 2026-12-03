@@ -969,6 +969,12 @@ class Admin(BaseHTTPRequestHandler):
                         body = str(data["through"])
                     else:
                         raise ValueError()
+                    # The thread's app (one install's threads with two apps are two); none: the hub's default, yo.
+                    app = data.get("app")
+                    if app is not None:
+                        if not isinstance(app, str) or not re.fullmatch(r"[a-z][a-z0-9-]{1,15}", app):
+                            raise ValueError()
+                        suffix += "?app=" + app
                 result = support_request(hub, suffix, body)
             except (ValueError, KeyError, TypeError):
                 return self.send(400, b"Bad request", "text/plain")

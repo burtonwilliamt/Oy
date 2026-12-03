@@ -256,6 +256,12 @@ impl Hub {
             return Err(bad());
         }
         let app = self.app(&device.account_app)?;
+        // Too old by its account's app's minimum: `too_old` saw only the app the header names (`yo` for none).
+        if let Some((platform, build)) = named_app(headers).and_then(|(_, named, _)| config::app(named)) {
+            if app.config.min_app.iter().any(|(p, min)| *p == platform && build < *min) {
+                return Err(refuse(StatusCode::UPGRADE_REQUIRED));
+            }
+        }
         // Counted only once the signature holds: a stranger who knows a device id must not spend its requests.
         let per = app.config.limits.signed_per_device_minute;
         let signed = Signed { device_id, user_id: device.user_id, app };

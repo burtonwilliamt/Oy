@@ -7,6 +7,10 @@
 //! credentials and text, 10 attestation per app, 11 minimum builds per app, 12 help threads per app, 13 legacy
 //! clients are `yo`, 14 reload: add, change, refuse removal, disable, 15 an app another node serves is "later",
 //! 16 totals per app (accounts, blob bytes). 17 (old client versions against a newer server) comes with oy-client.
+//! Before a second app (the review's isolation findings): 18 blobs by their uploader's app, 19 links by the app they
+//! were opened for, 20 backups by their account's app, 21 push tokens released within one app, 22 the operator's
+//! support threads by app, 23 totals under concurrent requests, 24 what a reload never changes, 25 minimum builds by
+//! the account's app. Drift in the mesh and a reload whose write fails: `apps.rs`'s own tests.
 
 use libsignal_protocol::{Aci, KeyPair, Pni, SenderCertificate};
 use oy_hub::config::{AppConfig, Config, PushText};
@@ -525,29 +529,31 @@ async fn t13_a_client_that_names_no_app_is_yo() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t14_reload_adds_changes_refuses_a_removal_and_disables() {
-    let hub = serve(vec![alpha(), beta()], |_| {}).await;
+    // The same keys on every reload (`for_tests` makes new zk params each time, and a reload never changes them).
+    let (alpha, beta, gamma) = (alpha(), beta(), AppConfig::for_tests("gamma"));
+    let hub = serve(vec![alpha.clone(), beta.clone()], |_| {}).await;
     let path = api::username_path("Free");
     assert_eq!(get(&hub.url, &path, &named("gamma")).await, 404, "no such app yet");
-    let mut alpha_now = alpha();
+    let mut alpha_now = alpha.clone();
     alpha_now.limits.anonymous_per_ip_minute = 1;
-    let digest = hub.hub.set_apps(vec![alpha_now.clone(), beta(), AppConfig::for_tests("gamma")]).unwrap();
+    let digest = hub.hub.set_apps(vec![alpha_now.clone(), beta.clone(), gamma.clone()]).unwrap();
     assert_eq!(hub.hub.apps().digest(), digest);
     assert!(Phone::new(&hub.url, "gamma", "Gus").await.user != [0; 16], "gamma registers at once");
     assert_eq!(get(&hub.url, &path, &named("alpha")).await, 204);
     assert_eq!(get(&hub.url, &path, &named("alpha")).await, 429, "alpha's new limit holds");
     // An app with accounts is never removed; disabled, it answers 410 and keeps its data.
     let _b = Phone::new(&hub.url, "beta", "Ben").await;
-    let refused = hub.hub.set_apps(vec![alpha_now.clone(), AppConfig::for_tests("gamma")]).unwrap_err();
+    let refused = hub.hub.set_apps(vec![alpha_now.clone(), gamma.clone()]).unwrap_err();
     assert!(refused.contains("beta has accounts"), "{refused}");
     assert_eq!(hub.hub.apps().names(), ["alpha", "beta", "gamma"], "the old apps stay");
-    let mut beta_off = beta();
+    let mut beta_off = beta.clone();
     beta_off.disabled = true;
-    hub.hub.set_apps(vec![alpha_now, beta_off, AppConfig::for_tests("gamma")]).unwrap();
+    hub.hub.set_apps(vec![alpha_now, beta_off, gamma]).unwrap();
     assert_eq!(get(&hub.url, &path, &named("beta")).await, 410);
     // Two apps under one key id, or a broken certificate: refused whole.
-    let mut twin = beta();
+    let mut twin = beta.clone();
     twin.name = "delta".into();
-    assert!(hub.hub.set_apps(vec![alpha(), beta(), twin]).unwrap_err().contains("one server certificate key id"));
+    assert!(hub.hub.set_apps(vec![alpha, beta, twin]).unwrap_err().contains("one server certificate key id"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -563,4 +569,258 @@ async fn t16_totals_hold_an_app_whatever_the_others_leave() {
     assert_eq!(upload(&hub.url, &a, [1; 16], 80).await, 201);
     assert_eq!(upload(&hub.url, &a, [2; 16], 40).await, 507, "alpha's 100 bytes");
     assert_eq!(upload(&hub.url, &b, [3; 16], 400).await, 201, "beta's room is its own");
+}
+
+// ---- before a second app: what keeps one app's data and limits its own (review, "before a second app") ----
+
+fn blob_path(id: [u8; 16]) -> String {
+    format!("{}/{}", api::BLOBS, oyip::b64(&id))
+}
+
+/// An anonymous DELETE as a client of `header`: the status.
+async fn delete(url: &str, path: &str, header: &str) -> u16 {
+    let req = reqwest::Client::new().delete(format!("{url}{path}")).header(api::HEADER_APP, header);
+    req.send().await.unwrap().status().as_u16()
+}
+
+/// An operator's request (`Yo-Admin-Token`): the status and the body.
+async fn admin(url: &str, method: reqwest::Method, path: &str, body: &str) -> (u16, String) {
+    let req = reqwest::Client::new().request(method, format!("{url}{path}")).header("yo-admin-token", ADMIN);
+    let answer = req.body(body.to_owned()).send().await.unwrap();
+    (answer.status().as_u16(), answer.text().await.unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t18_a_blob_is_its_uploaders_apps_only() {
+    let (alpha, beta) = (alpha(), beta());
+    let hub = serve(vec![alpha.clone(), beta.clone()], |_| {}).await;
+    let a = Phone::new(&hub.url, "alpha", "Ann").await;
+    assert_eq!(upload(&hub.url, &a, [1; 16], 64).await, 201, "for one fetch");
+    let path = blob_path([1; 16]);
+    assert_eq!(get(&hub.url, &path, &named("beta")).await, 404, "alpha's blob is none to beta");
+    assert_eq!(delete(&hub.url, &path, &named("beta")).await, 204);
+    assert_eq!(get(&hub.url, &path, &named("alpha")).await, 200, "beta's DELETE took none of its fetches");
+    // A disabled app's blobs: gone to it, and reachable through no other app.
+    let mut off = alpha.clone();
+    off.disabled = true;
+    hub.hub.set_apps(vec![off, beta]).unwrap();
+    assert_eq!(get(&hub.url, &path, &named("alpha")).await, 410);
+    assert_eq!(get(&hub.url, &path, &named("beta")).await, 404);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t19_a_link_is_the_apps_it_was_opened_for() {
+    let (mut alpha, mut beta) = (alpha(), beta());
+    alpha.add_devices = true;
+    beta.add_devices = true;
+    let hub = serve(vec![alpha, beta], |_| {}).await;
+    let a = Phone::new(&hub.url, "alpha", "Ann").await;
+    let b = Phone::new(&hub.url, "beta", "Ben").await;
+    let open = reqwest::Client::new().post(format!("{}{}", hub.url, api::LINK)).header(api::HEADER_APP, named("alpha"));
+    let answer = open.send().await.unwrap();
+    assert_eq!(answer.status(), 200);
+    let path = api::link_path(&answer.text().await.unwrap());
+    let put = reqwest::Method::PUT;
+    let by_beta = b.signed(&hub.url, put.clone(), &path, vec![5; 64]).await;
+    assert_eq!(by_beta.status(), 404, "a beta device puts nothing into alpha's link");
+    let taken = format!("{path}?wait=0");
+    assert_eq!(get(&hub.url, &taken, &named("beta")).await, 404, "nor does beta take from it");
+    assert_eq!(a.signed(&hub.url, put, &path, vec![5; 64]).await.status(), 204);
+    assert_eq!(get(&hub.url, &taken, &named("beta")).await, 404);
+    assert_eq!(get(&hub.url, &taken, &named("alpha")).await, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t20_a_backup_is_found_by_its_accounts_app_only() {
+    let (alpha, beta) = (alpha(), beta());
+    let hub = serve(vec![alpha.clone(), beta.clone()], |_| {}).await;
+    let a = Phone::new(&hub.url, "alpha", "Ann").await;
+    let code = KeyPair::generate(&mut rand::rng());
+    let locator = [7u8; api::LOCATOR_LEN];
+    let backup = api::Backup::new(Vec::new(), vec![1; 48], vec![2; 64], locator.to_vec(), None, public(&code));
+    let stored = a.signed(&hub.url, reqwest::Method::PUT, api::BACKUP, oyip::encode(&backup)).await;
+    assert_eq!(stored.status(), 204);
+    let path = api::backup_path(&locator);
+    let empty: [u8; 32] = Sha256::digest(b"").into();
+    let fetch = |app: &str| {
+        let time = now_ms();
+        let data = request::to_be_signed_hash("GET", &path, time, &empty);
+        let signature = code.private_key.calculate_signature(&data, &mut rand::rng()).unwrap();
+        let req = reqwest::Client::new()
+            .get(format!("{}{path}", hub.url))
+            .header(request::HEADER_TIME, time.to_string())
+            .header(request::HEADER_SIGNATURE, oyip::b64(&signature))
+            .header(api::HEADER_APP, named(app));
+        async move { req.send().await.unwrap().status().as_u16() }
+    };
+    assert_eq!(fetch("beta").await, 404, "alpha's record is none to beta");
+    assert_eq!(fetch("alpha").await, 200);
+    let mut off = alpha;
+    off.disabled = true;
+    hub.hub.set_apps(vec![off, beta]).unwrap();
+    assert_eq!(fetch("alpha").await, 410, "a disabled app hands out no record");
+    assert_eq!(fetch("beta").await, 404);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t21_a_push_token_is_released_within_its_app_only() {
+    let apns = |topic: &str| oy_hub::config::ApnsConfig {
+        key_pem: include_str!("fixtures/test-apns.p8").into(),
+        key_id: "KEYID12345".into(),
+        team_id: "TEAMID1234".into(),
+        topic: topic.into(),
+    };
+    let (mut alpha, mut beta) = (alpha(), beta());
+    alpha.apns = Some(apns("app.example.alpha"));
+    beta.apns = Some(apns("app.example.beta"));
+    let hub = serve(vec![alpha, beta], |_| {}).await;
+    let token = api::Push { platform: api::PUSH_APNS, token: b"cc33".to_vec().into() };
+    let a = register(&hub.url, Some("alpha"), "Ann", token.clone()).await.unwrap();
+    // Beta's app registers the same token (it knows it, or its service hands out alike): alpha's stays alpha's.
+    register(&hub.url, Some("beta"), "Ben", token).await.unwrap();
+    assert_eq!(deliver(&hub.url, "alpha", &a).await, 202);
+    let topic = |r: &push::Request| r.headers.iter().find(|(n, _)| n == "apns-topic").map(|h| h.1.clone());
+    let mut woke = false;
+    for _ in 0..100 {
+        let sent = hub.pushes.sent.lock().unwrap().clone();
+        woke = sent.iter().any(|r| r.url.ends_with("cc33") && topic(r).as_deref() == Some("app.example.alpha"));
+        if woke {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(woke, "alpha's device is woken by its token still");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t22_the_operator_answers_each_apps_thread() {
+    let hub = serve(vec![alpha(), beta()], |c| c.support_enabled = true).await;
+    let install = "0123456789abcdef0123456789abcdef";
+    for app in ["alpha", "beta"] {
+        let message =
+            oyip::encode(&api::Feedback { text: app.as_bytes().to_vec().into(), app_version: b"1".to_vec().into() });
+        let post = reqwest::Client::new()
+            .post(format!("{}{}", hub.url, api::HELP_MESSAGES))
+            .header(api::HEADER_INSTALL, install)
+            .header(api::HEADER_APP, named(app))
+            .body(message);
+        assert_eq!(post.send().await.unwrap().status(), 204);
+    }
+    let (status, threads) = admin(&hub.url, reqwest::Method::GET, "/v1/admin/messages", "").await;
+    assert_eq!(status, 200);
+    let threads: serde_json::Value = serde_json::from_str(&threads).unwrap();
+    let mut apps: Vec<&str> = threads.as_array().unwrap().iter().map(|t| t["app"].as_str().unwrap()).collect();
+    apps.sort();
+    assert_eq!(apps, ["alpha", "beta"], "one install, two apps: two threads");
+    let thread = format!("/v1/admin/messages/{install}?app=beta");
+    let (status, read) = admin(&hub.url, reqwest::Method::GET, &thread, "").await;
+    let read: serde_json::Value = serde_json::from_str(&read).unwrap();
+    assert_eq!((status, read["messages"].as_array().unwrap().len()), (200, 1), "beta's thread only");
+    assert_eq!(read["messages"][0]["text"], "beta");
+    assert_eq!(admin(&hub.url, reqwest::Method::POST, &thread, "to beta").await.0, 204);
+    let seen = |app: &str| {
+        let req = reqwest::Client::new()
+            .get(format!("{}{}", hub.url, api::HELP_MESSAGES))
+            .header(api::HEADER_INSTALL, install)
+            .header(api::HEADER_APP, named(app));
+        async move { oyip::decode::<api::SupportThread>(&req.send().await.unwrap().bytes().await.unwrap()).unwrap() }
+    };
+    assert_eq!(seen("beta").await.messages.len(), 2, "the answer is in beta's thread");
+    assert_eq!(seen("alpha").await.messages.len(), 1, "and not in alpha's");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t23_totals_hold_when_many_ask_at_once() {
+    let mut alpha = alpha();
+    alpha.total_accounts = Some(3);
+    let hub = serve(vec![alpha, beta()], |_| {}).await;
+    let url = hub.url.clone();
+    let asked: Vec<_> = (0..12)
+        .map(|i| {
+            let url = url.clone();
+            tokio::spawn(async move { register(&url, Some("alpha"), &format!("Racer{i:02}"), api::Push::none()).await })
+        })
+        .collect();
+    let mut made = 0;
+    for answer in asked {
+        match answer.await.unwrap() {
+            Ok(_) => made += 1,
+            Err(status) => assert_eq!(status, 507),
+        }
+    }
+    assert_eq!(made, 3, "three accounts at most, however many ask at once");
+
+    let mut alpha = oy_hub::config::AppConfig::for_tests("alpha");
+    alpha.total_blob_bytes = Some(100);
+    let hub = serve(vec![alpha], |_| {}).await;
+    let mut phones = Vec::new();
+    for i in 0..8 {
+        phones.push(Arc::new(Phone::new(&hub.url, "alpha", &format!("Upper{i:02}")).await));
+    }
+    let uploads: Vec<_> = phones
+        .into_iter()
+        .enumerate()
+        .map(|(i, phone)| {
+            let url = hub.url.clone();
+            tokio::spawn(async move { upload(&url, &phone, [i as u8 + 1; 16], 40).await })
+        })
+        .collect();
+    let mut stored = 0;
+    for answer in uploads {
+        match answer.await.unwrap() {
+            201 => stored += 1,
+            status => assert_eq!(status, 507),
+        }
+    }
+    assert_eq!(stored, 2, "100 bytes hold two of 40, however many come at once");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t24_a_reload_never_changes_the_root_an_apps_key_id_or_zk_params() {
+    use oy_hub::certificate::{new_root, server_file, Signer};
+    let (alpha, beta) = (alpha(), beta());
+    let hub = serve(vec![alpha.clone(), beta.clone()], |_| {}).await;
+    let served = hub.hub.apps().digest().to_owned();
+    let refused = |configs: Vec<AppConfig>| hub.hub.set_apps(configs).unwrap_err();
+    let key_id = |app: &AppConfig| Signer::from_bytes(&app.server_certificate).unwrap().key_id();
+    let root = oyip::seal::envelope::TEST_TRUST_ROOT;
+
+    let mut zk = alpha.clone();
+    zk.zk_params = oy_hub::groups::new_params().0;
+    assert!(refused(vec![zk, beta.clone()]).contains("app alpha: zk params"));
+    let mut id = alpha.clone();
+    id.server_certificate = server_file(&root, key_id(&alpha) + 500).unwrap();
+    assert!(refused(vec![id, beta.clone()]).contains("app alpha: server certificate key id"));
+    // Every app under another root, their key ids as before.
+    let (other, _) = new_root();
+    let (mut a2, mut b2) = (alpha.clone(), beta.clone());
+    a2.server_certificate = server_file(&other, key_id(&alpha)).unwrap();
+    b2.server_certificate = server_file(&other, key_id(&beta)).unwrap();
+    assert!(refused(vec![a2, b2]).contains("trust root"));
+    // A new app with another's zk params.
+    let mut gamma = AppConfig::for_tests("gamma");
+    gamma.zk_params = alpha.zk_params.clone();
+    assert!(refused(vec![alpha.clone(), beta.clone(), gamma]).contains("one set of zk params"));
+    assert_eq!(hub.hub.apps().digest(), served, "each refused whole");
+    // A server key renewed under the same key id, and limits changed: a reload as any.
+    let mut renewed = alpha.clone();
+    renewed.server_certificate = server_file(&root, key_id(&alpha)).unwrap();
+    renewed.limits.anonymous_per_ip_minute = 9;
+    assert_ne!(hub.hub.set_apps(vec![renewed, beta]).unwrap(), served);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t25_minimum_builds_go_by_the_accounts_app() {
+    let mut alpha = alpha();
+    alpha.min_app = vec![("android".into(), 200)];
+    let hub = serve(vec![AppConfig::for_tests("yo"), alpha], |_| {}).await;
+    let a = Phone::new(&hub.url, "alpha", "Ann").await;
+    // Its client names its platform and build only (`yo`'s, which has no minimum): the account's app decides.
+    let body = oyip::encode(&api::Lookup { handle: Handle::user(&a.user), flags: 0, except: Vec::new() });
+    let hash: [u8; 32] = Sha256::digest(&body).into();
+    let mut req = reqwest::Client::new().post(format!("{}{}", hub.url, api::LOOKUP)).body(body);
+    for (name, value) in a.headers("POST", api::LOOKUP, &hash) {
+        req = req.header(name, if name == api::HEADER_APP { "android/100".into() } else { value });
+    }
+    assert_eq!(req.send().await.unwrap().status(), 426);
 }

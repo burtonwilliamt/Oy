@@ -58,13 +58,18 @@ impl Store {
         add_devices: bool,
         replace: Option<u8>,
         now: u64,
+        total: Option<u64>,
     ) -> rusqlite::Result<(Write<(UserId, Option<String>, u8)>, Vec<super::cleanup::Owed>)> {
         let id = &device.device_id;
+        let total = total.map(|n| n.min(i64::MAX as u64) as i64);
         let mut batch=vec![
             // An account belongs to one app: its key registering for another is taken (the key's row is there, so
             // this insert fails on it and the batch with it: `KeyTaken`).
             statement("INSERT INTO account_key(key,user_id) SELECT ?1,x'' WHERE EXISTS(SELECT 1 FROM account WHERE account_key=?1 AND app<>?2)", params![account_key,app])?,
-            statement("INSERT INTO account(id,account_key,created_at,app) SELECT ?1,?2,?3,?4 WHERE NOT EXISTS(SELECT 1 FROM account WHERE account_key=?2)", params![fresh,account_key,now,app])?,
+            // A new account only below the app's total, counted here on the leader: none written past it, and so no
+            // device below (`Conflict::Full`).
+            statement("INSERT INTO account(id,account_key,created_at,app) SELECT ?1,?2,?3,?4 WHERE NOT EXISTS(SELECT 1 FROM account WHERE account_key=?2)
+                AND (?5 IS NULL OR (SELECT count(*) FROM account WHERE app=?4) < ?5)", params![fresh,account_key,now,app,total])?,
             statement("INSERT INTO account_key SELECT account_key,id FROM account WHERE id=?",params![fresh])?,
             statement("INSERT INTO account_name(app,kind,value,user_id,spelling) SELECT app,?2,?3,id,?4 FROM account WHERE id=?1",params![fresh,KIND_USERNAME,skeleton,spelling])?,
         ];
@@ -103,8 +108,10 @@ impl Store {
             ],
         )?);
         if !device.push_token.is_empty() {
-            batch.push(statement("UPDATE account_device SET push_platform=0,push_token=x'' WHERE id!=?1 AND push_platform=?2 AND push_token=?3",
-                params![id,device.push_platform,device.push_token])?);
+            // Within this app only (`release_push_token`).
+            batch.push(statement("UPDATE account_device SET push_platform=0,push_token=x'' WHERE id!=?1 AND push_platform=?2 AND push_token=?3
+                AND user_id IN (SELECT id FROM account WHERE app=?4)",
+                params![id,device.push_platform,device.push_token,app])?);
         }
         prekeys(&mut batch, id, keys, most)?;
         batch.push(statement("SELECT coalesce(spelling,CAST(value AS TEXT)) FROM account_name WHERE kind=?1 AND user_id=(SELECT id FROM account WHERE account_key=?2)",params![KIND_USERNAME,account_key])?);
@@ -143,7 +150,9 @@ impl Store {
                 return Ok((Write::Refused(conflict), Vec::new()));
             }
         };
-        let device_row = &result[7].rows[0];
+        let Some(device_row) = result[7].rows.first() else {
+            return Ok((Write::Refused(Conflict::Full), Vec::new()));
+        };
         // Their envelopes are the caller's to clear now (`Db::register`); noted for later either way.
         let retired = super::cleanup::noted(&result[5].rows)?;
         let name = result.last().unwrap().rows.first().map(|r| field(r, 0)).transpose()?;

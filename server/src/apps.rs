@@ -90,6 +90,16 @@ impl Apps {
         if roots.len() > 1 {
             return Err("the apps' server certificates name more than one trust root: the network has one".into());
         }
+        // Each app's groups under params of its own: one app's credentials never hold in another's groups.
+        let mut params: BTreeMap<&[u8], &str> = BTreeMap::new();
+        for config in configs {
+            if let Some(other) = params.insert(&config.zk_params, &config.name) {
+                return Err(format!("apps {other} and {}: one set of zk params", config.name));
+            }
+        }
+        if let Some(before) = before {
+            continuous(before, &by_name)?;
+        }
         Ok(Apps { by_name, digest: digest(configs) })
     }
 
@@ -114,6 +124,32 @@ impl Apps {
     pub fn default_app(&self) -> Option<&Arc<App>> {
         self.get(DEFAULT_APP)
     }
+}
+
+/// What a reload may never change (`oy reload`): the network's trust root (every device pins it), and an app's key id
+/// (its devices accept only that one) and zk params (its groups and the credentials its devices hold). Changing them
+/// takes a new app, or a release of its clients first; a reload that tries is refused whole.
+fn continuous(before: &Apps, after: &BTreeMap<String, Arc<App>>) -> Result<(), String> {
+    let root = |apps: &mut dyn Iterator<Item = &Arc<App>>| apps.next().map(|app| app.signer.root());
+    if let (Some(was), Some(is)) = (root(&mut before.iter()), root(&mut after.values())) {
+        if was != is {
+            return Err("the apps' trust root differs from the one served: a reload never changes it".into());
+        }
+    }
+    for (name, app) in after {
+        let Some(old) = before.get(name) else { continue };
+        if old.signer.key_id() != app.signer.key_id() {
+            return Err(format!(
+                "app {name}: server certificate key id {} is not the served {}: a reload never changes it",
+                app.signer.key_id(),
+                old.signer.key_id()
+            ));
+        }
+        if old.config.zk_params != app.config.zk_params {
+            return Err(format!("app {name}: zk params differ from the served ones: a reload never changes them"));
+        }
+    }
+    Ok(())
 }
 
 /// The app `yo` of the test hubs, alone: for tests that need an `App` without a hub.
@@ -175,9 +211,44 @@ mod tests {
         assert_eq!(most.stored, Limits::default().blob_bytes_stored_per_user);
     }
 
-    /// Test 15 of the two-app series: during a rolling reload, a node that does not know an app another node already
-    /// serves answers its requests "later" (`503`), never "no such app" (`404`), so a client tries again instead of
-    /// giving up; an app no node knows is `404`. Every node notes its apps and their digest in the mesh.
+    /// Test 15 of the two-app series, by the mesh's rows: during a rolling reload, a node that does not know an app
+    /// another member already serves answers its requests "later" (`503`), never "no such app" (`404`), so a client
+    /// tries again instead of giving up; an app no member knows is `404`, also one a removed node's row still names.
+    #[test]
+    fn an_app_a_member_serves_is_later_and_a_removed_nodes_row_is_nothing() {
+        use crate::db::served_in_mesh;
+        let row = |node: &str, names: &str| (node.to_owned(), names.to_owned(), String::new());
+        let rows = [row("hub-0", "yo"), row("hub-1", "yo,alpha"), row("hub-9", "yo,beta")];
+        let members = ["hub-0".to_owned(), "hub-1".to_owned()];
+        assert!(served_in_mesh(&rows, &members, "alpha"), "hub-1 serves it: later");
+        assert!(!served_in_mesh(&rows, &members, "beta"), "only hub-9, removed, named it");
+        assert!(!served_in_mesh(&rows, &members, "alph"), "a name, not a part of one");
+    }
+
+    /// What `oy status` says of the apps: a removed node's row is left out, a member without a row or rows that
+    /// cannot be read are never "the same everywhere".
+    #[test]
+    fn drift_counts_members_only_and_an_unread_mesh_is_no_agreement() {
+        use crate::ops::apps_drift;
+        let row = |node: &str, digest: &str| (node.to_owned(), "yo".to_owned(), digest.to_owned());
+        let members = ["hub-0".to_owned(), "hub-1".to_owned()];
+        let same =
+            apps_drift(&["yo"], "d", Ok(vec![row("hub-0", "d"), row("hub-1", "d"), row("hub-9", "x")]), &members);
+        assert_eq!(same["same_everywhere"], true, "{same}");
+        assert_eq!(same["nodes"].as_array().unwrap().len(), 2);
+        let missing = apps_drift(&["yo"], "d", Ok(vec![row("hub-0", "d")]), &members);
+        assert_eq!((missing["same_everywhere"].clone(), missing["missing"].clone()), (false.into(), json(&["hub-1"])));
+        let unread = apps_drift(&["yo"], "d", Err(rusqlite::Error::InvalidQuery), &members);
+        assert_eq!(unread["same_everywhere"], false);
+        assert!(unread["error"].as_str().unwrap().contains("cannot be read"));
+    }
+
+    fn json(names: &[&str]) -> serde_json::Value {
+        serde_json::json!(names)
+    }
+
+    /// Every node notes its apps and their digest in the mesh; a row of a node no longer a member answers nothing;
+    /// a reload whose write to the mesh fails is refused and leaves the apps served before.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_app_another_node_serves_is_later_here() {
         let dir = tempfile::tempdir().unwrap();
@@ -192,7 +263,8 @@ mod tests {
         let config = Config { murmur: Some(murmur), ..Config::for_tests() };
         let hub = tokio::task::block_in_place(|| Hub::new(config, Arc::new(crate::push::Recorder::default()))).unwrap();
         tokio::task::block_in_place(|| hub.note_apps()).unwrap();
-        // Another node, reloaded already: it serves alpha too.
+        // A node removed from the mesh left its row, naming alpha: no member serves alpha, so it is none such here
+        // (not "later" for good).
         let store = hub.db.murm.as_ref().unwrap();
         let other = crate::murmur::statement(
             "INSERT INTO node_app(node, names, digest, at) VALUES ('hub-9', 'yo,alpha', 'newer', 0)",
@@ -201,18 +273,28 @@ mod tests {
         .unwrap();
         tokio::task::block_in_place(|| store.wait(store.execute(other))).unwrap();
         assert!(hub.app("yo").is_ok());
-        assert_eq!(hub.app("alpha").err().map(|r| r.0), Some(StatusCode::SERVICE_UNAVAILABLE), "later");
+        assert_eq!(hub.app("alpha").err().map(|r| r.0), Some(StatusCode::NOT_FOUND), "a removed node's row");
         assert_eq!(hub.app("zeta").err().map(|r| r.0), Some(StatusCode::NOT_FOUND), "no node knows it");
         let nodes = hub.db.nodes_apps().unwrap();
         assert_eq!(nodes.len(), 2);
         assert!(nodes
             .iter()
             .any(|(node, names, digest)| node == "hub-0" && names == "yo" && digest == hub.apps().digest()));
+        let status = crate::ops::apps_drift(&["yo"], hub.apps().digest(), Ok(nodes), &hub.db.mesh_members().unwrap());
+        assert_eq!(status["same_everywhere"], true, "hub-9 is no member: {status}");
         // This node reloads with alpha: served here too, and its row says so.
-        tokio::task::block_in_place(|| hub.set_apps(vec![AppConfig::for_tests("yo"), AppConfig::for_tests("alpha")]))
-            .unwrap();
+        let (yo, alpha) = (AppConfig::for_tests("yo"), AppConfig::for_tests("alpha"));
+        tokio::task::block_in_place(|| hub.set_apps(vec![yo.clone(), alpha.clone()])).unwrap();
         assert!(hub.app("alpha").is_ok());
         let nodes = hub.db.nodes_apps().unwrap();
         assert!(nodes.iter().any(|(node, names, _)| node == "hub-0" && names == "alpha,yo"));
+        // The mesh's upload limits cannot be written: the reload is refused, and what was served stays.
+        let served = hub.apps().digest().to_owned();
+        hub.db.conn().execute_batch("DROP TABLE stray.blob_limits").unwrap();
+        let mut changed = alpha;
+        changed.limits.blobs_per_user_day = 1;
+        let refused = tokio::task::block_in_place(|| hub.set_apps(vec![yo, changed])).unwrap_err();
+        assert!(refused.contains("upload limits"), "{refused}");
+        assert_eq!(hub.apps().digest(), served);
     }
 }

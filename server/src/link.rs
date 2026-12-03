@@ -13,10 +13,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
 
-/// The most links open at once: beyond, `503`.
+/// The most links open at once, per app: beyond, `503` (one app's links never use up another's).
 const MOST_OPEN: usize = 10_000;
 
 struct Link {
+    /// The app it was opened for: only that app's devices put into it and take from it.
+    app: String,
     until: u64,
     bundle: Option<Vec<u8>>,
     arrived: Arc<Notify>,
@@ -37,10 +39,11 @@ impl Links {
     }
 }
 
-/// Linking is on for the app this request names (`[apps.NAME] link`): else no such route (`404`).
-fn enabled(hub: &crate::Hub, headers: &HeaderMap) -> Res<()> {
-    match hub.request_app(headers)?.config.add_devices {
-        true => Ok(()),
+/// Linking is on for the app this request names (`[apps.NAME] link`): that app; else no such route (`404`).
+fn enabled(hub: &crate::Hub, headers: &HeaderMap) -> Res<Arc<crate::apps::App>> {
+    let app = hub.request_app(headers)?;
+    match app.config.add_devices {
+        true => Ok(app),
         false => Err(refuse(StatusCode::NOT_FOUND)),
     }
 }
@@ -51,17 +54,18 @@ pub(crate) async fn post_link(
     axum::extract::ConnectInfo(peer): Peer,
     headers: HeaderMap,
 ) -> Res<Response> {
-    enabled(&hub, &headers)?;
+    let app = enabled(&hub, &headers)?;
     hub.limit_expensive(peer, &headers)?;
     let mut id = [0u8; 16];
     getrandom::fill(&mut id).map_err(|_| refuse(StatusCode::INTERNAL_SERVER_ERROR))?;
     let now = hub.clock_ms();
     let mut links = hub.links.lock();
     links.retain(|_, link| link.until > now);
-    if links.len() >= MOST_OPEN {
+    if links.values().filter(|link| link.app == app.name()).count() >= MOST_OPEN {
         return Err(refuse(StatusCode::SERVICE_UNAVAILABLE));
     }
-    links.insert(id, Link { until: now + api::LINK_MS, bundle: None, arrived: Arc::new(Notify::new()) });
+    let link = Link { app: app.name().to_owned(), until: now + api::LINK_MS, bundle: None, arrived: Arc::default() };
+    links.insert(id, link);
     Ok(oyip::b64(&id).into_response())
 }
 
@@ -80,7 +84,10 @@ pub(crate) async fn put_link(
     }
     let now = hub.clock_ms();
     let mut links = hub.links.lock();
-    let link = links.get_mut(&id).filter(|link| link.until > now).ok_or_else(|| refuse(StatusCode::NOT_FOUND))?;
+    let link = links
+        .get_mut(&id)
+        .filter(|link| link.until > now && link.app == device.app.name())
+        .ok_or_else(|| refuse(StatusCode::NOT_FOUND))?;
     if link.bundle.is_some() {
         return Err(refuse(StatusCode::CONFLICT));
     }
@@ -97,14 +104,15 @@ pub(crate) async fn get_link(
     uri: Uri,
     headers: HeaderMap,
 ) -> Res<Response> {
-    enabled(&hub, &headers)?;
+    let app = enabled(&hub, &headers)?;
     hub.limit_anonymous(peer, &headers)?;
     let id: [u8; 16] = path_id(&id)?;
     let wait_s = query::<u64>(&uri, "wait").unwrap_or(0).min(limits::MAX_WAIT_S);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_s);
     let arrived = {
         let links = hub.links.lock();
-        links.get(&id).map(|link| link.arrived.clone()).ok_or_else(|| refuse(StatusCode::NOT_FOUND))?
+        let link = links.get(&id).filter(|link| link.app == app.name());
+        link.map(|link| link.arrived.clone()).ok_or_else(|| refuse(StatusCode::NOT_FOUND))?
     };
     loop {
         // Waiting before looking: a bundle put in between still wakes it.

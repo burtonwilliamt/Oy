@@ -98,33 +98,36 @@ async fn get_threads(State(hub): Hubs) -> Res<Json<Value>> {
     Ok(Json(hub.db.support_threads()?))
 }
 
-/// One install's thread.
-async fn get_thread(State(hub): Hubs, Path(id): Path<String>) -> Res<Json<Value>> {
+/// One install's thread with an app (`?app=NAME`, else `yo`): the same install's thread with another app is another.
+async fn get_thread(State(hub): Hubs, uri: axum::http::Uri, Path(id): Path<String>) -> Res<Json<Value>> {
+    let app = admin_app(&hub, &uri)?;
     let id = install(&id)?;
     hub.db.fresh().await?;
-    Ok(Json(hub.db.admin_support_thread(&id)?))
+    Ok(Json(hub.db.admin_support_thread(app.name(), &id)?))
 }
 
-async fn post_reply(State(hub): Hubs, Path(id): Path<String>, body: Bytes) -> Res<StatusCode> {
+async fn post_reply(State(hub): Hubs, uri: axum::http::Uri, Path(id): Path<String>, body: Bytes) -> Res<StatusCode> {
+    let app = admin_app(&hub, &uri)?;
     let id = install(&id)?;
     let text = std::str::from_utf8(&body).map_err(|_| bad())?;
     if text.trim().is_empty() || body.len() > limits::MAX_FEEDBACK_LEN {
         return Err(bad());
     }
-    if !hub.db.support_reply(&id, text, now_ms()).await? {
+    if !hub.db.support_reply(app.name(), &id, text, now_ms()).await? {
         return Err(refuse(StatusCode::CONFLICT));
     }
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// The install's messages handled, up to an id.
-async fn post_handled(State(hub): Hubs, Path(id): Path<String>, body: Bytes) -> Res<StatusCode> {
+/// The install's messages to an app (`?app=NAME`, else `yo`) handled, up to an id.
+async fn post_handled(State(hub): Hubs, uri: axum::http::Uri, Path(id): Path<String>, body: Bytes) -> Res<StatusCode> {
+    let app = admin_app(&hub, &uri)?;
     let through: u64 = parsed(&body)?;
     if through > i64::MAX as u64 {
         return Err(bad());
     }
     let id = install(&id)?;
-    hub.db.support_read(None, &id, false, through, now_ms()).await?;
+    hub.db.support_read(Some(app.name()), &id, false, through, now_ms()).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

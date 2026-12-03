@@ -1,5 +1,6 @@
 """oy-deploy and the apps: [[app]] sections into hub.toml, their keys over stdin, `oy reload` node by node."""
 import tomllib
+from pathlib import Path
 
 from oy_deploy import cli, config, steps
 
@@ -72,11 +73,56 @@ def test_apps_push_sends_keys_over_stdin_and_reloads_node_by_node(tmp_path, caps
     # The keys go as files over stdin: no secret in a command line or the printed plan.
     assert "SECRET-" not in out
     assert all(st.stdin[0] == "file" for st in plan[:3])
-    assert "install -D -m 0640 -o root -g yo /dev/stdin /etc/yo/yo/apns.p8" in out
+    assert "install -D -m 0640 -o root -g yo /dev/stdin /etc/yo/yo/apns.p8.new" in out
     assert "/opt/yo/oy reload" in out
     # Node by node, hub-1 first.
     assert out.index("hub-1") < out.index("hub-2")
     assert out.count("/opt/yo/oy reload") == 2
+
+
+def run_reload(tmp_path, accepts: bool):
+    """The plan's steps on a node in `tmp_path` (its etc, a stand-in `oy` that accepts the reload or refuses it): the
+    puts as their files, the reload step as its script. What hub.toml holds afterwards, and the reload's exit code."""
+    import subprocess
+    s = config.load(setup(tmp_path))
+    etc = tmp_path / "etc"
+    (etc / "yo").mkdir(parents=True)
+    (etc / "hub.toml").write_text("served\n")
+    (etc / "yo" / "zk.params").write_bytes(b"served-zk")
+    oy = tmp_path / "oy"
+    oy.write_text("#!/bin/sh\n" + ("echo ok: digest\n" if accepts else "echo refused >&2; exit 1\n"))
+    oy.chmod(0o755)
+    n = s.nodes[0]
+    n.etc, n.bin, n.run_as = str(etc), str(oy), ""
+    plan = steps.apps_plan(s, n)
+    for st in plan:
+        if st.script.startswith("install -D"):
+            # Nothing lands in place before the reload: every put is staged.
+            target = st.script.rsplit(" ", 1)[1]
+            assert target.endswith(".new"), target
+            path = Path(target)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"new-" + path.name.encode())
+    reload = next(st for st in plan if st.title == "reload")
+    done = subprocess.run(["sh", "-c", reload.script], capture_output=True, text=True)
+    return etc, done
+
+
+def test_a_refused_reload_leaves_the_files_it_served(tmp_path):
+    etc, done = run_reload(tmp_path, accepts=False)
+    assert done.returncode == 1 and "refused" in done.stderr
+    # The next start reads what the node serves: the old hub.toml and keys, no file that was not there before.
+    assert (etc / "hub.toml").read_text() == "served\n"
+    assert (etc / "yo" / "zk.params").read_bytes() == b"served-zk"
+    assert not (etc / "yo" / "apns.p8").exists() and not (etc / "yo" / "server.cert").exists()
+    assert sorted(p.name for p in (etc / "yo").iterdir()) == ["zk.params"]
+
+
+def test_an_accepted_reload_keeps_the_new_files(tmp_path):
+    etc, done = run_reload(tmp_path, accepts=True)
+    assert done.returncode == 0 and done.stdout == "ok: digest\n"
+    assert (etc / "hub.toml").read_bytes() == b"new-hub.toml.new"
+    assert sorted(p.name for p in (etc / "yo").iterdir()) == ["apns.p8", "server.cert", "zk.params"]
 
 
 def test_an_app_name_is_checked(tmp_path):

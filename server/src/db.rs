@@ -174,6 +174,8 @@ pub enum Conflict {
     DeviceGone,
     /// A hub that adds devices: the account has 16 already (`409 device_limit`); one goes only by the owner's choice.
     DeviceLimit,
+    /// The app has as many accounts as it may (`[apps.NAME.totals] accounts`): `507`.
+    Full,
 }
 
 pub enum Write<T> {
@@ -223,6 +225,8 @@ pub enum BlobPut {
     Unfinished,
     /// The user's quota is used up: later.
     Quota,
+    /// The uploader's app holds as many blob bytes as it may (`[apps.NAME.totals] blob_bytes`).
+    Full,
     /// The device was replaced, or its account removed, since it authenticated.
     DeviceGone,
 }
@@ -398,14 +402,16 @@ fn prekey(tx: &Transaction<'_>, device: &[u8], kind: i64, take: bool) -> rusqlit
     Ok(found.map(|(id, key, signature)| api::SignedPrekey { id, key: key.into(), signature: signature.into() }))
 }
 
-/// A push token is one app on one phone: another device still holding it (an account signed out of the phone or left
+/// A push token is one app on one phone (released within that app only: another app's device never clears it, its
+/// tokens are its own service's): another device still holding it (an account signed out of the phone or left
 /// for another one there) is woken with it no more. Else its Yos woke the phone's next account, or none ("You may have
 /// received a Yo" for an account the phone no longer has: NotificationFallback noAccount).
 fn release_push_token(tx: &Transaction<'_>, device: &DeviceId, platform: u8, token: &[u8]) -> rusqlite::Result<()> {
     if !token.is_empty() {
         tx.prepare_cached(
             "UPDATE account_device SET push_platform = 0, push_token = x''
-             WHERE push_platform = ?2 AND push_token = ?3 AND id != ?1",
+             WHERE push_platform = ?2 AND push_token = ?3 AND id != ?1 AND user_id IN
+                 (SELECT id FROM account WHERE app = (SELECT a.app FROM account a JOIN account_device d ON d.user_id = a.id WHERE d.id = ?1))",
         )?
         .execute(params![device, platform, token])?;
     }
@@ -622,6 +628,11 @@ fn legacy_crash(text: &str, app: &str) -> serde_json::Value {
     serde_json::json!({"app": app, "os": meta.get(1).unwrap_or(&""), "model": meta.get(2).unwrap_or(&""),
         "exception": lines.get(1).unwrap_or(&""), "frames": lines.iter().skip(2).copied().collect::<Vec<_>>().join("\n"),
         "termination": "", "details": text})
+}
+
+/// Whether a member of the mesh (`members`, by name) notes `app` among its apps (`rows`: node, names, digest).
+pub fn served_in_mesh(rows: &[(String, String, String)], members: &[String], app: &str) -> bool {
+    rows.iter().any(|(node, names, _)| members.contains(node) && names.split(',').any(|name| name == app))
 }
 
 /// The most any app allows one user (its blob quota, field by field): what the mesh's upload trigger holds (its
@@ -1081,6 +1092,27 @@ impl Db {
         replace: Option<u8>,
         now: u64,
     ) -> rusqlite::Result<Write<(UserId, Option<String>, u8)>> {
+        self.register_within(app, skeleton, spelling, fresh, account_key, device, prekeys, most, replace, now, None)
+            .await
+    }
+
+    /// `register`, a new account only while `app` has fewer than `total` (`[apps.NAME.totals] accounts`), counted
+    /// where the account is written (`Conflict::Full`): two registrations at once never pass it together.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn register_within(
+        &self,
+        app: &str,
+        skeleton: &[u8],
+        spelling: &str,
+        fresh: &UserId,
+        account_key: &Key,
+        device: &NewDevice,
+        prekeys: &api::Prekeys,
+        most: u32,
+        replace: Option<u8>,
+        now: u64,
+        total: Option<u64>,
+    ) -> rusqlite::Result<Write<(UserId, Option<String>, u8)>> {
         if let Some(murm) = &self.murm {
             let (registered, retired) = murm
                 .register(
@@ -1095,6 +1127,7 @@ impl Db {
                     self.adds_devices(app),
                     replace,
                     now,
+                    total,
                 )
                 .await?;
             self.settle(&retired).await;
@@ -1125,6 +1158,12 @@ impl Db {
                         .exists(params![KIND_USERNAME, skeleton, app])?;
                     if holder || is_reserved(tx, app, skeleton)? {
                         return Ok(Write::Refused(Conflict::UsernameTaken));
+                    }
+                    if let Some(most) = total {
+                        let n: u64 = tx.query_row("SELECT count(*) FROM account WHERE app = ?1", [app], |r| r.get(0))?;
+                        if n >= most {
+                            return Ok(Write::Refused(Conflict::Full));
+                        }
                     }
                     tx.execute(
                         "INSERT INTO account (id, account_key, created_at, app) VALUES (?1, ?2, ?3, ?4)",
@@ -1681,35 +1720,38 @@ impl Db {
         Ok(())
     }
 
-    /// The operator's answer, to a thread the install began; false for none, or a full one.
-    pub async fn support_reply(&self, install: &Install, text: &str, now: u64) -> rusqlite::Result<bool> {
+    /// The operator's answer, to a thread the install began with `app`; false for none, or a full one.
+    pub async fn support_reply(&self, app: &str, install: &Install, text: &str, now: u64) -> rusqlite::Result<bool> {
         const SQL: &str = "INSERT INTO support(install,from_team,text,created_at,app)
-            SELECT ?1,1,?2,?3,(SELECT app FROM support WHERE install=?1 LIMIT 1)
-            WHERE EXISTS (SELECT 1 FROM support WHERE install=?1)
-            AND (SELECT count(*) FROM support WHERE install=?1)<1000";
+            SELECT ?1,1,?2,?3,?4
+            WHERE EXISTS (SELECT 1 FROM support WHERE install=?1 AND app=?4)
+            AND (SELECT count(*) FROM support WHERE install=?1 AND app=?4)<1000";
 
-        let write = self.support_write(SQL, params![install, text, now]);
+        let write = self.support_write(SQL, params![install, text, now, app]);
         Ok(write.await? == 1)
     }
 
-    /// Every thread, by install id (lowercase hex), open ones first.
+    /// Every thread, by install id (lowercase hex) and app (one install's threads with two apps are two), open ones
+    /// first.
     pub fn support_threads(&self) -> rusqlite::Result<serde_json::Value> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT lower(hex(s.install)),max(s.created_at),sum(s.from_team=0 AND s.done_at IS NULL),min(s.app)
-            FROM support s GROUP BY s.install
+            "SELECT lower(hex(s.install)),max(s.created_at),sum(s.from_team=0 AND s.done_at IS NULL),s.app
+            FROM support s GROUP BY s.install,s.app
             ORDER BY (sum(s.from_team=0 AND s.done_at IS NULL)>0) DESC,max(s.created_at) DESC LIMIT 999",
         )?;
         let rows: Vec<_> = stmt.query_map([], |r| Ok(serde_json::json!({"install":r.get::<_,String>(0)?,"at":r.get::<_,i64>(1)?,"unread":r.get::<_,i64>(2)?,"app":r.get::<_,String>(3)?})))?.collect::<rusqlite::Result<_>>()?;
         Ok(serde_json::json!(rows))
     }
 
-    pub fn admin_support_thread(&self, install: &Install) -> rusqlite::Result<serde_json::Value> {
+    /// An install's thread with `app`, as the operator sees it.
+    pub fn admin_support_thread(&self, app: &str, install: &Install) -> rusqlite::Result<serde_json::Value> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT id,from_team,text,created_at,read_at,done_at FROM support WHERE install=?1 ORDER BY created_at,id",
+            "SELECT id,from_team,text,created_at,read_at,done_at FROM support WHERE install=?1 AND app=?2
+             ORDER BY created_at,id",
         )?;
-        let rows = stmt.query_map([install], |r| Ok(serde_json::json!({"id":r.get::<_,i64>(0)?,"from_team":r.get::<_,bool>(1)?,"text":r.get::<_,String>(2)?,"created_at":r.get::<_,i64>(3)?,"read_at":r.get::<_,Option<i64>>(4)?,"done_at":r.get::<_,Option<i64>>(5)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let rows = stmt.query_map(params![install, app], |r| Ok(serde_json::json!({"id":r.get::<_,i64>(0)?,"from_team":r.get::<_,bool>(1)?,"text":r.get::<_,String>(2)?,"created_at":r.get::<_,i64>(3)?,"read_at":r.get::<_,Option<i64>>(4)?,"done_at":r.get::<_,Option<i64>>(5)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(serde_json::json!({"messages": rows}))
     }
 
@@ -2070,6 +2112,19 @@ impl Db {
         )
     }
 
+    /// The app of the account whose backup `backup` finds by `id`.
+    pub fn backup_app(&self, id: &[u8]) -> rusqlite::Result<Option<String>> {
+        row(
+            &self.conn(),
+            "SELECT a.app FROM account_backup b JOIN account a ON a.id = b.user_id WHERE b.user_id = ?1
+             UNION ALL SELECT a.app FROM account_backup b JOIN account a ON a.id = b.user_id
+                 WHERE b.locator = ?1 AND NOT EXISTS (SELECT 1 FROM account WHERE id = ?1)
+             LIMIT 1",
+            [id],
+            |r| r.get(0),
+        )
+    }
+
     // ---- blobs (spec 4.3) ----
 
     /// Whether a user's quota has room for `size` bytes now; `put_blob` asks again as it stores.
@@ -2127,6 +2182,22 @@ impl Db {
         now: u64,
         quota: &BlobQuota,
     ) -> rusqlite::Result<BlobPut> {
+        self.put_blob_within(device, id, size, fetches, now, quota, None)
+    }
+
+    /// `put_blob`, and the bytes of all blobs of the uploader's app within `total` (`[apps.NAME.totals] blob_bytes`),
+    /// checked in the same transaction: two uploads at once never pass it together.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_blob_within(
+        &self,
+        device: &DeviceId,
+        id: &BlobId,
+        size: u64,
+        fetches: u32,
+        now: u64,
+        quota: &BlobQuota,
+        total: Option<u64>,
+    ) -> rusqlite::Result<BlobPut> {
         self.write(|tx| {
             let Some(user) = user_of_device(tx, device)? else { return Ok(BlobPut::DeviceGone) };
             let ready: Option<bool> = row(tx, "SELECT ready FROM message_blob WHERE id = ?1", [id], |row| row.get(0))?;
@@ -2137,6 +2208,17 @@ impl Db {
             }
             if !blob_quota_left(tx, &user, size, now, quota)? {
                 return Ok(BlobPut::Quota);
+            }
+            if let Some(most) = total {
+                let stored: u64 = tx.query_row(
+                    "SELECT coalesce(sum(b.size), 0) FROM message_blob b JOIN account a ON a.id = b.user_id
+                     WHERE a.app = (SELECT app FROM account WHERE id = ?1)",
+                    [&user],
+                    |r| r.get(0),
+                )?;
+                if stored.saturating_add(size) > most {
+                    return Ok(BlobPut::Full);
+                }
             }
             tx.prepare_cached(
                 "INSERT INTO message_blob (id, user_id, size, fetches_left, created_at, ready) VALUES (?1, ?2, ?3, ?4, ?5, 0)",
@@ -2328,7 +2410,8 @@ impl Db {
         if let Some(m) = &self.murm {
             let batch = vec![
                 statement("UPDATE account_device SET push_platform=?2,push_token=?3 WHERE id=?1",params![device,platform,token])?,
-                statement("UPDATE account_device SET push_platform=0,push_token=x'' WHERE push_platform=?2 AND push_token=?3 AND length(?3)>0 AND id!=?1 AND EXISTS(SELECT 1 FROM account_device WHERE id=?1)",params![device,platform,token])?,
+                statement("UPDATE account_device SET push_platform=0,push_token=x'' WHERE push_platform=?2 AND push_token=?3 AND length(?3)>0 AND id!=?1 AND EXISTS(SELECT 1 FROM account_device WHERE id=?1)
+                    AND user_id IN (SELECT id FROM account WHERE app=(SELECT a.app FROM account a JOIN account_device d ON d.user_id=a.id WHERE d.id=?1))",params![device,platform,token])?,
             ];
             let r = m.batch(batch).await?;
             return Ok(if r[0].changes == 0 { Write::Refused(Conflict::DeviceGone) } else { Write::Done(()) });
@@ -2607,6 +2690,17 @@ impl Db {
         self.conn().query_row(sql, [app], |r| r.get(0))
     }
 
+    /// The app of a blob's uploader (standalone; with Murmur its row names the uploader: `app_of_user`). None: no such
+    /// blob, or its uploader is gone.
+    pub fn blob_app(&self, id: &BlobId) -> rusqlite::Result<Option<String>> {
+        row(
+            &self.conn(),
+            "SELECT a.app FROM message_blob b JOIN account a ON a.id = b.user_id WHERE b.id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+    }
+
     /// The app an account belongs to, if it is one.
     pub fn app_of_user(&self, user: &UserId) -> rusqlite::Result<Option<String>> {
         row(&self.conn(), "SELECT app FROM account WHERE id = ?1", [user], |r| r.get(0))
@@ -2624,13 +2718,16 @@ impl Db {
     }
 
     /// Whether another node of the mesh serves an app this one does not know (its configuration newer).
+    /// Only a member's row counts: a node removed from the mesh leaves its row behind, and that is no app anyone serves.
     pub fn app_known_in_mesh(&self, name: &str) -> rusqlite::Result<bool> {
-        if self.murm.is_none() {
-            return Ok(false);
-        }
-        self.conn()
-            .prepare_cached("SELECT 1 FROM node_app WHERE ',' || names || ',' LIKE '%,' || ?1 || ',%'")?
-            .exists([name])
+        let Some(members) = self.mesh_members() else { return Ok(false) };
+        Ok(served_in_mesh(&self.nodes_apps()?, &members, name))
+    }
+
+    /// The names of the mesh's members now (retired ones not); none without Murmur.
+    pub fn mesh_members(&self) -> Option<Vec<String>> {
+        let m = self.murm.as_ref()?;
+        Some(m.handle.members().into_iter().filter(|m| !m.retired).map(|m| m.name).collect())
     }
 
     /// Each node's apps and their digest (`oy status`): equal digests, equal `[apps.*]`.
@@ -2925,9 +3022,10 @@ mod tests {
     fn support_cap_and_read_direction() {
         let db = Db::open(":memory:").unwrap();
         let phone = [7; 16];
-        assert!(!db.support_reply(&phone, "nobody wrote", 1).wait().unwrap(), "no thread, no answer");
+        assert!(!db.support_reply("yo", &phone, "nobody wrote", 1).wait().unwrap(), "no thread, no answer");
         db.support_message("yo", &phone, "hi", "1", 1).wait().unwrap();
-        assert!(db.support_reply(&phone, "reply", 2).wait().unwrap());
+        assert!(!db.support_reply("alpha", &phone, "another app's", 2).wait().unwrap(), "no thread with alpha");
+        assert!(db.support_reply("yo", &phone, "reply", 2).wait().unwrap());
         db.support_read(Some("yo"), &phone, false, 100, 3).wait().unwrap();
         assert_eq!(db.support_thread("yo", &phone).unwrap().unread, 1);
         assert!(db.support_thread("yo", &[8; 16]).unwrap().messages.is_empty(), "another install sees nothing of it");
@@ -2940,7 +3038,7 @@ mod tests {
             db.support_message("yo", &phone, "full", "1", 6).wait().unwrap(),
             Write::Refused(Conflict::SupportFull)
         ));
-        assert!(!db.support_reply(&phone, "full", 6).wait().unwrap());
+        assert!(!db.support_reply("yo", &phone, "full", 6).wait().unwrap());
         assert_eq!(db.support_thread("yo", &phone).unwrap().messages.len(), 1000);
         let threads = db.support_threads().unwrap();
         assert_eq!(threads[0]["install"], "07".repeat(16));

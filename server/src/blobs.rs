@@ -283,6 +283,7 @@ fn refused(put: &BlobPut) -> Option<StatusCode> {
         // Not "there" yet: a 409 would tell the uploader it is, and its message would name a blob nobody can fetch.
         BlobPut::Unfinished => Some(StatusCode::SERVICE_UNAVAILABLE),
         BlobPut::Quota => Some(StatusCode::TOO_MANY_REQUESTS),
+        BlobPut::Full => Some(StatusCode::INSUFFICIENT_STORAGE),
         BlobPut::DeviceGone => Some(StatusCode::GONE),
     }
 }
@@ -322,14 +323,17 @@ pub(crate) async fn put_blob(
         return Err(bad());
     }
     // As many as the devices it can go to: while each account has one device, a group's and room (spec 4.3).
-    // The app it names here; the signature below must be an account's of it.
-    let named = hub.request_app(&headers)?;
-    let most = if named.config.add_devices { limits::MAX_BLOB_FETCHES } else { limits::MAX_BLOB_FETCHES_ONE_DEVICE };
-    let fetches = query(&uri, "fetches").filter(|n| (1..=most).contains(n)).ok_or_else(bad)?;
+    // By the signer's app (checked below): the app a request names may be none (`yo`).
+    hub.request_app(&headers)?;
+    let fetches: u32 = query(&uri, "fetches").filter(|n| *n >= 1).ok_or_else(bad)?;
     let body_hash: [u8; 32] = header(&headers, HEADER_BODY_HASH).and_then(b64_array).ok_or_else(bad)?;
     let (device, _claim, quota) = hub
         .blocking(move |hub| {
             let device = hub.authenticate_hash(&method, &uri, &headers, &body_hash)?;
+            let app = &device.app.config;
+            if fetches > if app.add_devices { limits::MAX_BLOB_FETCHES } else { limits::MAX_BLOB_FETCHES_ONE_DEVICE } {
+                return Err(bad());
+            }
             // Held before the body comes, so a second upload of the same id is "later" at once (spec 4.3).
             let claim = hub.blobs.claim(id).ok_or_else(|| refuse(StatusCode::SERVICE_UNAVAILABLE))?;
             // The operator's bot accounts upload without a quota of their own (only the disk's room holds them).
@@ -442,7 +446,8 @@ pub(crate) async fn put_blob(
     }
     hub.blocking(move |hub| {
         let _room = room;
-        let put = hub.db.put_blob(&device.device_id, &id, size, fetches, stored_at, &quota)?;
+        let total = device.app.config.total_blob_bytes;
+        let put = hub.db.put_blob_within(&device.device_id, &id, size, fetches, stored_at, &quota, total)?;
         if let Some(status) = refused(&put) {
             return Err(refuse(status));
         }
@@ -480,14 +485,14 @@ pub(crate) async fn get_blob(
 ) -> Res<Response> {
     let app = hub.limit_anonymous(peer, &headers)?;
     let id: BlobId = path_id(&id)?;
+    // Its retention is its uploader's app's, the one the request names (else none such): `owned`.
     let ttl = app.config.limits.blob_ttl_days * DAY_MS;
     if let Some(store) = &hub.db.murm {
         let key = hex(&id);
-        let meta = store
-            .find_blob(&id)
-            .await?
-            .filter(|meta| meta.created_at >= now_ms().saturating_sub(ttl))
-            .ok_or_else(|| refuse(StatusCode::NOT_FOUND))?;
+        let meta = store.find_blob(&id).await?.ok_or_else(|| refuse(StatusCode::NOT_FOUND))?;
+        if !owned(&hub, &app, &meta)? || meta.created_at < now_ms().saturating_sub(ttl) {
+            return Err(refuse(StatusCode::NOT_FOUND));
+        }
         // Fetched by all it was for (view once): gone, even while a copy waits for its tombstone or release.
         if store.blob_taken(&key, &meta).await? {
             return Err(refuse(StatusCode::NOT_FOUND));
@@ -510,7 +515,15 @@ pub(crate) async fn get_blob(
         let stream = tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024);
         return Ok(octets(meta.size, axum::body::Body::from_stream(Counted::new(stream, meta.size, taken))));
     }
-    let taking = hub.blocking(move |hub| hub.db.take_blob_get(&id, now_ms(), ttl)).await??;
+    let name = app.name().to_owned();
+    let taking = hub
+        .blocking(move |hub| -> Res<_> {
+            if hub.db.blob_app(&id)?.is_some_and(|owner| owner != name) {
+                return Ok(None);
+            }
+            Ok(hub.db.take_blob_get(&id, now_ms(), ttl)?)
+        })
+        .await??;
     let (size, created_at) = taking.ok_or_else(|| refuse(StatusCode::NOT_FOUND))?;
     let counter = hub.clone();
     let taken = Taken::new(move |complete| match complete {
@@ -538,7 +551,8 @@ pub(crate) async fn delete_blob(
         if headers.contains_key(oyip::net::request::HEADER_DEVICE) {
             hub.authenticate(&Method::DELETE, &uri, &headers, &[])?;
         }
-        if let Some(meta) = store.find_blob(&id).await? {
+        // Another app's blob is none to this one: nothing marked.
+        if let Some(meta) = store.find_blob(&id).await?.filter(|meta| owned(&hub, &app, meta).unwrap_or(false)) {
             let key = hex(&id);
             store.mark_done(&key, &meta).await?;
             // The fetch counts from here: whatever fails now, the answer is 204. A 503 would make the app send the
@@ -553,7 +567,11 @@ pub(crate) async fn delete_blob(
         }
         return Ok(StatusCode::NO_CONTENT);
     }
+    let name = app.name().to_owned();
     hub.blocking(move |hub| -> Res<()> {
+        if hub.db.blob_app(&id)?.is_some_and(|owner| owner != name) {
+            return Ok(());
+        }
         if let Some(created_at) = hub.db.ack_blob(&id, now_ms(), ttl)? {
             hub.blobs.remove(&(id, created_at));
         }
@@ -561,6 +579,12 @@ pub(crate) async fn delete_blob(
     })
     .await??;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Whether a blob is `app`'s: its uploader's account is of it (an uploader gone: whoever asks, until the blob goes).
+fn owned(hub: &crate::Hub, app: &crate::apps::App, meta: &BlobMeta) -> rusqlite::Result<bool> {
+    let Some(user) = unhex(&meta.user_id) else { return Ok(false) };
+    Ok(hub.db.app_of_user(&user)?.is_none_or(|owner| owner == app.name()))
 }
 
 #[derive(PartialEq, serde::Serialize, serde::Deserialize)]

@@ -64,13 +64,15 @@ impl From<rusqlite::Error> for Refusal {
     }
 }
 
-/// A write the database refused: `410` a device gone, `429` a support thread full, else `409`.
+/// A write the database refused: `410` a device gone, `429` a support thread full, `507` an app at its total, else
+/// `409`.
 impl From<crate::db::Conflict> for Refusal {
     fn from(conflict: crate::db::Conflict) -> Self {
         use crate::db::Conflict;
         refuse(match conflict {
             Conflict::DeviceGone => StatusCode::GONE,
             Conflict::SupportFull => StatusCode::TOO_MANY_REQUESTS,
+            Conflict::Full => StatusCode::INSUFFICIENT_STORAGE,
             Conflict::DeviceLimit => return Refusal(StatusCode::CONFLICT, b"device_limit".to_vec()),
             _ => StatusCode::CONFLICT,
         })

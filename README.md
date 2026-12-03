@@ -26,7 +26,8 @@ configuration only, never by code. What an app's messages mean lives on its devi
 limits and quotas, totals, retention, push credentials and texts, attestation and minimum builds, and its keys (a
 server certificate under the network's one trust root, with a key id of its own, and zkgroup params). Every account
 belongs to one app; a username is unique within its app; clients name their app in `Yo-App: APP/PLATFORM/BUILD`.
-A new app is a new section and `oy reload`. Shared by all apps: the OHTTP keys, the trust root, the hub key, the
+A new app is a new section and `oy reload`; a reload never changes the trust root, nor an app's key id or zk params
+(two apps never share them). Shared by all apps: the OHTTP keys, the trust root, the hub key, the
 mesh. See [SPEC.md §4.4](protocol/SPEC.md#44-apps).
 
 ## Build and test
