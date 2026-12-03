@@ -624,6 +624,26 @@ fn legacy_crash(text: &str, app: &str) -> serde_json::Value {
         "termination": "", "details": text})
 }
 
+/// The most any app allows one user (its blob quota, field by field): what the mesh's upload trigger holds (its
+/// `blob_limits`), a last line behind each app's own quota, which every upload meets first (`blob_quota_left`).
+pub fn most_blob_quota<'a>(limits: impl Iterator<Item = &'a crate::config::Limits>) -> BlobQuota {
+    let mut most = BlobQuota { per_day: 0, bytes_per_day: 0, stored: 0 };
+    for quota in limits.map(crate::config::Limits::blob_quota) {
+        most.per_day = most.per_day.max(quota.per_day);
+        most.bytes_per_day = most.bytes_per_day.max(quota.bytes_per_day);
+        most.stored = most.stored.max(quota.stored);
+    }
+    most
+}
+
+fn write_blob_limits(tx: &Transaction<'_>, node: &str, quota: &BlobQuota) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT OR REPLACE INTO stray.blob_limits VALUES(1,?,?,?,?)",
+        params![node, quota.stored.min(i64::MAX as u64), quota.bytes_per_day.min(i64::MAX as u64), quota.per_day],
+    )?;
+    Ok(())
+}
+
 /// Whether a user may store one more blob of `size` bytes on the day of `now`.
 fn blob_quota_left(tx: &Connection, user: &UserId, size: u64, now: u64, quota: &BlobQuota) -> rusqlite::Result<bool> {
     let (count, bytes): (i64, i64) = row(
@@ -749,17 +769,9 @@ impl Db {
             let store = crate::murmur::Store::open(murm_cfg)?;
             initialize(&store)?;
             let mut conn = store.read()?;
-            let quota = config.limits.blob_quota();
+            let quota = most_blob_quota(config.apps.iter().map(|app| &app.limits));
             startup_write(&mut conn, |tx| {
-                tx.execute(
-                    "INSERT OR REPLACE INTO stray.blob_limits VALUES(1,?,?,?,?)",
-                    params![
-                        store.node_id(),
-                        quota.stored.min(i64::MAX as u64),
-                        quota.bytes_per_day.min(i64::MAX as u64),
-                        quota.per_day
-                    ],
-                )?;
+                write_blob_limits(tx, store.node_id(), &quota)?;
                 tx.execute("DELETE FROM stray.blob_exempt", [])?;
                 for (_, user) in &config.bots {
                     tx.execute("INSERT OR IGNORE INTO stray.blob_exempt VALUES(?)", [crate::blobs::hex(user)])?;
@@ -779,6 +791,13 @@ impl Db {
             });
         }
         Self::open(&config.db_path)
+    }
+
+    /// The mesh's upload trigger to the most any app allows now (`most_blob_quota`): at a reload. Without Murmur
+    /// nothing to do: every upload meets its app's quota in code.
+    pub fn set_blob_limits(&self, quota: &BlobQuota) -> rusqlite::Result<()> {
+        let Some(store) = &self.murm else { return Ok(()) };
+        startup_write(&mut self.conn(), |tx| write_blob_limits(tx, store.node_id(), quota))
     }
 
     /// The apps whose registrations add devices (`[apps.NAME] link`): set at start and by a reload.

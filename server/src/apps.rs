@@ -161,6 +161,18 @@ mod tests {
     use axum::http::StatusCode;
     use std::sync::Arc;
 
+    /// The mesh's upload trigger holds the most any app allows a user, field by field; each app's own quota is
+    /// checked before it.
+    #[test]
+    fn the_meshs_blob_limits_are_the_most_any_app_allows() {
+        use crate::config::Limits;
+        let small = Limits { blobs_per_user_day: 5, blob_bytes_per_user_day: 900, ..Limits::default() };
+        let big = Limits { blobs_per_user_day: 50, blob_bytes_stored_per_user: 7, ..Limits::default() };
+        let most = crate::db::most_blob_quota([&small, &big].into_iter());
+        assert_eq!((most.per_day, most.bytes_per_day), (50, Limits::default().blob_bytes_per_user_day.max(900)));
+        assert_eq!(most.stored, Limits::default().blob_bytes_stored_per_user);
+    }
+
     /// Test 15 of the two-app series: during a rolling reload, a node that does not know an app another node already
     /// serves answers its requests "later" (`503`), never "no such app" (`404`), so a client tries again instead of
     /// giving up; an app no node knows is `404`. Every node notes its apps and their digest in the mesh.

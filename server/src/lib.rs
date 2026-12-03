@@ -733,6 +733,9 @@ impl Hub {
         }
         let digest = apps.digest().to_owned();
         self.db.set_linking(configs.iter().filter(|app| app.add_devices).map(|app| app.name.clone()));
+        if let Err(error) = self.db.set_blob_limits(&db::most_blob_quota(configs.iter().map(|app| &app.limits))) {
+            eprintln!("oy: the mesh's upload limits: {error}");
+        }
         *self.apps.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(apps);
         if let Err(error) = self.db.note_apps(&self.apps().names(), &digest) {
             eprintln!("oy: noting the apps in the mesh: {error}");
