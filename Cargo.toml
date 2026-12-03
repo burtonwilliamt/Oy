@@ -42,7 +42,7 @@ libsignal-account-keys = { git = "https://github.com/signalapp/libsignal", tag =
 rand = "=0.9.5"
 # Murmur (MIT): the mesh the hub's synced tables live in. A reviewed commit here, the same in Cargo.lock; a newer
 # Murmur is a deliberate bump of this line ("Hub on Murmur <commit>: …").
-murmur = { git = "https://github.com/chriopter/murmur", rev = "fc1255690d0bf88f386314f311f2be15e8a8aec8" }
+murmur = { git = "https://github.com/chriopter/murmur", rev = "58fccc429cec346e12ebcbf16878d0510c3c6fc3" }
 
 [profile.release]
 lto = "thin"
