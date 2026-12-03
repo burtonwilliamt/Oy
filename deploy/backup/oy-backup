@@ -1,0 +1,95 @@
+#!/bin/bash
+# oy-backup: one backup of this Oy node, off the server, encrypted for the operator only. Run by oy-backup.timer
+# (hourly), installed by `oy-deploy backup install`. See deploy/backup/README.md.
+#
+#   1. `oy backup snapshot`: a consistent copy of the node's databases (SQLite's VACUUM INTO, read only, while the node
+#      runs) and the photo files they name; never node.key or the Raft state.
+#   2. that and /etc/yo (the keys, settings and credentials a new node needs) into one tar, zstd, then age to the
+#      operator's public key(s): the server can write a backup, never read one.
+#   3. rclone to $OY_BACKUP_REMOTE/<node id>/, then retention there: every backup of the last OY_BACKUP_KEEP_HOURS
+#      hours, the last of each day for OY_BACKUP_KEEP_DAYS days, nothing older. This node's directory only.
+#
+# Settings: /etc/yo/backup.env (root, 0600), or the environment:
+#   OY_BACKUP_REMOTE      required: an rclone remote path, e.g. "storagebox:oy" or ":s3,provider=AWS,env_auth:bucket/oy"
+#   OY_BACKUP_RECIPIENTS  file of age public keys (default /etc/yo/backup.age-recipients)
+#   RCLONE_CONFIG         rclone's config with the remote's credentials (default /etc/yo/rclone.conf if present)
+#   OY_BACKUP_KEEP_HOURS  24;  OY_BACKUP_KEEP_DAYS  14
+#   OY_BACKUP_SPOOL       work directory on the data dir's file system (default /var/lib/yo/backup)
+#   OY_BIN, OY_ETC, OY_USER   /opt/yo/oy, /etc/yo, yo
+# Exit 0 only once the backup is uploaded and checked; `last.json` in the spool says what and when.
+set -euo pipefail
+umask 077
+
+ENV_FILE=${OY_BACKUP_ENV:-/etc/yo/backup.env}
+# shellcheck disable=SC1090
+[ -f "$ENV_FILE" ] && . "$ENV_FILE"
+OY_BIN=${OY_BIN:-/opt/yo/oy}
+OY_ETC=${OY_ETC:-/etc/yo}
+OY_USER=${OY_USER-yo}
+SPOOL=${OY_BACKUP_SPOOL:-/var/lib/yo/backup}
+RECIPIENTS=${OY_BACKUP_RECIPIENTS:-$OY_ETC/backup.age-recipients}
+KEEP_HOURS=${OY_BACKUP_KEEP_HOURS:-24}
+KEEP_DAYS=${OY_BACKUP_KEEP_DAYS:-14}
+: "${OY_BACKUP_REMOTE:?OY_BACKUP_REMOTE: where the backups go (an rclone remote path), in $ENV_FILE}"
+if [ -z "${RCLONE_CONFIG:-}" ] && [ -f "$OY_ETC/rclone.conf" ]; then export RCLONE_CONFIG=$OY_ETC/rclone.conf; fi
+[ -s "$RECIPIENTS" ] || { echo "oy-backup: $RECIPIENTS: no age public key; a backup is never written unencrypted" >&2; exit 1; }
+for tool in age zstd rclone tar; do
+  command -v "$tool" >/dev/null || { echo "oy-backup: $tool: not installed" >&2; exit 1; }
+done
+
+as_node() {  # the hub's own user, so the databases' -shm files stay its own
+  if [ -n "$OY_USER" ] && [ "$(id -un)" != "$OY_USER" ]; then runuser -u "$OY_USER" -- "$@"; else "$@"; fi
+}
+
+exec 9>"${OY_BACKUP_LOCK:-/run/oy-backup.lock}"
+flock -n 9 || { echo "oy-backup: another backup is running" >&2; exit 1; }
+
+node=$(sed -n 's/^id *= *"\(.*\)"/\1/p' "$OY_ETC/murmur.toml" | head -1)
+[ -n "$node" ] || { echo "oy-backup: no node id in $OY_ETC/murmur.toml" >&2; exit 1; }
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+name="oy-$node-$stamp.tar.zst.age"
+remote="${OY_BACKUP_REMOTE%/}/$node"
+
+install -d -m 0750 ${OY_USER:+-o "$OY_USER"} "$SPOOL"
+work="$SPOOL/work"
+rm -rf "$work"
+install -d -m 0700 ${OY_USER:+-o "$OY_USER"} "$work"
+trap 'rm -rf "$work"' EXIT
+
+as_node env YO_CONFIG="$OY_ETC/hub.toml" MURMUR_CONFIG="$OY_ETC/murmur.toml" "$OY_BIN" backup snapshot "$work/snapshot" \
+  > "$work/summary.json"
+# /etc/yo: the keys and credentials a new node needs (root's files, 0600: encrypted with the rest).
+cp -a "$OY_ETC" "$work/etc"
+tar -C "$work" -cf - snapshot etc \
+  | zstd -q -T0 -6 \
+  | age -R "$RECIPIENTS" -o "$work/$name"
+size=$(stat -c %s "$work/$name")
+
+rclone copyto --retries 5 --low-level-retries 10 "$work/$name" "$remote/$name"
+# The upload is checked by size on the far side before anything there is deleted.
+there=$(rclone lsf --format sp --separator ' ' --files-only --include "$name" "$remote" | awk '{print $1}')
+[ "$there" = "$size" ] || { echo "oy-backup: $remote/$name: $there bytes there, $size here" >&2; exit 1; }
+
+# Retention: names carry their UTC time; keep the last KEEP_HOURS hours, then the newest of each day for KEEP_DAYS.
+now=$(date -u +%s)
+rclone lsf --files-only --include "oy-$node-*.tar.zst.age" "$remote" | sort -r | while read -r f; do
+  t=${f#oy-"$node"-}; t=${t%.tar.zst.age}
+  ts=$(date -u -d "${t:0:4}-${t:4:2}-${t:6:2} ${t:9:2}:${t:11:2}:${t:13:2}" +%s 2>/dev/null) || continue
+  age_h=$(( (now - ts) / 3600 ))
+  day=${t:0:8}
+  if [ "$f" = "$name" ] || [ "$age_h" -lt "$KEEP_HOURS" ]; then
+    echo "$day" >> "$work/days"; continue
+  fi
+  if [ "$age_h" -lt $(( KEEP_DAYS * 24 )) ] && ! grep -qx "$day" "$work/days" 2>/dev/null; then
+    echo "$day" >> "$work/days"; continue  # the newest of its day (the list runs newest first)
+  fi
+  rclone deletefile "$remote/$f" && echo "oy-backup: deleted $f (retention)"
+done
+
+# The last one stays here too (encrypted), for a restore without the remote.
+rm -f "$SPOOL"/oy-*.tar.zst.age
+mv "$work/$name" "$SPOOL/$name"
+printf '{"name":"%s","remote":"%s","bytes":%s,"at":"%s","snapshot":%s}\n' \
+  "$name" "$remote" "$size" "$stamp" "$(cat "$work/summary.json")" > "$SPOOL/last.json.new"
+mv "$SPOOL/last.json.new" "$SPOOL/last.json"
+cat "$SPOOL/last.json"

@@ -56,6 +56,12 @@
 //!   oy ohttp new FILE KEY_ID                        new key material (32 bytes, 0600), YO_OHTTP_KEY_FILE or
 //!                                                       YO_OHTTP_SPARE_FILE; prints its key config, base64url, to pin
 //!   oy ohttp public FILE KEY_ID                     prints it again
+//!
+//! Backups (deploy/backup/README.md):
+//!   oy backup snapshot DIR                          a consistent copy of the running node's data (MURMUR_CONFIG or
+//!                                                       YO_CONFIG) into a new DIR: never a data dir
+//!   oy backup export SNAPSHOT_DIR OUT_DIR           a snapshot as a schema-12 store, OUT_DIR/yo-hub.sqlite and blobs/,
+//!                                                       for `oy migrate --from OUT_DIR/yo-hub.sqlite` into a new node
 
 use oy_hub::config::{
     parse_min_app, parse_ranges, read_hub_key, ApnsConfig, AppConfig, BlobConfig, Config, FcmConfig, Limits, PushText,
@@ -603,6 +609,27 @@ async fn main() {
         let node = var("MURMUR_CONFIG").unwrap_or_else(|| "murmur.toml".into());
         let blobs = var("YO_BLOB_DIR").map(Into::into).unwrap_or_else(|| source.with_file_name("blobs"));
         return or_exit(oy_hub::migration::migrate(source, node.as_ref(), &blobs).map_err(|e| e.to_string()));
+    }
+    if args.first().is_some_and(|s| s == "backup") {
+        const USAGE: &str = "usage: oy backup snapshot DIR | oy backup export SNAPSHOT_DIR OUT_DIR";
+        let result = match args.iter().map(String::as_str).collect::<Vec<_>>()[1..] {
+            ["snapshot", out] => {
+                let node = var("MURMUR_CONFIG")
+                    .map(Into::into)
+                    .or_else(|| node_config_path(hub_config_path(None).as_deref()))
+                    .ok_or_else(|| "missing Murmur config (MURMUR_CONFIG or YO_CONFIG)".to_owned());
+                node.and_then(|node| {
+                    oy_hub::backup::snapshot(&node, out.as_ref(), &version()).map_err(|e| e.to_string())
+                })
+                .and_then(|s| serde_json::to_string(&s).map_err(|e| e.to_string()))
+            }
+            ["export", snapshot, out] => oy_hub::backup::export(snapshot.as_ref(), out.as_ref())
+                .map_err(|e| e.to_string())
+                .and_then(|s| serde_json::to_string(&s).map_err(|e| e.to_string())),
+            _ => Err(USAGE.into()),
+        };
+        println!("{}", or_exit(result));
+        return;
     }
     if args
         .first()

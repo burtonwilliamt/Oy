@@ -54,9 +54,22 @@ pub fn migrate(source: &Path, node_config: &Path, blob_dir: &Path) -> Result<()>
     ] {
         copy(&source, &store, table, true)?;
     }
-    for table in
-        ["message_blob_quota", "stat_request", "stat", "stat_minute", "diag", "diag_build", "diag_seen", "diag_install"]
-    {
+    // Oy's own tables, in an export of an Oy backup (`oy backup export`); a Yo hub's store has none of them.
+    for table in crate::backup::EXTRA_SYNCED {
+        if source.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1")?.exists([table])? {
+            copy(&source, &store, table, true)?;
+        }
+    }
+    for table in [
+        "message_blob_quota",
+        "stat_request",
+        "stat",
+        "stat_minute",
+        "diag",
+        "diag_build",
+        "diag_seen",
+        "diag_install",
+    ] {
         copy(&source, &store, table, false)?;
     }
     let mut reports = source.prepare("SELECT reporter,reported_id,reason,created_at FROM support_report")?;

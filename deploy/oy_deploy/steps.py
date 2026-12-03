@@ -11,8 +11,26 @@ import shlex
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config import (ENV_FILE, trust, KEYS, LEGACY_APP_FILES, LEGACY_CREDENTIALS, LEGACY_ENV, LEGACY_KEYS, LEGACY_UNIT,
-                     SERVICE_UNIT, App, Node, Settings, hub_toml, murmur_toml, unit)
+from .config import (
+    BACKUP_SCRIPT,
+    BACKUP_UNIT,
+    ENV_FILE,
+    KEYS,
+    LEGACY_APP_FILES,
+    LEGACY_CREDENTIALS,
+    LEGACY_ENV,
+    LEGACY_KEYS,
+    LEGACY_UNIT,
+    SERVICE_UNIT,
+    backup_units,
+    hub_toml,
+    murmur_toml,
+    trust,
+    unit,
+    App,
+    Node,
+    Settings,
+)
 
 SERVICE = "oy"
 
@@ -276,6 +294,7 @@ def add_plan(s: Settings, src: Node, n: Node, binary: str) -> list[Step]:
                       f"if command -v ufw >/dev/null; then ufw allow proto tcp from {host} to any port {s.mesh_port}; fi\n")
                  for p in s.nodes if p.id != n.id]
     plan += join(s, src, n)
+    plan += backup_plan(s, n) if s.backup else []
     return copies_no_data_dir(plan, n)
 
 
@@ -338,6 +357,91 @@ def found_plan(s: Settings, legacy: Node, n: Node, binary: str) -> list[Step]:
 fi
 install -d -m 0750 -o yo -g yo {q(n.data)}
 """))
+    return plan
+
+
+# --- backup: hourly, encrypted to the operator, off the server (deploy/backup/README.md) -------------------------
+
+# Files of a backup's etc/ that a restored node gets anew instead: written for the new node (hub.toml, murmur.toml)
+# or by `backup install` from the config.
+RESTORE_SKIP = {"hub.toml", "murmur.toml", "backup.env", "backup.age-recipients", "rclone.conf"}
+
+
+def backup_plan(s: Settings, n: Node) -> list[Step]:
+    """oy-backup on a node: age, zstd and rclone, the script, the operator's public key, the remote's settings and
+    credentials (over SSH stdin), the service and its timer (enabled). The node's private data never leaves it
+    unencrypted; the key to read a backup is never on it."""
+    b = s.backup
+    if b is None:
+        raise SystemExit("oy-deploy backup: no [backup] in the config")
+    service, timer = backup_units(n, b)
+    bin_dir = n.bin.rsplit("/", 1)[0]
+    plan = [
+        Step("backup", "packages: age, zstd, rclone", n,
+             "export DEBIAN_FRONTEND=noninteractive\ncommand -v age >/dev/null && command -v zstd >/dev/null && "
+             "command -v rclone >/dev/null || { apt-get update -q; apt-get install -yq age zstd rclone; }\n"),
+        Step("backup", "oy-backup script", n, f"install -D -m 0755 -o root -g root /dev/stdin {q(bin_dir + '/oy-backup')}\n",
+             stdin=("file", str(BACKUP_SCRIPT))),
+        Step("backup", "the operator's public key", n, put(f"{n.etc}/backup.age-recipients", "0644", "root"),
+             stdin=("file", str(Path(b.recipients).expanduser()))),
+    ]
+    if b.rclone_conf:
+        plan.append(Step("backup", "the remote's credentials (rclone.conf)", n, put(f"{n.etc}/rclone.conf", "0600", "root"),
+                         stdin=("file", str(Path(b.rclone_conf).expanduser()))))
+    plan += [
+        Step("backup", "backup.env", n, put(f"{n.etc}/backup.env", "0600", "root"), stdin=("text", b.env())),
+        Step("backup", f"{BACKUP_UNIT}.service", n, put(f"/etc/systemd/system/{BACKUP_UNIT}.service", "0644", "root"),
+             stdin=("text", service)),
+        Step("backup", f"{BACKUP_UNIT}.timer, enabled", n,
+             put(f"/etc/systemd/system/{BACKUP_UNIT}.timer", "0644", "root")
+             + f"\nsystemctl daemon-reload\nsystemctl enable --now {BACKUP_UNIT}.timer\n", stdin=("text", timer)),
+    ]
+    return plan
+
+
+def backup_now(n: Node) -> list[Step]:
+    """One backup now, waited for; prints what it uploaded."""
+    return [Step("backup", "a backup now", n,
+                 f"systemctl start {BACKUP_UNIT}.service\ncat {q(n.data + '/backup/last.json')}\n")]
+
+
+def backup_status_script(n: Node) -> str:
+    return f"cat {q(n.data + '/backup/last.json')} 2>/dev/null || echo '{{}}'\n"
+
+
+def restore_plan(s: Settings, n: Node, backup: Path, snapshot_tar: str, binary: str) -> list[Step]:
+    """A NEW first node from a backup (decrypted by the operator: `backup/etc`, `backup/snapshot`): base, its own files
+    (a new id, no seeds), the keys and credentials of the backup, then `oy backup export` and `oy migrate` into an empty
+    data dir (a new node.key, a new mesh), started. The snapshot never becomes a data dir (Murmur: a restored data dir
+    never rejoins as the old node)."""
+    plan = base(s, n) + tailscale(s, n) + node_files(s, n, [n], binary)
+    etc = backup / "etc"
+    if not (etc / "hub.key").is_file() or not (backup / "snapshot" / "app.db").is_file():
+        raise SystemExit(f"oy-deploy restore: {backup}: expected etc/ and snapshot/ (a decrypted backup, `backup fetch`)")
+    for f in sorted(p for p in etc.rglob("*") if p.is_file()):
+        rel = f.relative_to(etc).as_posix()
+        if rel in RESTORE_SKIP:
+            continue
+        # The hub's keys and credentials (LoadCredential) are root's; an app's files (etc/NAME/...) the hub reads.
+        mode, group = ("0600", "root") if "/" not in rel else ("0640", "yo")
+        plan.append(Step("node", f"from the backup: {rel}", n, put(f"{n.etc}/{rel}", mode, group), stdin=("file", str(f))))
+    state, work = f"{n.data}/murmur", f"{n.data}/restore"
+    as_yo = f"runuser -u {q(n.run_as)} --" if n.run_as else ""
+    plan.append(Step("restore", "empty data dir", n, f"""if [ -e {q(state)} ]; then
+  echo {q('refused: ' + state + ' exists; a restore makes a new first node from an empty one')} >&2; exit 1
+fi
+install -d -m 0750 -o yo -g yo {q(n.data)}
+"""))
+    plan.append(Step("restore", "upload the snapshot, export, oy migrate (a new node.key, a new mesh)", n, f"""rm -rf {q(work)}
+install -d -m 0700 -o yo -g yo {q(work)}
+tar -x -C {q(work)}
+chown -R yo:yo {q(work)}
+{as_yo} {q(n.bin)} backup export {q(work + '/snapshot')} {q(work + '/export')}
+{as_yo} env MURMUR_CONFIG={q(n.etc + '/murmur.toml')} {q(n.bin)} migrate --from {q(work + '/export/yo-hub.sqlite')}
+rm -rf {q(work)}
+""", stdin=("file", snapshot_tar)))
+    plan += [Step("restore", "start", n, f"systemctl start {SERVICE}\n"), Step("online", "bring online", n, wait="online")]
+    plan += backup_plan(s, n) if s.backup else []
     return plan
 
 

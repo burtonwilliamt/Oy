@@ -1,4 +1,4 @@
-"""oy-deploy add | found | update | apps | admin | status. The TUI on a terminal; --plain for scripts, --dry-run prints every command."""
+"""oy-deploy add | found | update | apps | admin | backup | restore | status. The TUI on a terminal; --plain for scripts, --dry-run prints every command."""
 
 from __future__ import annotations
 
@@ -154,6 +154,118 @@ def cmd_admin(s: config.Settings, a) -> int:
     return 0
 
 
+def cmd_backup(s: config.Settings, a) -> int:
+    """`backup install|now|status|fetch`: the hourly backup of every node (deploy/backup/README.md)."""
+    if s.backup is None:
+        raise SystemExit("oy-deploy backup: no [backup] in the config")
+    if a.action == "fetch":
+        return backup_fetch(s, a)
+    nodes = [s.node(x) for x in a.nodes] if a.nodes else list(s.nodes)
+    if not nodes:
+        raise SystemExit("oy-deploy backup: no nodes")
+    if a.action == "status":
+        return backup_status(nodes, a)
+    runner = run.Runner(dry_run=a.dry_run, timeout=a.timeout)
+    for n in nodes:
+        runner.run(steps.backup_plan(s, n) if a.action == "install" else steps.backup_now(n))
+    return 0
+
+
+def backup_status(nodes: list[config.Node], a) -> int:
+    """Per node its last backup (from the node's last.json) and how old it is; exit 1 if any is missing or stale."""
+    import datetime
+    import subprocess
+    rows, ok = [], True
+    for n in nodes:
+        try:
+            r = subprocess.run(run.argv(n, steps.backup_status_script(n)), capture_output=True, text=True, timeout=30,
+                               check=False)
+            last = json.loads(r.stdout.strip().splitlines()[-1]) if r.returncode == 0 else {}
+        except (subprocess.TimeoutExpired, json.JSONDecodeError, IndexError):
+            last = {}
+        age = None
+        if last.get("at"):
+            at = datetime.datetime.strptime(last["at"], "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.UTC)
+            age = (datetime.datetime.now(datetime.UTC) - at).total_seconds() / 3600
+        stale = age is None or age > a.max_age
+        ok &= not stale
+        rows.append({"id": n.id, "last": last.get("name"), "hours_ago": None if age is None else round(age, 1),
+                     "bytes": last.get("bytes"), "remote": last.get("remote"), "stale": stale,
+                     "snapshot": last.get("snapshot")})
+    if a.json:
+        print(json.dumps(rows, indent=2))
+    else:
+        for r in rows:
+            when = "never" if r["hours_ago"] is None else f"{r['hours_ago']} h ago"
+            print(f"{r['id']}  {'STALE' if r['stale'] else 'ok':5}  {when:>12}  {r['bytes'] or '-':>12}  "
+                  f"{r['last'] or '-'}  {r['remote'] or ''}")
+    return 0 if ok else 1
+
+
+def backup_fetch(s: config.Settings, a) -> int:
+    """A node's backup (the latest, or --name) from the remote, decrypted here with the operator's key into --to:
+    `etc/` and `snapshot/`, for `oy-deploy restore --backup DIR`. Needs rclone, age and zstd on this machine."""
+    import shutil
+    import subprocess
+    b = s.backup
+    if not a.nodes or len(a.nodes) != 1 or not a.to:
+        raise SystemExit("oy-deploy backup fetch: one node id and --to DIR")
+    if not b.identity:
+        raise SystemExit("oy-deploy backup fetch: [backup] identity (the age private key file) not set")
+    for tool in ("rclone", "age", "zstd", "tar"):
+        if not shutil.which(tool):
+            raise SystemExit(f"oy-deploy backup fetch: {tool}: not installed here")
+    dest = Path(a.to).expanduser()
+    if dest.exists() and any(dest.iterdir()):
+        raise SystemExit(f"oy-deploy backup fetch: {dest}: not empty")
+    dest.mkdir(parents=True, exist_ok=True)
+    env = {**os.environ, **({"RCLONE_CONFIG": str(Path(b.rclone_conf).expanduser())} if b.rclone_conf else {})}
+    remote = f"{b.remote.rstrip('/')}/{a.nodes[0]}"
+    name = a.name
+    if not name:
+        listing = subprocess.run(["rclone", "lsf", "--files-only", "--include", f"oy-{a.nodes[0]}-*.tar.zst.age",
+                                  remote], env=env, capture_output=True, text=True, check=True).stdout.split()
+        if not listing:
+            raise SystemExit(f"oy-deploy backup fetch: no backup in {remote}")
+        name = max(listing)
+    subprocess.run(["rclone", "copyto", f"{remote}/{name}", str(dest / name)], env=env, check=True)
+    identity = str(Path(b.identity).expanduser())
+    with subprocess.Popen(["age", "-d", "-i", identity, str(dest / name)], stdout=subprocess.PIPE) as dec, \
+            subprocess.Popen(["zstd", "-d", "-q"], stdin=dec.stdout, stdout=subprocess.PIPE) as unz:
+        dec.stdout.close()
+        subprocess.run(["tar", "-x", "-C", str(dest)], stdin=unz.stdout, check=True)
+    if dec.returncode or unz.returncode:
+        raise SystemExit(f"oy-deploy backup fetch: {name}: could not decrypt (age {dec.returncode}, zstd {unz.returncode})")
+    print(f"{name} -> {dest}/etc, {dest}/snapshot")
+    print((dest / "snapshot" / "manifest.json").read_text())
+    return 0
+
+
+def cmd_restore(s: config.Settings, a) -> int:
+    """A new first node from a fetched backup: provisioned, the backup's keys, `oy backup export` + `oy migrate` into an
+    empty data dir (a NEW node.key, a NEW mesh), started; backups on if [backup] is set."""
+    import subprocess
+    import tempfile
+    missing = [f for f in ("backup", "ssh", "id", "zone") if not getattr(a, f)]
+    if missing:
+        raise SystemExit("oy-deploy restore: missing " + ", ".join("--" + f for f in missing))
+    src = Path(a.backup).expanduser()
+    n = new_node(s, a.ssh, a.id, a.zone)
+    with tempfile.TemporaryDirectory() as tmp:
+        tar = str(Path(tmp) / "snapshot.tar")
+        if not a.dry_run:
+            subprocess.run(["tar", "-cf", tar, "-C", str(src), "snapshot"], check=True)
+        plan = steps.restore_plan(s, n, src, tar, binary(s, a))
+        secrets = {}
+        if not a.dry_run and s.tailscale:
+            secrets["tailscale-auth-key"] = auth_key() or getpass.getpass("Tailscale auth key: ")
+        run.Runner(secrets, dry_run=a.dry_run, timeout=a.timeout, voters=s.voters).run(plan)
+    if not a.dry_run:
+        print(f"\n{n.id} serves the restored data as the first node of a new mesh. Its entry in your config:\n\n"
+              f"{snippet(n)}")
+    return 0
+
+
 def cmd_status(s: config.Settings, a) -> int:
     if not s.nodes:
         raise SystemExit("oy-deploy: no nodes in the config")
@@ -210,6 +322,23 @@ def parser() -> argparse.ArgumentParser:
     ad.add_argument("nodes", nargs="+", help="node ids")
     common(ad)
 
+    bk = sub.add_parser("backup", help="hourly encrypted backups: install, now, status, fetch")
+    bk.add_argument("action", choices=["install", "now", "status", "fetch"])
+    bk.add_argument("nodes", nargs="*", help="node ids (default: every node; fetch: exactly one)")
+    bk.add_argument("--to", help="fetch: an empty local directory for the decrypted backup")
+    bk.add_argument("--name", help="fetch: this backup file instead of the latest")
+    bk.add_argument("--json", action="store_true", help="status: JSON")
+    bk.add_argument("--max-age", type=float, default=2.0, help="status: hours after which a backup is stale (2)")
+    common(bk)
+
+    rs = sub.add_parser("restore", help="a NEW first node (new key, new mesh) from a fetched backup")
+    rs.add_argument("--backup", help="the directory `backup fetch` wrote (etc/ and snapshot/)")
+    rs.add_argument("--ssh", help="SSH login of the new server")
+    rs.add_argument("--id", help="node id of the new server: a new one, never the old node's")
+    rs.add_argument("--zone", help="failure zone of the new server")
+    rs.add_argument("--binary", help="the oy binary to install")
+    common(rs)
+
     st = sub.add_parser("status", help="table of nodes: reachable, ping, Raft role, sync lag")
     st.add_argument("--json", action="store_true")
     st.add_argument("--watch", action="store_true", help="refresh in the TUI")
@@ -223,7 +352,7 @@ def main(argv: list[str] | None = None) -> int:
     s = config.load(a.config)
     try:
         return {"add": cmd_add, "found": cmd_found, "update": cmd_update, "apps": cmd_apps, "admin": cmd_admin,
-                "status": cmd_status}[a.command](s, a)
+                "backup": cmd_backup, "restore": cmd_restore, "status": cmd_status}[a.command](s, a)
     except run.Failed as e:
         print(f"oy-deploy: failed: {e}", file=sys.stderr)
         return 1

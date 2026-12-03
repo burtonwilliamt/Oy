@@ -1,0 +1,318 @@
+//! Backups of a running node, and the way back from one.
+//!
+//! `oy backup snapshot DIR`: a consistent copy of the node's data, taken while it runs: `stray.db`, `local.db` and
+//! `app.db` each by `VACUUM INTO` (one read transaction per file: SQLite's own consistent copy, it never blocks the
+//! writer), in that order (a message or photo whose device or account is newer than the copy of `app.db` cannot be in
+//! it), then the photo files the copy of `stray.db` names (hard links where they can be, else copies). Never `node.key`
+//! and never `synchronized.db` (the Raft log, the votes, the marks): a snapshot is no data dir and cannot become one
+//! (it also carries the `restored-from-backup` marker, which the hub refuses).
+//!
+//! `oy backup export SNAPSHOT OUT`: the snapshot as a schema-12 store (`OUT/yo-hub.sqlite`, `OUT/blobs/`), read only,
+//! nothing started. `oy migrate --from OUT/yo-hub.sqlite` makes a new first node from it: a new key, a new mesh.
+//! That is the only way back (Murmur: a restored data dir never rejoins as the old node).
+use crate::blobs::hex;
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use sha2::Digest;
+use std::{error::Error, fs, path::Path};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+/// The node's databases a snapshot keeps, in the order they are copied.
+pub const FILES: [&str; 3] = ["stray.db", "local.db", "app.db"];
+
+/// What a snapshot holds, also written as `manifest.json` beside it.
+#[derive(Debug, serde::Serialize)]
+pub struct Summary {
+    pub node: String,
+    pub taken_at_ms: u64,
+    pub version: String,
+    pub accounts: i64,
+    pub messages: i64,
+    pub blobs: i64,
+    /// Photos the copy names whose file was gone by the time it was linked (fetched or expired meanwhile).
+    pub blobs_missing: Vec<String>,
+}
+
+fn read_only(path: &Path) -> Result<Connection> {
+    Ok(Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?)
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// The live photos of a copy of `stray.db`: (key, slot: the file's name in the data dir's `blobs/`).
+fn blob_records(stray: &Connection) -> rusqlite::Result<Vec<(String, i64)>> {
+    stray
+        .prepare(
+            "SELECT b.id, r.slot FROM message_blob b
+             JOIN records r ON r.id = 'message_blob' || char(0) || b.id
+             WHERE r.blob = 1 AND r.deleted IS NULL ORDER BY r.slot",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect()
+}
+
+/// Takes a snapshot of the running node of `node_config` (its `murmur.toml`) into `out`, which must not exist.
+pub fn snapshot(node_config: &Path, out: &Path, version: &str) -> Result<Summary> {
+    let cfg = crate::murmur::load_config(node_config)?;
+    let data = cfg.node.data_dir;
+    if !data.join("synchronized.db").exists() {
+        return Err(format!("{}: no node data here", data.display()).into());
+    }
+    if out.try_exists()? {
+        return Err(format!("{}: exists; a snapshot goes into a new directory", out.display()).into());
+    }
+    let parent = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let stage = tempfile::Builder::new().prefix(".oy-snapshot-").tempdir_in(parent)?;
+    let taken_at_ms = now_ms();
+    for file in FILES {
+        let target = stage.path().join(file);
+        let target = target.to_str().ok_or("non-UTF-8 path")?;
+        read_only(&data.join(file))?.execute("VACUUM INTO ?1", [target])?;
+    }
+    let stray = read_only(&stage.path().join("stray.db"))?;
+    let blobs = stage.path().join("blobs");
+    fs::create_dir(&blobs)?;
+    let mut missing = Vec::new();
+    let records = blob_records(&stray)?;
+    for (key, slot) in &records {
+        let (from, to) = (data.join("blobs").join(slot.to_string()), blobs.join(slot.to_string()));
+        match fs::hard_link(&from, &to) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing.push(key.clone()),
+            Err(_) => match fs::copy(&from, &to) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing.push(key.clone()),
+                Err(e) => return Err(format!("{}: {e}", from.display()).into()),
+            },
+        }
+    }
+    let app = read_only(&stage.path().join("app.db"))?;
+    let count = |db: &Connection, table: &str| db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0));
+    let summary = Summary {
+        node: cfg.node.id.clone(),
+        taken_at_ms,
+        version: version.to_owned(),
+        accounts: count(&app, "account")?,
+        messages: count(&stray, "message")?,
+        blobs: records.len() as i64,
+        blobs_missing: missing,
+    };
+    drop((app, stray));
+    fs::write(stage.path().join("manifest.json"), serde_json::to_vec_pretty(&summary)?)?;
+    // Whoever points a node's data_dir here is refused at start (exit 78): a snapshot is never a data dir.
+    fs::write(
+        stage.path().join(crate::murmur::RESTORED_MARKER),
+        "an Oy backup snapshot: never a node's data dir; `oy backup export`, then `oy migrate` into a new node\n",
+    )?;
+    let stage = stage.keep();
+    fs::rename(&stage, out)?;
+    fs::File::open(parent)?.sync_all()?;
+    Ok(summary)
+}
+
+/// The synced tables `oy migrate` imports, in its order, and the local ones.
+const SYNCED: [&str; 15] = [
+    "account",
+    "account_key",
+    "account_name",
+    "name_reserved",
+    "account_device",
+    "account_device_gone",
+    "account_prekey",
+    "account_backup",
+    "account_contact_key",
+    "account_attestation",
+    "account_storage",
+    "account_profile",
+    "grp",
+    "grp_gone",
+    "support",
+];
+const LOCAL: [&str; 7] = ["stat_request", "stat", "stat_minute", "diag", "diag_build", "diag_seen", "diag_install"];
+/// Oy's own tables a schema-12 store does not have: in the export as they are, imported by `oy migrate` where present.
+pub(crate) const EXTRA_SYNCED: [&str; 2] = ["account_slot_gone", "grp_change"];
+
+fn columns(db: &Connection, schema: &str, table: &str) -> rusqlite::Result<Vec<String>> {
+    db.prepare(&format!("SELECT name FROM pragma_table_info('{table}', '{schema}')"))?
+        .query_map([], |r| r.get(0))?
+        .collect()
+}
+
+/// What an export wrote.
+#[derive(Debug, serde::Serialize)]
+pub struct Exported {
+    pub accounts: i64,
+    pub messages: i64,
+    pub blobs: i64,
+    /// Rows of the snapshot left out: messages of devices, photos of accounts no longer there, photos fetched by all.
+    pub skipped: i64,
+}
+
+/// A snapshot (`snapshot`'s directory, decrypted and unpacked) as a schema-12 store in `out` (a new directory):
+/// `yo-hub.sqlite` and `blobs/`, the layout `oy migrate --from out/yo-hub.sqlite` reads. Opens nothing for writing
+/// in the snapshot.
+pub fn export(snapshot: &Path, out: &Path) -> Result<Exported> {
+    for file in FILES {
+        if !snapshot.join(file).is_file() {
+            return Err(format!("{}: not a snapshot (no {file})", snapshot.display()).into());
+        }
+    }
+    if out.try_exists()? {
+        return Err(format!("{}: exists; an export goes into a new directory", out.display()).into());
+    }
+    fs::create_dir_all(out)?;
+    let path = out.join("yo-hub.sqlite");
+    drop(crate::db::Db::open(path.to_str().ok_or("non-UTF-8 path")?)?);
+    let mut db = Connection::open(&path)?;
+    // A transport file: its rows passed the node's checks once already; no trigger or key of the schema in between.
+    let triggers: Vec<String> = db
+        .prepare("SELECT name FROM sqlite_schema WHERE type='trigger'")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for trigger in triggers {
+        db.execute_batch(&format!("DROP TRIGGER \"{trigger}\""))?;
+    }
+    db.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA journal_mode = DELETE;")?;
+    for (name, file) in [("s", "app.db"), ("l", "local.db"), ("t", "stray.db")] {
+        let uri = format!("file:{}?mode=ro&immutable=1", snapshot.join(file).to_str().ok_or("non-UTF-8 path")?);
+        db.execute("ATTACH DATABASE ?1 AS ?2", params![uri, name])?;
+    }
+    let tx = db.transaction()?;
+    let copy = |schema: &str, table: &str| -> Result<()> {
+        let from = columns(&tx, schema, table)?;
+        if from.is_empty() {
+            return Ok(()); // an older node without it
+        }
+        let both: Vec<_> = columns(&tx, "main", table)?.into_iter().filter(|c| from.contains(c)).collect();
+        let list = both.join(",");
+        let select = if table == "account_device" {
+            // The device's last activity is the node's own (local.device_activity), as the hub reads it.
+            let pick = |c: &str| match c {
+                "last_seen_at" | "ohttp_at" | "app" => format!("coalesce(a.{c},d.{c})"),
+                "version" => "CASE WHEN a.app IS NULL THEN d.version ELSE a.version END".into(),
+                c => format!("d.{c}"),
+            };
+            let picked: Vec<_> = both.iter().map(|c| pick(c)).collect();
+            let activity = if columns(&tx, "l", "device_activity")?.is_empty() {
+                "(SELECT NULL AS id, NULL AS last_seen_at, NULL AS app, NULL AS version, NULL AS ohttp_at)"
+            } else {
+                "l.device_activity"
+            };
+            format!("SELECT {} FROM s.account_device d LEFT JOIN {activity} a ON a.id = d.id", picked.join(","))
+        } else {
+            format!("SELECT {list} FROM {schema}.{table}")
+        };
+        tx.execute(&format!("INSERT INTO main.{table}({list}) {select}"), [])?;
+        Ok(())
+    };
+    for table in SYNCED {
+        copy("s", table)?;
+    }
+    for table in LOCAL {
+        copy("l", table)?;
+    }
+    for table in EXTRA_SYNCED {
+        if let Some(sql) = tx
+            .query_row("SELECT sql FROM s.sqlite_schema WHERE type='table' AND name=?1", [table], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+        {
+            tx.execute_batch(&sql)?;
+            tx.execute(&format!("INSERT INTO main.{table} SELECT * FROM s.{table}"), [])?;
+        }
+    }
+    // Today's uploads per user: the mesh keeps them in stray.blob_day (user ids in hex).
+    tx.execute(
+        "INSERT OR REPLACE INTO main.message_blob_quota(user_id,day,count,bytes)
+         SELECT unhex(user_id),day,count,bytes FROM t.blob_day WHERE unhex(user_id) IS NOT NULL",
+        [],
+    )?;
+    let mut skipped = 0;
+    // Reports: the latest per (reporter, reported), of accounts still there.
+    tx.execute(
+        "INSERT OR REPLACE INTO main.support_report(reporter,reported_id,reason,created_at)
+         SELECT unhex(reporter),unhex(reported_id),reason,created_at FROM t.support_report
+         WHERE unhex(reported_id) IN (SELECT id FROM s.account) ORDER BY created_at",
+        [],
+    )?;
+    // Waiting envelopes, each once (a node may hold copies of others'), of devices still there, ids kept.
+    let mut messages = 0;
+    {
+        let mut rows = tx.prepare(
+            "SELECT m.id, m.device, m.envelope, m.received_at FROM t.message m
+             JOIN t.records r ON r.id = 'message' || char(0) || m.id
+             WHERE r.deleted IS NULL ORDER BY CAST(m.id AS INTEGER)",
+        )?;
+        let mut insert = tx.prepare(
+            "INSERT OR IGNORE INTO main.message(id,device_id,envelope,received_at)
+             SELECT ?1,?2,?3,?4 WHERE ?2 IN (SELECT id FROM s.account_device)",
+        )?;
+        let mut q = rows.query([])?;
+        while let Some(r) = q.next()? {
+            let id: i64 = r.get::<_, String>(0)?.parse().map_err(|_| "message id not a number")?;
+            let device = unhex_any(&r.get::<_, String>(1)?).ok_or("message device not hex")?;
+            let envelope = oyip::unb64(&r.get::<_, String>(2)?).map_err(|e| format!("message {id}: {e:?}"))?;
+            match insert.execute(params![id, device, envelope, r.get::<_, i64>(3)?])? {
+                1 => messages += 1,
+                _ => skipped += 1,
+            }
+        }
+    }
+    // Photos: the row, and the file where `oy migrate` looks for it (`blobs/<first byte>/<id>.<created_at>`),
+    // checked against the digest Murmur kept. Fetches left: its recipients less the fetches done.
+    let mut blobs = 0;
+    {
+        let mut rows = tx.prepare(
+            "SELECT b.id, r.slot, b.user_id, b.size, b.recipients, b.created_at, r.digest,
+                    (SELECT count(*) FROM t.blob_done d WHERE d.blob_id = b.id)
+             FROM t.message_blob b JOIN t.records r ON r.id = 'message_blob' || char(0) || b.id
+             WHERE r.blob = 1 AND r.deleted IS NULL ORDER BY r.slot",
+        )?;
+        let mut insert = tx.prepare(
+            "INSERT INTO main.message_blob(id,user_id,size,fetches_left,created_at,fetching,ready)
+             VALUES(?1,?2,?3,?4,?5,0,1)",
+        )?;
+        let mut accounts = tx.prepare("SELECT 1 FROM s.account WHERE id = ?1")?;
+        let mut q = rows.query([])?;
+        while let Some(r) = q.next()? {
+            let key: String = r.get(0)?;
+            let (slot, size, recipients, at, done): (i64, i64, i64, u64, i64) =
+                (r.get(1)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(7)?);
+            let digest: Option<Vec<u8>> = r.get(6)?;
+            let id = unhex_any(&key).ok_or("photo id not hex")?;
+            let user = unhex_any(&r.get::<_, String>(2)?).ok_or("photo user not hex")?;
+            let file = snapshot.join("blobs").join(slot.to_string());
+            if recipients - done <= 0 || !accounts.exists([&user])? || !file.exists() {
+                skipped += 1;
+                continue;
+            }
+            let bytes = fs::read(&file)?;
+            if bytes.len() as i64 != size || digest.is_some_and(|d| d[..] != sha2::Sha256::digest(&bytes)[..]) {
+                return Err(format!("photo {key}: its file does not match the copy's size or digest").into());
+            }
+            let dir = out.join("blobs").join(hex(&id[..1]));
+            fs::create_dir_all(&dir)?;
+            fs::write(dir.join(format!("{}.{at}", hex(&id))), &bytes)?;
+            insert.execute(params![id, user, size, recipients - done, at])?;
+            blobs += 1;
+        }
+    }
+    let accounts = tx.query_row("SELECT count(*) FROM main.account", [], |r| r.get(0))?;
+    tx.commit()?;
+    for name in ["s", "l", "t"] {
+        db.execute("DETACH DATABASE ?1", [name])?;
+    }
+    db.execute_batch("PRAGMA user_version = 12")?;
+    Ok(Exported { accounts, messages, blobs, skipped })
+}
+
+fn unhex_any(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len() / 2).map(|i| u8::from_str_radix(text.get(2 * i..2 * i + 2)?, 16).ok()).collect()
+}

@@ -107,6 +107,28 @@ class Node:
 
 
 @dataclass
+class Backup:
+    """[backup]: where each node's hourly backup goes (deploy/backup/README.md). Nothing secret in here: the remote's
+    credentials are in `rclone_conf` (a local file, sent over SSH stdin), the private age key never leaves the operator."""
+    remote: str  # an rclone remote path; each node writes REMOTE/<node id>/
+    recipients: str  # local file: the age public key(s) the backups are encrypted to
+    identity: str = ""  # local file: the operator's age private key (for `backup fetch` only, never sent anywhere)
+    rclone_conf: str = ""  # local file: rclone's config with the remote's credentials (/etc/yo/rclone.conf, 0600)
+    keep_hours: int = 24
+    keep_days: int = 14
+    calendar: str = "hourly"  # the timer's OnCalendar
+
+    def env(self) -> str:
+        return (f"# Written by oy-deploy ([backup]).\nOY_BACKUP_REMOTE={shell_value(self.remote)}\n"
+                f"OY_BACKUP_KEEP_HOURS={int(self.keep_hours)}\nOY_BACKUP_KEEP_DAYS={int(self.keep_days)}\n")
+
+
+def shell_value(v: str) -> str:
+    """A value for a file that bash sources: single-quoted."""
+    return "'" + v.replace("'", "'\\''") + "'"
+
+
+@dataclass
 class Settings:
     nodes: list[Node] = field(default_factory=list)
     mesh_port: int = 7400
@@ -140,6 +162,7 @@ class Settings:
     limits: dict = field(default_factory=lambda: dict(LIMITS))
     modules: dict = field(default_factory=lambda: dict(MODULES))
     apps: list[App] = field(default_factory=list)
+    backup: Backup | None = None
 
     def node(self, ident: str) -> Node:
         for n in self.nodes:
@@ -175,7 +198,8 @@ def parse(raw: dict) -> Settings:
     raw = dict(raw)
     nodes = [Node(**n) for n in raw.pop("node", [])]
     apps = [App(**a) for a in raw.pop("app", [])]
-    s = Settings(**{k: v for k, v in raw.items() if k not in ("limits", "modules")})
+    backup = Backup(**raw.pop("backup")) if "backup" in raw else None
+    s = Settings(**{k: v for k, v in raw.items() if k not in ("limits", "modules")}, backup=backup)
     if s.mesh_name and not MESH.match(s.mesh_name):
         raise SystemExit(f"oy-deploy: mesh_name {s.mesh_name!r}: lowercase letters, digits, dots and dashes")
     for pin in s.operator_keys:
@@ -297,6 +321,40 @@ def murmur_toml(s: Settings, n: Node, peers: list[Node]) -> str:
     out += ["", "[cluster]", f"mesh = {toml_value(s.mesh_name)}", f"operator_keys = {toml_value(list(s.operator_keys))}",
             f"voters = {s.voters}", f"seeds = {toml_value(seeds)}", ""]
     return "\n".join(out) + "\n" + tables(s.tables)
+
+
+BACKUP_SCRIPT = HERE.parent / "backup" / "oy-backup"
+BACKUP_UNIT = "oy-backup"
+
+
+def backup_units(n: Node, b: Backup) -> tuple[str, str]:
+    """oy-backup.service (one backup, as root: the snapshot itself runs as the hub's user) and its timer."""
+    service = f"""[Unit]
+Description=Oy backup: snapshot, encrypt, upload (oy-deploy)
+After=network-online.target {SERVICE_UNIT}
+Wants=network-online.target
+ConditionPathExists={n.etc}/backup.env
+
+[Service]
+Type=oneshot
+Environment=OY_BIN={n.bin} OY_ETC={n.etc} OY_USER={n.run_as} OY_BACKUP_SPOOL={n.data}/backup
+ExecStart={n.bin.rsplit('/', 1)[0]}/oy-backup
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=3h
+"""
+    timer = f"""[Unit]
+Description=Oy backup, {b.calendar} (oy-deploy)
+
+[Timer]
+OnCalendar={b.calendar}
+RandomizedDelaySec=300
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+"""
+    return service, timer
 
 
 def unit(n: Node, s: Settings | None = None) -> str:

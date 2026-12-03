@@ -64,10 +64,11 @@ Once done, oy-deploy prints the `[[node]]` entry to add to your config.
 
 A node's Murmur state (its data dir, `node.key` in it) is its own and is never restored, copied or reused:
 
-- **No restore path.** Neither oy-deploy nor oy restores a data dir from a backup or a snapshot, and `add` never
-  copies one from another node (`steps.copies_no_data_dir` refuses such a plan). A restored copy has forgotten votes
-  and log entries the mesh counted; Murmur refuses most of them itself, but not every one (a copy of the founder's
-  single-node image, a copy younger than its last mark).
+- **No data dir is ever restored.** Neither oy-deploy nor oy restores a data dir from a backup or a snapshot, and
+  `add` never copies one from another node (`steps.copies_no_data_dir` refuses such a plan). A restored copy has
+  forgotten votes and log entries the mesh counted; Murmur refuses most of them itself, but not every one (a copy of
+  the founder's single-node image, a copy younger than its last mark). The backups (below) hold no identity: they
+  restore only into a NEW first node, through `oy migrate`.
 - **A lost or restored node is removed and joins anew**: `oy remove NAME` on another node, then delete the
   node's whole data dir (`node.key` included) and `oy-deploy add` it again: a NEW key, an EMPTY data dir, a new
   authorization. A key that was ever a member never joins again: Murmur's leader refuses it ("was a member").
@@ -146,6 +147,18 @@ node's own (local tables, as Oy keeps them). Support, reserved names, diagnostic
 Back to the legacy hub's database (a rollback to yo-hub): `rm /etc/systemd/system/yo-admin*.service.d/oy.conf`,
 `systemctl daemon-reload`, `systemctl restart yo-admin`, `systemctl stop oy-admin-status`. The page's files work with
 either.
+
+## backup, restore
+
+Hourly, per node: a consistent snapshot of the node's databases and photos plus `/etc/yo`, `zstd`, `age` to the
+operator's public key, `rclone` to `[backup] remote`, retention 24 hours hourly then 14 days daily. `add` installs it
+when the config has `[backup]`. A backup restores only into a NEW first node (`oy backup export` + `oy migrate`).
+See [backup/README.md](backup/README.md).
+
+```sh
+oy-deploy backup install [NODE ...]  |  backup now NODE  |  backup status  |  backup fetch NODE --to DIR
+oy-deploy restore --backup DIR --ssh root@NEW --id hub-N --zone eu --binary target/release/oy
+```
 
 ## status
 

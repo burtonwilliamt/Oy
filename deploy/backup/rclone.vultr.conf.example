@@ -1,0 +1,22 @@
+# rclone remote for Vultr Object Storage (S3-compatible), for [backup] rclone_conf in oy-deploy.toml.
+# Copy to ~/.config/oy-deploy/rclone.conf (outside the repo, 0600), fill in the two keys of the Object Storage
+# subscription (Vultr console: Object Storage > S3 Credentials) and the endpoint of its location. Never commit the copy.
+# Then in oy-deploy.toml:   [backup] remote = "vultr:BUCKET/oy"   rclone_conf = "~/.config/oy-deploy/rclone.conf"
+#
+# Endpoints (https://<location>.vultrobjects.com, the subscription's own location, per Vultr's FAQ):
+#   Amsterdam ams1, ams2   Atlanta atl1, atl2   Bangalore blr1, blr2   Chicago chi3   London lhr1   Los Angeles lax1
+#   New Delhi del1   New Jersey ewr1, ewr2   Seattle sea1   Silicon Valley sjc1   Singapore sgp1, sgp2
+# Pick another location than the nodes' (a backup should not share their failure).
+
+[vultr]
+type = s3
+# rclone has no Vultr preset; Vultr's S3 API works as a generic S3 store.
+provider = Other
+env_auth = false
+access_key_id = FILL_IN
+secret_access_key = FILL_IN
+endpoint = https://ams1.vultrobjects.com
+region =
+acl = private
+# The bucket is made once in the console; the nodes never create buckets.
+no_check_bucket = true

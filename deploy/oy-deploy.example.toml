@@ -35,6 +35,15 @@ id = "hub-2"
 zone = "us"
 ssh = "admin@192.0.2.20"         # not root: steps run with sudo -n
 
+# Hourly encrypted backups of every node (backup/README.md). The private age key never leaves this machine.
+# [backup]
+# remote = "vultr:BUCKET/oy"                       # an rclone remote path; each node writes REMOTE/<node id>/
+# recipients = "~/.config/oy-deploy/backup.age.pub" # age public key(s), sent to the nodes
+# rclone_conf = "~/.config/oy-deploy/rclone.conf"   # the remote's credentials, sent to the nodes (root 0600)
+# identity = "~/.config/oy-deploy/backup-key.txt"   # the age private key, for `backup fetch` here only
+# keep_hours = 24
+# keep_days = 14
+
 # The apps the network serves: each one's section (the body of [apps.NAME], kept in the app's repo, no secrets) and a
 # local directory with its keys (server.cert, zk.params, and the files the section names). `oy-deploy apps push`.
 # [[app]]

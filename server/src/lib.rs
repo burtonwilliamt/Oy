@@ -9,6 +9,7 @@ mod account;
 mod admin;
 pub mod apps;
 mod attest;
+pub mod backup;
 pub mod blobs;
 pub mod certificate;
 mod colo;
