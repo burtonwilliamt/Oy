@@ -549,7 +549,7 @@ def hub_unit() -> dict:
         version = read(os.environ.get("YO_HUB_VERSION_FILE", "./version")).strip()
     except OSError:
         version = None
-    return {**unit(os.environ.get("YO_HUB_UNIT", "yo-hub.service")), "version": version}
+    return {**unit(os.environ.get("YO_HUB_UNIT", "oy.service")), "version": version}
 
 
 # The mesh heartbeat (yo-mesh): this node's view of the other servers, rewritten every second.
@@ -740,7 +740,7 @@ def stats_now() -> dict:
         "network": net,
         "reboot": section("reboot", reboot),
         "hub": section("hub", hub_unit),
-        "hub_dev": section("hub_dev", lambda: unit(os.environ.get("YO_HUB_DEV_UNIT", "yo-hub-dev.service"))),
+        "hub_dev": section("hub_dev", lambda: unit(os.environ.get("YO_HUB_DEV_UNIT", "oy-dev.service"))),
         "tunnel": section("tunnel", lambda: unit(os.environ.get("ADMIN_TUNNEL_UNIT", "cloudflared.service"))),
         "yogpt": section("yogpt", lambda: unit(os.environ.get("YOGPT_UNIT", "yo-yogpt.service"))),
         "failed_units": section("failed_units", failed_unit_count),

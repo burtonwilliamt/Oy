@@ -347,7 +347,7 @@ pub(crate) async fn put_blob(
     // A few uploads of one user at once, no more: none can hold the room of everyone's.
     let _slot = hub.blobs.uploading(device.user_id).ok_or_else(|| refuse(StatusCode::TOO_MANY_REQUESTS))?;
     let failed = |error: std::io::Error| {
-        eprintln!("yo-hub: blob upload: {error}");
+        eprintln!("oy: blob upload: {error}");
         refuse(StatusCode::INTERNAL_SERVER_ERROR)
     };
     let (room, mut file, incoming) = hub
@@ -413,7 +413,7 @@ pub(crate) async fn put_blob(
                     Ok::<_, rusqlite::Error>(())
                 };
                 if let Err(error) = taken_back.await {
-                    eprintln!("yo-hub: taking back an upload over quota: {error}");
+                    eprintln!("oy: taking back an upload over quota: {error}");
                 }
                 return Err(refuse(StatusCode::TOO_MANY_REQUESTS));
             }
@@ -530,9 +530,9 @@ pub(crate) async fn delete_blob(
             // DELETE again, and that one would count as another recipient's fetch (a photo gone before they saw
             // it). What is left is finished by `Db::settle_cleanups`.
             if let Err(error) = store.finish_blob_delete(&key, &meta).await {
-                eprintln!("yo-hub: delete of blob {key} left for later: {error}");
+                eprintln!("oy: delete of blob {key} left for later: {error}");
                 if let Err(error) = hub.db.owe_blob(&id, now_ms()) {
-                    eprintln!("yo-hub: noting blob {key} for later: {error}");
+                    eprintln!("oy: noting blob {key} for later: {error}");
                 }
             }
         }
@@ -658,7 +658,7 @@ impl crate::murmur::Store {
             loop {
                 if rescan {
                     if let Err(e) = reconcile_acks(&mut db, &node) {
-                        eprintln!("yo-hub: reconciling blob acknowledgements: {e}");
+                        eprintln!("oy: reconciling blob acknowledgements: {e}");
                         tokio::time::sleep(Duration::from_secs(1)).await;
                         continue;
                     }
@@ -672,7 +672,7 @@ impl crate::murmur::Store {
                     Ok(e) if e.kind == murmur::RowEventKind::Inserted => {
                         let key = e.id.split('/').next().unwrap_or(&e.id);
                         if let Err(error) = finish_blob(&mut db, &node, key) {
-                            eprintln!("yo-hub: finishing blob: {error}");
+                            eprintln!("oy: finishing blob: {error}");
                             rescan = true;
                         }
                     }
@@ -724,7 +724,7 @@ impl crate::murmur::Store {
                 after = last;
             }
             if held > 0 {
-                eprintln!("yo-hub: {held} expired {table} copies held back by Murmur (a handover): the next prune");
+                eprintln!("oy: {held} expired {table} copies held back by Murmur (a handover): the next prune");
             }
         }
         Ok(())

@@ -150,7 +150,7 @@ impl BlobConfig {
         let mut n = [0u8; 8];
         getrandom::fill(&mut n).expect("random");
         BlobConfig {
-            dir: std::env::temp_dir().join(format!("yo-hub-blobs-{}-{}", std::process::id(), u64::from_le_bytes(n))),
+            dir: std::env::temp_dir().join(format!("oy-blobs-{}-{}", std::process::id(), u64::from_le_bytes(n))),
             budget_bytes: Self::DEFAULT_BUDGET_BYTES,
             min_free_bytes: 0,
         }

@@ -34,7 +34,7 @@ class Node:
     reboot: str = ""  # HH:MM local time; default staggered by position, so nodes never reboot together
     etc: str = "/etc/yo"
     data: str = "/var/lib/yo"
-    bin: str = "/opt/yo/yo-hub"
+    bin: str = "/opt/yo/oy"
     run_as: str = "yo"  # "" runs mesh commands as the SSH user (dev cluster)
 
     @property
@@ -48,7 +48,7 @@ class Settings:
     nodes: list[Node] = field(default_factory=list)
     mesh_port: int = 7400
     voters: int = 3
-    binary: str = "target/release/yo-hub"
+    binary: str = "target/release/oy"
     tables: str = str(TABLES)
     timezone: str = "UTC"
     tailscale_tags: str = ""  # e.g. "tag:yo-node"

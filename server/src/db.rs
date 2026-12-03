@@ -2311,7 +2311,7 @@ impl Db {
                 for (index, id) in &stored {
                     if matches!(outcomes[*index], Delivered::Failed(_)) {
                         if let Err(error) = murm.delete_found("message", &id.to_string()).await {
-                            eprintln!("yo-hub: taking back a partly stored delivery: {error}");
+                            eprintln!("oy: taking back a partly stored delivery: {error}");
                         }
                     }
                 }
@@ -3044,7 +3044,7 @@ mod tests {
 
     #[test]
     fn schema_8_keeps_threads_and_reports_under_placeholder_installs() {
-        let path = std::env::temp_dir().join(format!("yo-hub-installs-{}.db", std::process::id()));
+        let path = std::env::temp_dir().join(format!("oy-installs-{}.db", std::process::id()));
         let path = path.to_str().unwrap();
         {
             let db = Db::open(path).unwrap();
@@ -3475,7 +3475,7 @@ mod tests {
     /// user's own key registers it again.
     #[test]
     fn a_database_of_schema_1_keeps_its_accounts() {
-        let path = std::env::temp_dir().join(format!("yo-hub-schema-1-{}.sqlite", std::process::id()));
+        let path = std::env::temp_dir().join(format!("oy-schema-1-{}.sqlite", std::process::id()));
         let path = path.to_str().unwrap().to_owned();
         let _ = std::fs::remove_file(&path);
         let point = curve25519_dalek::constants::ED25519_BASEPOINT_POINT * curve25519_dalek::Scalar::from(7u64);
@@ -4113,7 +4113,7 @@ mod tests {
     /// Schema 10 to 11: every table under its area's name, its rows, indexes and trigger with it (`schema::RENAMED`).
     #[test]
     fn schema_10_reaches_11_with_every_row_under_the_new_names() {
-        let path = std::env::temp_dir().join(format!("yo-hub-schema-11-{}.sqlite", std::process::id()));
+        let path = std::env::temp_dir().join(format!("oy-schema-11-{}.sqlite", std::process::id()));
         let path = path.to_str().unwrap().to_owned();
         let _ = std::fs::remove_file(&path);
         let count = |conn: &Connection, table: &str| -> i64 {
@@ -4292,7 +4292,7 @@ mod tests {
 
     #[test]
     fn schema_7_with_feedback_reaches_10_with_its_rows_moved_and_the_table_gone() {
-        let path = std::env::temp_dir().join(format!("yo-hub-feedback-{}.db", std::process::id()));
+        let path = std::env::temp_dir().join(format!("oy-feedback-{}.db", std::process::id()));
         let path = path.to_str().unwrap();
         let leo = {
             let db = Db::open(path).unwrap();
@@ -4347,7 +4347,7 @@ mod tests {
     /// the current check stays and counts alone.
     #[test]
     fn a_database_with_the_old_contact_keys_loses_the_grace() {
-        let path = std::env::temp_dir().join(format!("yo-hub-grace-{}.db", std::process::id()));
+        let path = std::env::temp_dir().join(format!("oy-grace-{}.db", std::process::id()));
         let path = path.to_str().unwrap();
         let leo = {
             let db = Db::open(path).unwrap();

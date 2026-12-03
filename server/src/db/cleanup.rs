@@ -66,7 +66,7 @@ impl Db {
     pub(super) async fn settle(&self, owed: &[Owed]) {
         for o in owed {
             if let Err(error) = self.settle_one(o).await {
-                eprintln!("yo-hub: cleanup of {o:?} left for later: {error}");
+                eprintln!("oy: cleanup of {o:?} left for later: {error}");
             }
         }
     }
@@ -100,7 +100,7 @@ impl Db {
             let Ok(id) = <[u8; 16]>::try_from(id.as_slice()) else { continue };
             let owed = if kind == "account" { Owed::Account(id) } else { Owed::Device(id) };
             if let Err(error) = self.settle_one(&owed).await {
-                eprintln!("yo-hub: cleanup of {owed:?} left for later: {error}");
+                eprintln!("oy: cleanup of {owed:?} left for later: {error}");
                 left += 1;
             }
         }
@@ -127,7 +127,7 @@ impl Db {
                 self.local_write(|tx| tx.execute("DELETE FROM local.blob_cleanup WHERE id=?1", [&id]).map(drop))
             };
             if let Err(error) = settled.await {
-                eprintln!("yo-hub: delete of blob {} left for later: {error}", crate::blobs::hex(&blob));
+                eprintln!("oy: delete of blob {} left for later: {error}", crate::blobs::hex(&blob));
                 left += 1;
             }
         }

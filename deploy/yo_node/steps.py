@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 from .config import KEYS, Node, Settings, hub_toml, murmur_toml, unit
 
-SERVICE = "yo-hub"
+SERVICE = "oy"
 
 
 @dataclass
@@ -132,9 +132,9 @@ def keys(src: Node, n: Node) -> list[Step]:
     return out
 
 
-# A lost or restored node never comes back: it is removed (`yo-hub remove NAME` on a member) and joins anew with a NEW
+# A lost or restored node never comes back: it is removed (`oy remove NAME` on a member) and joins anew with a NEW
 # key and an EMPTY data dir. The hub refuses the rest at start (exit 78); the join refuses it before asking for anything.
-REFUSE_JOIN = "refused: {why}; remove the old member (yo-hub remove {id} on another node), delete {state} entirely " \
+REFUSE_JOIN = "refused: {why}; remove the old member (oy remove {id} on another node), delete {state} entirely " \
     "(node.key included) and add the node again"
 
 

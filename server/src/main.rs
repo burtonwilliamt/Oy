@@ -1,7 +1,7 @@
-//! yo-hub: reads its configuration from the environment and serves.
+//! oy: reads its configuration from the environment and serves.
 //!
 //!   YO_LISTEN             address, default 127.0.0.1:8080 (behind a Cloudflare Tunnel); a socket from systemd
-//!                         (LISTEN_FDS, `yo-hub.socket`) goes first. Relay default 127.0.0.1:8090, comma-separated
+//!                         (LISTEN_FDS, `oy.socket`) goes first. Relay default 127.0.0.1:8090, comma-separated
 //!                         for several
 //!   YO_DB                 SQLite file, default yo-hub.sqlite
 //!   YO_TRUST_CLOUDFLARE   1: take the client address from CF-Connecting-IP
@@ -18,7 +18,7 @@
 //!                         database's backup: blobs are fleeting.
 //!   YO_BLOB_BUDGET_MB     all blobs together at most, default 16384 (16 GiB); uploads beyond are refused (507)
 //!   YO_BLOB_MIN_FREE_MB   uploads are refused while the disk has less free, default 4096 (4 GiB)
-//!   YO_HUB_KEY_FILE       required: the hub's Curve25519 private key (32 bytes, `yo-hub hub-key new`), which signs
+//!   YO_HUB_KEY_FILE       required: the hub's Curve25519 private key (32 bytes, `oy hub-key new`), which signs
 //!                         answers handing out keys (spec 4.1, XEdDSA); its public half is pinned in the apps
 //!   YO_SERVER_CERT_FILE   required: the server key and its certificate by the trust root (spec 4.1), which sign the
 //!                         devices' sender certificates; the trust root's public key is pinned in the apps
@@ -30,31 +30,31 @@
 //!                         pinned in the apps
 //!
 //! Sender-certificate keys (Signal's: a trust root kept offline, a server certificate on the hub):
-//!   yo-hub trust-root new ROOT_FILE                     a new trust root (its private key, 32 bytes, 0600); prints
+//!   oy trust-root new ROOT_FILE                     a new trust root (its private key, 32 bytes, 0600); prints
 //!                                                       its public key, base64url, for the apps
-//!   yo-hub trust-root server ROOT_FILE KEY_ID OUT_FILE  a new server key with its certificate by that root: the hub's
+//!   oy trust-root server ROOT_FILE KEY_ID OUT_FILE  a new server key with its certificate by that root: the hub's
 //!                                                       YO_SERVER_CERT_FILE (0600)
 //!
 //! The hub key (signed answers, spec 4.1):
-//!   yo-hub hub-key new FILE                             a new hub key (its private key, 32 bytes, 0600): the hub's
+//!   oy hub-key new FILE                             a new hub key (its private key, 32 bytes, 0600): the hub's
 //!                                                       YO_HUB_KEY_FILE; prints its public key, base64url, for the apps
-//!   yo-hub hub-key public FILE                          prints it again
+//!   oy hub-key public FILE                          prints it again
 //!
 //! Group keys (Signal's zkgroup server params, spec 3.4):
-//!   yo-hub zk new FILE                                  new ServerSecretParams (0600), the hub's YO_ZK_PARAMS_FILE;
+//!   oy zk new FILE                                  new ServerSecretParams (0600), the hub's YO_ZK_PARAMS_FILE;
 //!                                                       prints the public params, base64url, for the apps
-//!   yo-hub zk public FILE                               prints them again
+//!   oy zk public FILE                               prints them again
 //!
 //! OHTTP keys (spec 4.1):
-//!   yo-hub ohttp new FILE KEY_ID                        new key material (32 bytes, 0600), YO_OHTTP_KEY_FILE or
+//!   oy ohttp new FILE KEY_ID                        new key material (32 bytes, 0600), YO_OHTTP_KEY_FILE or
 //!                                                       YO_OHTTP_SPARE_FILE; prints its key config, base64url, to pin
-//!   yo-hub ohttp public FILE KEY_ID                     prints it again
+//!   oy ohttp public FILE KEY_ID                     prints it again
 
 use std::sync::Arc;
-use yo_hub::config::{
+use oy_hub::config::{
     parse_min_app, parse_ranges, read_hub_key, ApnsConfig, BlobConfig, Config, FcmConfig, Limits, ROBOT_RANGES,
 };
-use yo_hub::{push, Hub};
+use oy_hub::{push, Hub};
 use oyip::b64;
 
 fn var(name: &str) -> Option<String> {
@@ -93,11 +93,11 @@ fn config(config_arg: Option<&str>) -> Result<(Config, String), String> {
         .as_ref()
         .map(|path| {
             let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            toml::from_str::<yo_hub::config::HubConfigFile>(&raw).map_err(|e| format!("{}: {e}", path.display()))
+            toml::from_str::<oy_hub::config::HubConfigFile>(&raw).map_err(|e| format!("{}: {e}", path.display()))
         })
         .transpose()?;
     let base = path.as_deref().and_then(|p| p.parent()).unwrap_or(std::path::Path::new("."));
-    let node_config = node_config_path(path.as_deref()).map(|config| yo_hub::config::MurmurConfig {
+    let node_config = node_config_path(path.as_deref()).map(|config| oy_hub::config::MurmurConfig {
         config,
         join: var("YO_MURMUR_JOIN"),
         new_mesh: var("YO_MURMUR_NEW_MESH").as_deref() == Some("1"),
@@ -139,7 +139,7 @@ fn config(config_arg: Option<&str>) -> Result<(Config, String), String> {
         min_free_bytes: megabytes("YO_BLOB_MIN_FREE_MB", BlobConfig::DEFAULT_MIN_FREE_BYTES)?,
     };
     if var("YO_RESERVED_FILE").is_some() {
-        eprintln!("yo-hub: YO_RESERVED_FILE is deprecated and ignored; manage reserved names through admin");
+        eprintln!("oy: YO_RESERVED_FILE is deprecated and ignored; manage reserved names through admin");
     }
     let attest =
         file_config.as_ref().map_or_else(|| var("YO_ATTEST").as_deref() == Some("1"), |c| c.attestation.enabled);
@@ -171,12 +171,12 @@ fn config(config_arg: Option<&str>) -> Result<(Config, String), String> {
             }
             ParsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &verify)
                 .map_err(|_| "invalid YO_PLAY_INTEGRITY_VERIFY_KEY")?;
-            Some(yo_hub::config::PlayKeys { decrypt, verify })
+            Some(oy_hub::config::PlayKeys { decrypt, verify })
         }
         _ => None,
     };
     if attest && play_keys.is_none() {
-        eprintln!("yo-hub: Play Integrity keys not configured; Android attestation unjudged");
+        eprintln!("oy: Play Integrity keys not configured; Android attestation unjudged");
     }
     let mut defaults =
         if var("YO_LIMITS").as_deref() == Some("unlimited") { Limits::unlimited() } else { Limits::default() };
@@ -222,7 +222,7 @@ fn config(config_arg: Option<&str>) -> Result<(Config, String), String> {
         blobs,
         min_app: var("YO_MIN_APP").map(|text| parse_min_app(&text)).transpose()?.unwrap_or_default(),
         name_attest: var("YO_NAME_ATTEST").as_deref() == Some("on"),
-        name_min: parsed("YO_NAME_MIN", yo_hub::config::NAME_MIN, |n| (1..=16).contains(n), "1 to 16")?,
+        name_min: parsed("YO_NAME_MIN", oy_hub::config::NAME_MIN, |n| (1..=16).contains(n), "1 to 16")?,
         hub_key: read_hub_key(credential("YO_HUB_KEY_FILE", "hub.key").to_str().ok_or("invalid key path")?)?,
         server_certificate: std::fs::read(credential("YO_SERVER_CERT_FILE", "server.cert"))
             .map_err(|e| format!("server certificate: {e}"))?,
@@ -230,7 +230,7 @@ fn config(config_arg: Option<&str>) -> Result<(Config, String), String> {
             .map_err(|e| format!("zk params: {e}"))?,
         ohttp_keys: ohttp_keys()?,
         direct_gone: var("YO_DIRECT_GONE").is_some_and(|v| v.trim() == "1"),
-        bots: var("YO_BOT_ACCOUNTS").map(|text| yo_hub::config::parse_bots(&text)).transpose()?.unwrap_or_default(),
+        bots: var("YO_BOT_ACCOUNTS").map(|text| oy_hub::config::parse_bots(&text)).transpose()?.unwrap_or_default(),
     };
     Ok((
         config,
@@ -275,54 +275,54 @@ fn write_new(path: &str, bytes: &[u8], public: Option<&[u8]>) -> Result<(), Stri
     Ok(())
 }
 
-/// `yo-hub trust-root …`, `yo-hub hub-key …`, `yo-hub zk …` (see above).
+/// `oy trust-root …`, `oy hub-key …`, `oy zk …` (see above).
 fn tool(args: &[String]) -> Result<(), String> {
     let read = |file: &str| std::fs::read(file).map_err(|e| format!("{file}: {e}"));
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["trust-root", "new", root] => {
-            let (private, public) = yo_hub::certificate::new_root();
+            let (private, public) = oy_hub::certificate::new_root();
             write_new(root, &private, Some(&public))
         }
         ["trust-root", "server", root, key_id, out] => {
             let key_id = key_id.parse::<u32>().map_err(|_| "KEY_ID: a number".to_string())?;
-            write_new(out, &yo_hub::certificate::server_file(&read(root)?, key_id)?, None)
+            write_new(out, &oy_hub::certificate::server_file(&read(root)?, key_id)?, None)
         }
         ["hub-key", "new", file] => {
-            let (private, public) = yo_hub::config::new_hub_key();
+            let (private, public) = oy_hub::config::new_hub_key();
             write_new(file, &private, Some(&public))
         }
         ["hub-key", "public", file] => {
-            println!("{}", b64(&yo_hub::config::hub_public_key(&read_hub_key(file)?)));
+            println!("{}", b64(&oy_hub::config::hub_public_key(&read_hub_key(file)?)));
             Ok(())
         }
         ["zk", "new", file] => {
-            let (secret, public) = yo_hub::groups::new_params();
+            let (secret, public) = oy_hub::groups::new_params();
             write_new(file, &secret, Some(&public))
         }
         ["zk", "public", file] => {
-            println!("{}", b64(yo_hub::groups::Zk::from_bytes(&read(file)?)?.public()));
+            println!("{}", b64(oy_hub::groups::Zk::from_bytes(&read(file)?)?.public()));
             Ok(())
         }
         ["ohttp", "new", file, id] => {
             let id = id.parse().map_err(|_| "KEY_ID: 0 to 255")?;
             let mut ikm = [0u8; 32];
             getrandom::fill(&mut ikm).map_err(|e| e.to_string())?;
-            let public = yo_hub::ohttp::key_config(id, &ikm)?;
+            let public = oy_hub::ohttp::key_config(id, &ikm)?;
             write_new(file, &ikm, Some(&public))
         }
         ["ohttp", "public", file, id] => {
             let id = id.parse().map_err(|_| "KEY_ID: 0 to 255")?;
-            println!("{}", b64(&yo_hub::ohttp::key_config(id, &read_hub_key(file)?)?));
+            println!("{}", b64(&oy_hub::ohttp::key_config(id, &read_hub_key(file)?)?));
             Ok(())
         }
         ["test-keys", dir] => {
             let dir = std::path::Path::new(dir);
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             for (name, data) in [
-                ("hub.key", yo_hub::config::TEST_HUB_KEY.as_slice()),
-                ("server.cert", &yo_hub::certificate::test_file()),
-                ("zk.params", &yo_hub::groups::test_params()),
-                ("ohttp.key", yo_hub::config::TEST_OHTTP_KEY.as_slice()),
+                ("hub.key", oy_hub::config::TEST_HUB_KEY.as_slice()),
+                ("server.cert", &oy_hub::certificate::test_file()),
+                ("zk.params", &oy_hub::groups::test_params()),
+                ("ohttp.key", oy_hub::config::TEST_OHTTP_KEY.as_slice()),
             ] {
                 let p = dir.join(name);
                 if !p.exists() {
@@ -331,23 +331,23 @@ fn tool(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        ["ohttp", ..] => Err("usage: yo-hub ohttp new FILE KEY_ID | yo-hub ohttp public FILE KEY_ID".into()),
+        ["ohttp", ..] => Err("usage: oy ohttp new FILE KEY_ID | oy ohttp public FILE KEY_ID".into()),
         ["trust-root", ..] => {
-            Err("usage: yo-hub trust-root new ROOT_FILE | yo-hub trust-root server ROOT_FILE KEY_ID OUT_FILE".into())
+            Err("usage: oy trust-root new ROOT_FILE | oy trust-root server ROOT_FILE KEY_ID OUT_FILE".into())
         }
-        ["hub-key", ..] => Err("usage: yo-hub hub-key new FILE | yo-hub hub-key public FILE".into()),
-        _ => Err("usage: yo-hub zk new FILE | yo-hub zk public FILE".into()),
+        ["hub-key", ..] => Err("usage: oy hub-key new FILE | oy hub-key public FILE".into()),
+        _ => Err("usage: oy zk new FILE | oy zk public FILE".into()),
     }
 }
 
 fn or_exit<T>(result: Result<T, String>) -> T {
     result.unwrap_or_else(|error| {
-        eprintln!("yo-hub: {error}");
+        eprintln!("oy: {error}");
         std::process::exit(2)
     })
 }
 
-/// The listening socket systemd hands over (socket activation, `yo-hub.socket`): fd 3 when LISTEN_FDS is 1 and
+/// The listening socket systemd hands over (socket activation, `oy.socket`): fd 3 when LISTEN_FDS is 1 and
 /// LISTEN_PID names this process or its parent (Litestream runs the live hub with `-exec` and passes the fd on).
 /// None without one: the hub binds YO_LISTEN itself.
 fn from_systemd() -> Result<Option<tokio::net::TcpListener>, String> {
@@ -376,13 +376,13 @@ async fn shutdown_signal() {
         _ = tokio::signal::ctrl_c() => {}
         _ = term.recv() => {}
     }
-    eprintln!("yo-hub: stopping");
+    eprintln!("oy: stopping");
 }
 
-/// What `yo-hub --version` prints: the hub's version, and the git revisions of yo and of the Murmur it was built with
+/// What `oy --version` prints: the version, and the git revisions of this repository and of the Murmur it was built with
 /// (build.rs; "-dirty" for a tree with changes).
 fn version() -> String {
-    format!("yo-hub {} (yo {}) murmur {}", env!("CARGO_PKG_VERSION"), env!("YO_HUB_REV"), env!("YO_MURMUR_REV"))
+    format!("oy {} (oy {}) murmur {}", env!("CARGO_PKG_VERSION"), env!("OY_REV"), env!("OY_MURMUR_REV"))
 }
 
 /// Murmur's and openraft's own log lines (leader changes, elections) to stderr, as `RUST_LOG` asks (default `warn`:
@@ -397,7 +397,7 @@ fn tracing() {
     let installed =
         if var("YO_LOG_TIME").as_deref() == Some("0") { fmt.without_time().try_init() } else { fmt.try_init() };
     if let Err(error) = installed {
-        eprintln!("yo-hub: no log subscriber: {error}");
+        eprintln!("oy: no log subscriber: {error}");
     }
 }
 
@@ -411,15 +411,15 @@ async fn main() {
     tracing();
     if args.first().is_some_and(|s| s == "migrate") {
         let [_, flag, path] = args.as_slice() else {
-            return or_exit(Err("usage: yo-hub migrate --from old.db".into()));
+            return or_exit(Err("usage: oy migrate --from old.db".into()));
         };
         if flag != "--from" {
-            return or_exit(Err("usage: yo-hub migrate --from old.db".into()));
+            return or_exit(Err("usage: oy migrate --from old.db".into()));
         }
         let source = std::path::Path::new(path);
         let node = var("MURMUR_CONFIG").unwrap_or_else(|| "murmur.toml".into());
         let blobs = var("YO_BLOB_DIR").map(Into::into).unwrap_or_else(|| source.with_file_name("blobs"));
-        return or_exit(yo_hub::migration::migrate(source, node.as_ref(), &blobs).map_err(|e| e.to_string()));
+        return or_exit(oy_hub::migration::migrate(source, node.as_ref(), &blobs).map_err(|e| e.to_string()));
     }
     if args
         .first()
@@ -431,7 +431,7 @@ async fn main() {
         args.split_first().filter(|(cmd, _)| matches!(cmd.as_str(), "invite" | "leave" | "remove" | "status"))
     {
         const USAGE: &str =
-            "usage: yo-hub {invite|leave|remove NODE|remove --id ID --generation G|status --json} [--config DIR]";
+            "usage: oy {invite|leave|remove NODE|remove --id ID --generation G|status --json} [--config DIR]";
         // The command as the running hub takes it, and what is left for `--config`.
         let (sent, args): (Vec<&str>, Option<&[String]>) = match (command.as_str(), args) {
             ("status", [flag, rest @ ..]) if flag == "--json" => (vec!["status"], Some(rest)),
@@ -451,27 +451,27 @@ async fn main() {
         let path = or_exit(
             node_config_path(hub_config_path(config_arg).as_deref()).ok_or_else(|| "missing Murmur config".to_owned()),
         );
-        let reply = or_exit(yo_hub::ops::request(&sent, &path).await.map_err(|e| e.to_string()));
+        let reply = or_exit(oy_hub::ops::request(&sent, &path).await.map_err(|e| e.to_string()));
         println!("{reply}");
         return;
     }
     let config_arg = match args.as_slice() {
         [flag, path] if flag == "--config" => Some(path.as_str()),
         [] => None,
-        _ => return or_exit(Err("usage: yo-hub [--config hub.toml]".into())),
+        _ => return or_exit(Err("usage: oy [--config hub.toml]".into())),
     };
     let (config, listen) = or_exit(config(config_arg));
     let admin = match &config.murmur {
-        Some(cfg) => Some(or_exit(yo_hub::ops::Admin::bind(&cfg.config).await.map_err(|e| e.to_string()))),
+        Some(cfg) => Some(or_exit(oy_hub::ops::Admin::bind(&cfg.config).await.map_err(|e| e.to_string()))),
         None => None,
     };
     let trust_cloudflare = config.trust_cloudflare;
     let hub = Hub::open(config, Arc::new(push::Https::default())).unwrap_or_else(|failure| {
-        eprintln!("yo-hub: {}", failure.message);
+        eprintln!("oy: {}", failure.message);
         // Refused for good: 78, which the units do not restart (`RestartPreventExitStatus=78`); starting again
         // would only ask the mesh the same question every two seconds.
         if failure.for_good {
-            eprintln!("yo-hub: not restarting: this node needs the operator (see the message above)");
+            eprintln!("oy: not restarting: this node needs the operator (see the message above)");
             std::process::exit(78)
         }
         std::process::exit(2)
@@ -488,20 +488,20 @@ async fn main() {
     }
     let listener = match or_exit(from_systemd()) {
         Some(listener) => {
-            eprintln!("yo-hub: listening on the socket from systemd");
+            eprintln!("oy: listening on the socket from systemd");
             listener
         }
         None => {
             let listener =
                 or_exit(tokio::net::TcpListener::bind(&listen).await.map_err(|error| format!("{listen}: {error}")));
-            eprintln!("yo-hub: listening on {listen}");
+            eprintln!("oy: listening on {listen}");
             listener
         }
     };
     if trust_cloudflare && !listener.local_addr().is_ok_and(|a| a.ip().is_loopback()) {
         // CF-Connecting-IP is believed: whoever reaches this address without Cloudflare names any address it likes
         // and passes every per-address limit.
-        eprintln!("yo-hub: YO_TRUST_CLOUDFLARE with {listen}, not a loopback address: only cloudflared may reach it");
+        eprintln!("oy: YO_TRUST_CLOUDFLARE with {listen}, not a loopback address: only cloudflared may reach it");
     }
     let running = hub.clone();
     let left = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -513,7 +513,7 @@ async fn main() {
                     _ = shutdown_signal() => {}
                     result = admin.serve(&running) => match result {
                         Ok(()) => leaving.store(true, std::sync::atomic::Ordering::SeqCst),
-                        Err(e) => eprintln!("yo-hub: admin socket: {e}"),
+                        Err(e) => eprintln!("oy: admin socket: {e}"),
                     }
                 }
             } else {
@@ -522,13 +522,13 @@ async fn main() {
         })
         .await;
     if let Err(error) = result {
-        eprintln!("yo-hub: {error}");
-        std::process::exit(yo_hub::exit_status(&error, 1));
+        eprintln!("oy: {error}");
+        std::process::exit(oy_hub::exit_status(&error, 1));
     }
     if left.load(std::sync::atomic::Ordering::SeqCst) {
         // Like a removed node: starting again cannot serve (Murmur refuses it), so 78, which the units do not
         // restart; 0 would be restarted by `Restart=always` only to be refused.
-        eprintln!("yo-hub: this node left the mesh; it serves again only after joining with a new token");
+        eprintln!("oy: this node left the mesh; it serves again only after joining with a new token");
         std::process::exit(78);
     }
 }

@@ -9,7 +9,7 @@ from yo_node import config, steps, tui  # noqa: E402
 
 
 def local(tmp_path):
-    hub = tmp_path / "yo-hub"
+    hub = tmp_path / "oy"
     hub.write_text("#!/bin/sh\necho '{\"role\":\"follower\",\"lag\":0,\"sync\":{\"done\":2,\"total\":2}}'\n")
     hub.chmod(0o755)
     return config.parse({"node": [{"id": "hub-1", "zone": "z", "ssh": "local", "bin": str(hub), "run_as": "",
@@ -42,7 +42,7 @@ def test_add_form_checks_its_fields(tmp_path, monkeypatch):
     a = SimpleNamespace(source="hub-1", ssh="root@192.0.2.30", id="hub-9", zone="", plain=False, dry_run=False)
 
     async def go():
-        app = tui.AddApp(s, a, "yo-hub")
+        app = tui.AddApp(s, a, "oy")
         async with app.run_test() as pilot:
             await pilot.pause(0.2)
             await pilot.click("#start")

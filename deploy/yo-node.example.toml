@@ -3,7 +3,7 @@
 
 mesh_port = 7400                 # Murmur sync service, reachable over the tailnet only
 voters = 3                       # [cluster] voters
-binary = "target/release/yo-hub" # what add and update install
+binary = "target/release/oy" # what add and update install
 timezone = "UTC"
 tailscale_tags = ""              # e.g. "tag:yo-node"
 public_ssh = true                # false: SSH only over the tailnet once it is up

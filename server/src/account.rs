@@ -269,7 +269,7 @@ pub(crate) async fn get_certificate(State(hub): Hubs, Auth(device, _): Auth) -> 
     let number = hub.db.device_number(&device.device_id)?.ok_or_else(|| refuse(StatusCode::UNAUTHORIZED))?;
     let account_key = hub.db.account_key(&device.user_id)?.ok_or_else(|| refuse(StatusCode::UNAUTHORIZED))?;
     hub.signer.issue(&device.user_id, number, &account_key, hub.clock_ms()).map_err(|error| {
-        eprintln!("yo-hub: sender certificate: {error}");
+        eprintln!("oy: sender certificate: {error}");
         refuse(StatusCode::INTERNAL_SERVER_ERROR)
     })
 }

@@ -413,7 +413,7 @@ impl Hub {
             let (db, most, woken) = (hub.db.clone(), hub.config.limits.max_pending_per_device, Arc::downgrade(&hub));
             let queued = hub.queued_bytes.clone();
             std::thread::Builder::new()
-                .name("yo-hub-writer".into())
+                .name("oy-writer".into())
                 .spawn(move || mail::writer(db, queue, most, woken, queued))
                 .map_err(|e| format!("writer: {e}"))?;
         }
@@ -554,7 +554,7 @@ impl Hub {
                 let _ = closed.wait_for(|closing| *closing).await;
                 tokio::time::sleep(STOP_GRACE).await;
             } => {
-                eprintln!("yo-hub: requests still open after {}s, cut", STOP_GRACE.as_secs());
+                eprintln!("oy: requests still open after {}s, cut", STOP_GRACE.as_secs());
                 Ok(())
             }
         };
@@ -570,7 +570,7 @@ impl Hub {
 
     /// Stops serving for good: every request is `503`, `serve` ends with `fault`. The first fault counts.
     pub(crate) fn halt(&self, fault: std::io::Error) {
-        eprintln!("yo-hub: Murmur node stopped: {fault}");
+        eprintln!("oy: Murmur node stopped: {fault}");
         let _ = self.halted.set(fault);
         self.closing.send_replace(true);
     }
@@ -591,8 +591,8 @@ impl Hub {
                     // The ledger a start checks the data dir against (`murmur::record_runs`).
                     let dir = store.data_dir.clone();
                     match tokio::task::spawn_blocking(move || murmur::record_runs(&dir)).await {
-                        Ok(Err(error)) => eprintln!("yo-hub: recording the data dir's runs: {error}"),
-                        Err(error) => eprintln!("yo-hub: recording the data dir's runs: {error}"),
+                        Ok(Err(error)) => eprintln!("oy: recording the data dir's runs: {error}"),
+                        Err(error) => eprintln!("oy: recording the data dir's runs: {error}"),
                         Ok(Ok(())) => {}
                     }
                 }
@@ -604,7 +604,7 @@ impl Hub {
                 }
                 _ = cleanup.tick() => {
                     if let Err(error) = self.db.settle_cleanups().await {
-                        eprintln!("yo-hub: cleanups: {error}");
+                        eprintln!("oy: cleanups: {error}");
                     }
                 }
             }
@@ -625,14 +625,14 @@ impl Hub {
             self.forget_pushes(std::time::Instant::now());
             // The minute's events, a count per kind (nothing of who or what): the operator's page.
             if let Ok(Err(error)) = self.blocking(|hub| hub.flush_events(now_ms())).await {
-                eprintln!("yo-hub: flush events: {error}");
+                eprintln!("oy: flush events: {error}");
             }
             // The levels, once an hour at its first minute: counts only, the operator's page.
             let hour = now_ms() / 3_600_000;
             if sampled != Some(hour) {
                 match self.blocking(|hub| hub.db.sample_levels(now_ms(), false)).await {
                     Ok(Ok(())) => sampled = Some(hour),
-                    Ok(Err(error)) => eprintln!("yo-hub: levels: {error}"),
+                    Ok(Err(error)) => eprintln!("oy: levels: {error}"),
                     Err(_) => {}
                 }
             }
@@ -643,8 +643,8 @@ impl Hub {
                 let hub = self.clone();
                 match tokio::task::spawn_blocking(move || hub.prune(now_ms())).await {
                     Ok(Ok(())) => {}
-                    Ok(Err(error)) => eprintln!("yo-hub: prune: {error}"),
-                    Err(error) => eprintln!("yo-hub: prune: {error}"),
+                    Ok(Err(error)) => eprintln!("oy: prune: {error}"),
+                    Err(error) => eprintln!("oy: prune: {error}"),
                 }
             }
             minutes += 1;
@@ -731,8 +731,8 @@ impl Hub {
         }
         match self.blobs.sweep(&self.db) {
             Ok(0) => {}
-            Ok(n) => eprintln!("yo-hub: {n} stray blob files removed"),
-            Err(error) => eprintln!("yo-hub: blob sweep in {}: {error}", self.blobs.dir().display()),
+            Ok(n) => eprintln!("oy: {n} stray blob files removed"),
+            Err(error) => eprintln!("oy: blob sweep in {}: {error}", self.blobs.dir().display()),
         }
         Ok(())
     }
@@ -1376,7 +1376,7 @@ mod tests {
     /// removes it, row and file, and the upload's retry stores it anew instead of finding its id taken.
     #[test]
     fn a_blob_left_not_ready_by_a_crash_is_gone_at_the_next_start() {
-        let dir = std::env::temp_dir().join(format!("yo-hub-crash-{}-{}", std::process::id(), now_ms()));
+        let dir = std::env::temp_dir().join(format!("oy-crash-{}-{}", std::process::id(), now_ms()));
         std::fs::create_dir_all(&dir).unwrap();
         let config = Config { db_path: dir.join("hub.sqlite").to_string_lossy().into(), ..Config::for_tests() };
         let hub = Hub::new(config.clone(), Arc::new(push::Recorder::default())).unwrap();

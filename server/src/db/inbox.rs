@@ -144,7 +144,7 @@ impl Store {
             }
         }
         if let Some(error) = first_error {
-            eprintln!("yo-hub: prune: {failed} envelopes stay for the next round: {error}");
+            eprintln!("oy: prune: {failed} envelopes stay for the next round: {error}");
         }
         Ok(deleted)
     }
@@ -371,7 +371,7 @@ impl Store {
             }
         }
         if let Some(error) = first_error {
-            eprintln!("yo-hub: clearing retired devices' envelopes: {left} left for the hourly prune: {error}");
+            eprintln!("oy: clearing retired devices' envelopes: {left} left for the hourly prune: {error}");
         }
         Ok(())
     }

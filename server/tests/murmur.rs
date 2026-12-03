@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
-use yo_hub::now_ms;
+use oy_hub::now_ms;
 use oyip::net::{api, cert, devices, handle::Handle, request};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -70,7 +70,7 @@ impl MurmCluster {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
 
-        let bin = env!("CARGO_BIN_EXE_yo-hub");
+        let bin = env!("CARGO_BIN_EXE_oy");
         let keys = root.join("keys");
         assert!(Command::new(bin).env_clear().arg("test-keys").arg(&keys).status().unwrap().success());
         let mut cluster = Self { root: root.clone(), hubs: vec![], urls: vec![], add_devices };
@@ -106,7 +106,7 @@ impl MurmCluster {
 
     /// `spawn` with more environment variables.
     async fn spawn_with(&self, i: usize, launch: Launch, env: &[(&str, &str)]) -> (Child, String) {
-        let bin = env!("CARGO_BIN_EXE_yo-hub");
+        let bin = env!("CARGO_BIN_EXE_oy");
         let (root, keys) = (&self.root, self.root.join("keys"));
         let config_dir = root.join(format!("config-{i}"));
         let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -229,7 +229,7 @@ impl MurmCluster {
 
     /// The operator command's exit status, stdout and stderr, whatever they are.
     fn try_command(&self, i: usize, args: &[&str]) -> (Option<i32>, String, String) {
-        let output = Command::new(env!("CARGO_BIN_EXE_yo-hub"))
+        let output = Command::new(env!("CARGO_BIN_EXE_oy"))
             .env_clear()
             .env("TOKIO_WORKER_THREADS", "1")
             .args(args)
@@ -259,7 +259,7 @@ impl MurmCluster {
     }
 
     fn command(&self, i: usize, args: &[&str]) -> String {
-        let output = Command::new(env!("CARGO_BIN_EXE_yo-hub"))
+        let output = Command::new(env!("CARGO_BIN_EXE_oy"))
             .env_clear()
             .env("TOKIO_WORKER_THREADS", "1")
             .args(args)
@@ -1327,7 +1327,7 @@ async fn a_device_removal_with_an_unknown_outcome_sent_again_retires_nothing_els
     assert_eq!((gone.as_u16(), kept.as_u16()), (410, 200), "the second device retired, the newer one kept");
 }
 
-/// `yo-hub remove NODE` is the operator's answer to Murmur's refusals ("remove this member and join with an empty
+/// `oy remove NODE` is the operator's answer to Murmur's refusals ("remove this member and join with an empty
 /// data dir and a new key"). A remove or leave that would take away the voters' majority is refused with Murmur's
 /// own words. A removed hub started again is refused for good: it exits 78, which its unit does not restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1405,7 +1405,7 @@ async fn a_hub_restored_from_an_older_copy_exits_78() {
     assert_eq!(status.code(), Some(78), "{status}");
 }
 
-/// A running hub that the mesh removes (the operator's `yo-hub remove`) hands over its rows, and then its node stops
+/// A running hub that the mesh removes (the operator's `oy remove`) hands over its rows, and then its node stops
 /// on its own (`Node::fault`, REMOVED). The hub answers "later" from the moment it knows, never from its copy that
 /// no longer follows, and exits 78, which its unit does not restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1589,7 +1589,7 @@ async fn a_data_dir_marked_restored_from_backup_does_not_start() {
     fs::write(cluster.root.join(format!("hub-{follower}/restored-from-backup")), "").unwrap();
     let (code, said) = cluster.run_to_exit(follower, Launch::Again, 30).await;
     assert_eq!(code, Some(78), "{said}");
-    assert!(said.contains("restored from a backup") && said.contains("yo-hub remove"), "{said}");
+    assert!(said.contains("restored from a backup") && said.contains("oy remove"), "{said}");
 }
 
 /// A data dir restored from a copy taken before its last run, started while no member answers (Murmur cannot ask
@@ -1688,7 +1688,7 @@ async fn a_leave_that_cannot_finish_says_what_to_do_and_the_hub_keeps_running() 
         cluster.signal(i, "-CONT");
     }
     assert_ne!(code, Some(0), "{out}");
-    assert!(err.contains("leave did not finish") && err.contains("yo-hub remove"), "{err}");
+    assert!(err.contains("leave did not finish") && err.contains("oy remove"), "{err}");
     assert!(cluster.hubs[leaving].try_wait().unwrap().is_none(), "the hub keeps running");
 }
 
@@ -1717,7 +1717,7 @@ async fn rust_log_shows_murmur_and_openraft_lines_and_none_without_it() {
     assert!(!said[1].lines().any(|l| l.contains(" INFO ")), "without it: {}", said[1]);
 }
 
-/// `yo-hub remove NAME` resolves the name to the member id and generation, removes by both and names them. Repeating
+/// `oy remove NAME` resolves the name to the member id and generation, removes by both and names them. Repeating
 /// with them is safe (that admission is gone already, which is no error); the name is no member any more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn operator_remove_names_the_member_id_and_a_repeat_by_id_is_safe() {
@@ -1749,7 +1749,7 @@ async fn operator_remove_names_the_member_id_and_a_repeat_by_id_is_safe() {
     assert!(by_name.0 != Some(0) && by_name.2.contains("no member named"), "{by_name:?}");
 }
 
-/// `yo-hub status --json` names this node's member id, whether it is leaving, and the rows it still has to hand
+/// `oy status --json` names this node's member id, whether it is leaving, and the rows it still has to hand
 /// over (null: no handover under way).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn status_names_the_member_id_and_the_handover_left() {
@@ -1765,7 +1765,7 @@ async fn status_names_the_member_id_and_the_handover_left() {
     assert!(st["members"].as_array().unwrap().iter().all(|m| m["member_id"].is_string()), "{st}");
 }
 
-/// `yo-hub status --json` says whether the mesh is safe to update (Murmur's upgrade blockers): not right after two
+/// `oy status --json` says whether the mesh is safe to update (Murmur's upgrade blockers): not right after two
 /// nodes joined, naming why. It reports sync from Murmur's own progress (applied, the leader's commit, how far behind,
 /// when the leader was heard) and every member's `retired`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

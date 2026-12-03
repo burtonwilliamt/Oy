@@ -37,7 +37,7 @@ impl IntoResponse for Refusal {
 
 impl From<rusqlite::Error> for Refusal {
     fn from(error: rusqlite::Error) -> Self {
-        eprintln!("yo-hub: database: {error}");
+        eprintln!("oy: database: {error}");
         if let rusqlite::Error::ToSqlConversionFailure(cause) = &error {
             use std::io::ErrorKind::*;
             // The mesh's "later": no majority (`TimedOut`: the outcome is unknown, the write may still be

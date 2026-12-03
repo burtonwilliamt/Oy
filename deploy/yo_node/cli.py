@@ -118,13 +118,13 @@ def parser() -> argparse.ArgumentParser:
     add.add_argument("--ssh", help="SSH login of the new server, e.g. root@192.0.2.10")
     add.add_argument("--id", help="node id of the new server, hub-0 to hub-1023")
     add.add_argument("--zone", help="failure zone of the new server, e.g. eu")
-    add.add_argument("--binary", help="the yo-hub binary to install")
+    add.add_argument("--binary", help="the oy binary to install")
     common(add)
 
     up = sub.add_parser("update", help="rolling update: leave, replace binary, restart, wait healthy")
     up.add_argument("nodes", nargs="*", help="node ids (in this order)")
     up.add_argument("--all", action="store_true", help="every node in the config, one after the other")
-    up.add_argument("--binary", help="the yo-hub binary to install")
+    up.add_argument("--binary", help="the oy binary to install")
     up.add_argument("--skip-leave", action="store_true", help="for a node that is down: no leave first")
     common(up)
 

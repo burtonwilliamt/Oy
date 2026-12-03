@@ -2386,6 +2386,49 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
+name = "oy-hub"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "axum",
+ "base64 0.23.1",
+ "bhttp",
+ "bytes",
+ "ciborium",
+ "curve25519-dalek",
+ "futures-core",
+ "futures-executor",
+ "futures-util",
+ "getrandom 0.4.3",
+ "httpdate",
+ "hyper-util",
+ "jsonwebtoken",
+ "libsignal-protocol",
+ "murmur",
+ "ohttp",
+ "oyip",
+ "rand 0.9.5",
+ "rcgen",
+ "reqwest",
+ "rusqlite",
+ "rustix 1.1.6",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "sha2 0.11.2",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "toml 1.2.3+spec-1.1.0",
+ "tower",
+ "tracing-subscriber",
+ "x509-parser",
+ "zkgroup",
+]
+
+[[package]]
 name = "oyip"
 version = "0.1.0"
 dependencies = [
@@ -4685,49 +4728,6 @@ checksum = "b5f6765e852b9b4dc8e2a76843e4d64d1cea8e79bcde0b6901aea8e7c7f08282"
 dependencies = [
  "bit-vec 0.9.1",
  "time",
-]
-
-[[package]]
-name = "yo-hub"
-version = "0.1.0"
-dependencies = [
- "aws-lc-rs",
- "axum",
- "base64 0.23.1",
- "bhttp",
- "bytes",
- "ciborium",
- "curve25519-dalek",
- "futures-core",
- "futures-executor",
- "futures-util",
- "getrandom 0.4.3",
- "httpdate",
- "hyper-util",
- "jsonwebtoken",
- "libsignal-protocol",
- "murmur",
- "ohttp",
- "oyip",
- "rand 0.9.5",
- "rcgen",
- "reqwest",
- "rusqlite",
- "rustix 1.1.6",
- "rustls-pki-types",
- "rustls-webpki",
- "serde",
- "serde_json",
- "sha2 0.11.2",
- "subtle",
- "tempfile",
- "tokio",
- "tokio-util",
- "toml 1.2.3+spec-1.1.0",
- "tower",
- "tracing-subscriber",
- "x509-parser",
- "zkgroup",
 ]
 
 [[package]]

@@ -44,7 +44,7 @@ pub(crate) fn fault(node: &Node) -> Option<std::io::Error> {
 pub(crate) const RESTORED_MARKER: &str = "restored-from-backup";
 
 /// What to do with a data dir the hub will not start on: Murmur's own advice for an older copy.
-const START_ANEW: &str = "remove this member (`yo-hub remove NAME` on a member), then join anew with a NEW key and an \
+const START_ANEW: &str = "remove this member (`oy remove NAME` on a member), then join anew with a NEW key and an \
      EMPTY data dir (delete the whole data dir, node.key included, and use a new invite)";
 
 /// The run ledger beside the data dir (`<data_dir>.last-run`, outside it): every run of the data dir's Murmur marks
@@ -190,7 +190,7 @@ impl Drop for Store {
                 s.spawn(move || {
                     // Murmur saves its marks last: a failed save is worth the operator's eye.
                     if let Err(error) = rt.block_on(node.stop()) {
-                        eprintln!("yo-hub: Murmur node stop: {error}");
+                        eprintln!("oy: Murmur node stop: {error}");
                     }
                     rt.shutdown_timeout(Duration::from_secs(2));
                 })
@@ -250,7 +250,7 @@ impl Store {
                         // dir holds a member's state, so it starts as that member; the start asks the leader.
                         Some(token) if has_data => match Node::join(cfg.clone(), token).await {
                             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                                eprintln!("yo-hub: join refused ({e}); this data dir is a member's: starting it");
+                                eprintln!("oy: join refused ({e}); this data dir is a member's: starting it");
                                 Node::start(cfg).await
                             }
                             joined => joined,
@@ -272,7 +272,7 @@ impl Store {
         if result.is_ok() {
             // This run's first mark is on disk before the node answers anyone: recorded from here on.
             if let Err(error) = record_runs(&data_dir) {
-                eprintln!("yo-hub: recording the data dir's runs: {error}");
+                eprintln!("oy: recording the data dir's runs: {error}");
             }
         }
         match result {
@@ -322,9 +322,9 @@ impl Store {
         self.sync_progress().behind > 0
     }
 
-    /// Notes why the last read barrier failed (`fresh`), for `yo-hub status`.
+    /// Notes why the last read barrier failed (`fresh`), for `oy status`.
     fn barrier_failed(&self, error: &std::io::Error) {
-        eprintln!("yo-hub: read barrier: {error}");
+        eprintln!("oy: read barrier: {error}");
         *self.barrier_failure.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some((error.to_string(), std::time::Instant::now()));
     }

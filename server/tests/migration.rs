@@ -5,7 +5,7 @@ use std::{fs, net::TcpListener, process::Command};
 async fn imports_schema_11_without_modifying_the_source() {
     let dir = tempfile::tempdir().unwrap();
     let old = dir.path().join("old.db");
-    drop(yo_hub::db::Db::open(old.to_str().unwrap()).unwrap());
+    drop(oy_hub::db::Db::open(old.to_str().unwrap()).unwrap());
     let db = Connection::open(&old).unwrap();
     let user = [3u8; 16];
     let device = [5u8; 16];
@@ -33,7 +33,7 @@ async fn imports_schema_11_without_modifying_the_source() {
     cfg["node"]["listen"] = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string().into();
     fs::write(dir.path().join("murmur.toml"), toml::to_string(&cfg).unwrap()).unwrap();
     let run = || {
-        Command::new(env!("CARGO_BIN_EXE_yo-hub"))
+        Command::new(env!("CARGO_BIN_EXE_oy"))
             .env_clear()
             .current_dir(dir.path())
             .args(["migrate", "--from", "old.db"])

@@ -1,16 +1,16 @@
 [package]
-name = "yo-hub"
+name = "oy-hub"
 version = "0.1.0"
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "The Yo hub: mailboxes, prekeys, push. Holds no content key, never learns a sender."
+description = "The Oy server (binary oy): mailboxes, prekeys, push. Holds no content key, never learns a sender."
 
 [lib]
 path = "src/lib.rs"
 
 [[bin]]
-name = "yo-hub"
+name = "oy"
 path = "src/main.rs"
 
 [dependencies]

@@ -1,6 +1,6 @@
 //! Which revision and which Murmur this binary is built from (`--version`): the git revision of this checkout, "-dirty"
 //! if its tree has changes, and Murmur's commit as Cargo.lock pins it (a git dependency), or the revision of a local
-//! Murmur checkout that a `[patch]` points at ("local" unless `YO_MURMUR_REV` names it). `YO_HUB_REV` / `YO_MURMUR_REV` set at build time win (a build without
+//! Murmur checkout that a `[patch]` points at ("local" unless `OY_MURMUR_REV` names it). `OY_REV` / `OY_MURMUR_REV` set at build time win (a build without
 //! git, a container).
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -51,9 +51,9 @@ fn main() {
     let lock_path = manifest_dir.join("../Cargo.lock");
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed={}", lock_path.display());
-    println!("cargo:rerun-if-env-changed=YO_HUB_REV");
-    println!("cargo:rerun-if-env-changed=YO_MURMUR_REV");
-    let hub = match std::env::var("YO_HUB_REV") {
+    println!("cargo:rerun-if-env-changed=OY_REV");
+    println!("cargo:rerun-if-env-changed=OY_MURMUR_REV");
+    let hub = match std::env::var("OY_REV") {
         Ok(given) if !given.is_empty() => given,
         _ => {
             let (rev, watched) = revision(&manifest_dir);
@@ -63,14 +63,14 @@ fn main() {
             rev
         }
     };
-    let murmur = match std::env::var("YO_MURMUR_REV") {
+    let murmur = match std::env::var("OY_MURMUR_REV") {
         Ok(given) if !given.is_empty() => given,
         _ => match std::fs::read_to_string(&lock_path).ok().and_then(|lock| murmur_locked(&lock)) {
             Some(commit) => commit,
-            // A path source (a [patch] to a local checkout, dev/murmur-local.sh): YO_MURMUR_REV names it.
+            // A path source (a [patch] to a local checkout, dev/murmur-local.sh): OY_MURMUR_REV names it.
             None => "local".into(),
         },
     };
-    println!("cargo:rustc-env=YO_HUB_REV={hub}");
-    println!("cargo:rustc-env=YO_MURMUR_REV={murmur}");
+    println!("cargo:rustc-env=OY_REV={hub}");
+    println!("cargo:rustc-env=OY_MURMUR_REV={murmur}");
 }

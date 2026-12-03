@@ -8,7 +8,7 @@ terminal; `--plain` for scripts; `--dry-run` prints every command and runs nothi
 cd deploy && uv tool install .          # or: pip install .
 cp yo-node.example.toml yo-node.toml            # your servers; the file is ignored by git
 yo-node status
-yo-node add --from hub-1 --ssh root@NEW-ADDRESS --id hub-4 --zone us --binary ../target/release/yo-hub
+yo-node add --from hub-1 --ssh root@NEW-ADDRESS --id hub-4 --zone us --binary ../target/release/oy
 yo-node update --all --dry-run                 # blocked without --dry-run
 ```
 
@@ -30,8 +30,8 @@ every step with `sudo -n`.
 |---|---|---|
 | base | new | packages, user `yo`, SSH by key only, ufw (all in on `tailscale0`, SSH public unless `public_ssh = false`), unattended-upgrades for every origin with a reboot time per node (staggered 20 min, so two nodes never reboot together) |
 | tailscale | new | install, `tailscale up --auth-key=file:…` (a file in `/run`, removed at once), hostname = node id |
-| node | new | `/opt/yo/yo-hub`, `/etc/yo/hub.toml` (Yo: listen, `[limits]`, modules), `/etc/yo/murmur.toml` (`[node]`, `[cluster]` voters and the other nodes as seeds, the tables of [`server/murmur.toml`](../server/murmur.toml)), the keys (`hub.key`, `server.cert`, `zk.params`, `ohttp.key`, copied from the existing node), `yo-hub.service` |
-| join | existing, new | `yo-hub invite` on the existing node; the token into `/run/yo-node/join.env` (`YO_MURMUR_JOIN`) on the new one, start |
+| node | new | `/opt/yo/oy`, `/etc/yo/hub.toml` (Yo: listen, `[limits]`, modules), `/etc/yo/murmur.toml` (`[node]`, `[cluster]` voters and the other nodes as seeds, the tables of [`server/murmur.toml`](../server/murmur.toml)), the keys (`hub.key`, `server.cert`, `zk.params`, `ohttp.key`, copied from the existing node), `oy.service` |
+| join | existing, new | `oy invite` on the existing node; the token into `/run/yo-node/join.env` (`YO_MURMUR_JOIN`) on the new one, start |
 | online | new | wait until the hub answers and has a Raft role; drop the used token |
 | sync | new | wait for the main sync |
 | media | new | the countdown until media distribution starts (always after the main sync), then its progress |
@@ -43,11 +43,11 @@ Once done, yo-node prints the `[[node]]` entry to add to your config.
 
 A node's Murmur state (its data dir, `node.key` in it) is its own and is never restored, copied or reused:
 
-- **No restore path.** Neither yo-node nor yo-hub restores a data dir from a backup or a snapshot, and `add` never
+- **No restore path.** Neither yo-node nor oy restores a data dir from a backup or a snapshot, and `add` never
   copies one from another node (`steps.copies_no_data_dir` refuses such a plan). A restored copy has forgotten votes
   and log entries the mesh counted; Murmur refuses most of them itself, but not every one (a copy of the founder's
   single-node image, a copy younger than its last mark).
-- **A lost or restored node is removed and joins anew**: `yo-hub remove NAME` on another node, then delete the
+- **A lost or restored node is removed and joins anew**: `oy remove NAME` on another node, then delete the
   node's whole data dir (`node.key` included) and `yo-node add` it again: a NEW key, an EMPTY data dir, a new invite.
 - **The hub refuses at start (exit 78, not restarted)** a data dir marked `restored-from-backup` (in it or beside
   it: put that file there if you ever restored one by hand), a data dir older than the runs it recorded beside
@@ -62,9 +62,9 @@ These keep the mesh inside what Murmur guarantees; each avoids a known gap (Murm
 
 - **A removed or lost node rejoins with a new key and an empty data dir**, never from an old data dir (a backup, a VM
   snapshot, a removed node's): see above.
-- **One membership change at a time:** one `add` (join), `yo-hub leave` or `yo-hub remove`, and wait for its result
+- **One membership change at a time:** one `add` (join), `oy leave` or `oy remove`, and wait for its result
   before the next. After an unknown outcome ("the outcome is unknown", Murmur's TimedOut) look at `yo-node status` /
-  `yo-hub status --json` first, and repeat a removal only by `--id` and `--generation`, as the message says.
+  `oy status --json` first, and repeat a removal only by `--id` and `--generation`, as the message says.
 - **No name reuse during recovery:** a replacement node gets a new id (`--id hub-5`, not the lost node's `hub-3`)
   until the old member's removal is done.
 - **Clocks on NTP** on every node (Ubuntu's systemd-timesyncd is on by default; keep it on). A large correction
@@ -82,12 +82,12 @@ These keep the mesh inside what Murmur guarantees; each avoids a known gap (Murm
 First, per node, the hub must say the mesh is safe to update (`upgrade.safe` in its status, Murmur's upgrade
 blockers: a retired member, a removal within 23 h, a join within 5 minutes, a handover under way; "cannot tell" when
 the leader does not answer); else the plan stops with the reasons. Then, per node, one after the other: upload the
-binary beside the old one, swap it in, `yo-hub leave` (hands over
+binary beside the old one, swap it in, `oy leave` (hands over
 leadership and stray copies), restart, wait until healthy and caught up. `--skip-leave` for a node that is down.
 
-A `yo-hub leave` that cannot finish (a voter whose last count of the voters fails while the leader does not call it
+A `oy leave` that cannot finish (a voter whose last count of the voters fails while the leader does not call it
 removed) is an error: the plan stops there, and the node keeps running, still counted and perhaps already retired
-(it answers 503). Run `yo-hub leave` again once the other voters and the leader answer, or `yo-hub remove NAME` on
+(it answers 503). Run `oy leave` again once the other voters and the leader answer, or `oy remove NAME` on
 another node. Never restart it as if it had left.
 
 ## status
@@ -99,12 +99,12 @@ if any node is unreachable or down. `--json` for scripts, `--watch` for the TUI.
 
 yo-node talks to the running hub as user `yo` with `YO_CONFIG` and `MURMUR_CONFIG` set:
 
-- `yo-hub invite`: prints a join token (Murmur's admin socket in `data_dir`)
-- `yo-hub leave`: hands over, then the hub stops
-- `yo-hub remove NAME` (on another node): removes the member of that name by its member id and generation and names
-  both; after an unknown outcome check `yo-hub status --json`, then repeat only with
-  `yo-hub remove --id ID --generation G`, never by name (the name may be another node's by then)
-- `yo-hub status --json`: one line, e.g.
+- `oy invite`: prints a join token (Murmur's admin socket in `data_dir`)
+- `oy leave`: hands over, then the hub stops
+- `oy remove NAME` (on another node): removes the member of that name by its member id and generation and names
+  both; after an unknown outcome check `oy status --json`, then repeat only with
+  `oy remove --id ID --generation G`, never by name (the name may be another node's by then)
+- `oy status --json`: one line, e.g.
   `{"role":"leader","lag":0,"sync":{"done":120,"total":120},"media":{"starts_in":0,"done":7,"total":9}}`
   (also `member_id`, `generation`, `leaving`, `leader_heard_ms`, `read_barrier_failed` (Murmur's reason and how long
   ago), `upgrade` (`safe` and its `blockers`), and `handover_pending`: rows a leaving or removed node still hands over, null if none);
@@ -117,5 +117,5 @@ yo-node talks to the running hub as user `yo` with `YO_CONFIG` and `MURMUR_CONFI
 dev/murmur-local.sh start /tmp/yo-murm 3     # three loopback hubs
 ```
 then a config with `ssh = "local"` nodes (`listen = "127.0.0.1:1800N"`, `etc = "/tmp/yo-murm/hub-N"`,
-`bin = "…/target/debug/yo-hub"`, `run_as = ""`) and `yo-node status`. Tests: `uv run --with pytest --with textual
+`bin = "…/target/debug/oy"`, `run_as = ""`) and `yo-node status`. Tests: `uv run --with pytest --with textual
 python -m pytest`.

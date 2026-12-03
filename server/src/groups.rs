@@ -18,7 +18,7 @@ use zkgroup::{ServerSecretParams, Timestamp, SECONDS_PER_DAY};
 /// The longest encrypted title the hub keeps (a 32-byte name, padded and sealed, is 65).
 pub const MAX_TITLE: usize = 256;
 
-/// The hub's zkgroup keys (`YO_ZK_PARAMS_FILE`, `yo-hub zk new`): its `ServerSecretParams`, and their public half.
+/// The hub's zkgroup keys (`YO_ZK_PARAMS_FILE`, `oy zk new`): its `ServerSecretParams`, and their public half.
 pub struct Zk {
     secret: ServerSecretParams,
     public: Vec<u8>,

@@ -491,7 +491,7 @@ class FakeServer:
         unit = lambda since, mem, restarts=0: {"state": "active", "sub": "running", "since": int(since), "restarts": restarts,  # noqa: E731
                                                 "memory": mem, "cpu_ns": 9_812_000_000, "tasks": 14}
         return {
-            "host": "yo-hub-demo", "kernel": "6.8.0-88-generic", "uptime": time.time() - self.boot,
+            "host": "oy-demo", "kernel": "6.8.0-88-generic", "uptime": time.time() - self.boot,
             "cpu": {"percent": round(self.cpu, 1), "cores": 4, "load": [round(self.cpu / 25, 2), 0.41, 0.37]},
             "memory": {"total": 8 << 30, "available": int((5.1 + r.random() * 0.2) * (1 << 30)), "swap_total": 2 << 30, "swap_free": int(1.9 * (1 << 30))},
             "disk": {"total": 160 << 30, "used": int(38.4 * (1 << 30)), "free": int(121.6 * (1 << 30))},

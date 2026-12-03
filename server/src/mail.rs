@@ -279,11 +279,11 @@ impl Hub {
         match outcome {
             push::Outcome::TokenInvalid | push::Outcome::TokenRejected(_) => {
                 if let Err(error) = self.db.clear_push(&wake.device_id, &wake.push_token).await {
-                    eprintln!("yo-hub: clear push: {error}");
+                    eprintln!("oy: clear push: {error}");
                 }
             }
             push::Outcome::Failed(failure) => {
-                eprintln!("yo-hub: push: {}", failure.detail);
+                eprintln!("oy: push: {}", failure.detail);
                 self.count(crate::Event::PushFail, 1);
                 // An error as the apps report theirs (domain "push", the reason as its code, the service as its
                 // place, app "hub"): grouped by those, nothing of the device; the operator's Errors.
@@ -297,7 +297,7 @@ impl Hub {
                 }
                 let noted = self.blocking(move |hub| hub.db.diagnostic("error", &payload, None, now));
                 if let Ok(Err(error)) = noted.await {
-                    eprintln!("yo-hub: push diagnostic: {error}");
+                    eprintln!("oy: push diagnostic: {error}");
                 }
             }
             push::Outcome::Sent => self.count(crate::Event::PushOk, 1),
@@ -513,7 +513,7 @@ pub(crate) async fn post_envelope(
                 let now = hub.clock_ms();
                 // Counted by its sender (the operator's "Requests 24h"); a contact's delivery never is.
                 if let Ok(Err(error)) = hub.blocking(move |hub| hub.db.count_request(&sender, now)).await {
-                    eprintln!("yo-hub: count request: {error}");
+                    eprintln!("oy: count request: {error}");
                 }
             }
             Ok((StatusCode::ACCEPTED, Vec::new()))

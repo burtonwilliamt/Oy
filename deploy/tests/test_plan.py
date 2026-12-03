@@ -37,7 +37,7 @@ def test_add_dry_run_prints_every_step_in_order(tmp_path, capsys, monkeypatch):
         {"id": "hub-1", "zone": "eu", "ssh": "root@192.0.2.10"},
         {"id": "hub-2", "zone": "us", "ssh": "admin@192.0.2.20"}]})
     n = cli.new_node(s, "root@192.0.2.30", "hub-3", "asia")
-    plan = steps.add_plan(s, s.node("hub-1"), n, "yo-hub")
+    plan = steps.add_plan(s, s.node("hub-1"), n, "oy")
     headers = [line for line in out.splitlines() if line.startswith("# [")]
     assert len(headers) == len(plan)
     phases = [h.split("]")[0][3:] for h in headers]
@@ -50,7 +50,7 @@ def test_add_dry_run_prints_every_step_in_order(tmp_path, capsys, monkeypatch):
     assert SECRET not in out
     # invite on the existing node, the token into the new node's join.env, then online, sync, media
     assert "# [join] invite on hub-1 -- hub-1, ssh root@192.0.2.10" in out
-    assert "runuser -u yo -- env YO_CONFIG=/etc/yo/hub.toml" in out and "/opt/yo/yo-hub invite" in out
+    assert "runuser -u yo -- env YO_CONFIG=/etc/yo/hub.toml" in out and "/opt/yo/oy invite" in out
     assert out.index("YO_MURMUR_JOIN") < out.index("# [online] bring online")
     assert out.index("# [sync] main sync") < out.index("# [media] media distribution")
     # keys go node to node, configs are shown in full
@@ -73,7 +73,7 @@ def test_update_dry_run_is_rolling_with_leave(tmp_path, capsys):
            "wait healthy", "catch up"]
     assert titles == one + one
     assert out.index("-- hub-1") < out.index("-- hub-2")
-    assert "/opt/yo/yo-hub leave" in out
+    assert "/opt/yo/oy leave" in out
     out = dry(tmp_path, capsys, "update", "hub-2", "--skip-leave", "--dry-run")
     assert "leave" not in out and "-- hub-1" not in out
 
@@ -81,7 +81,7 @@ def test_update_dry_run_is_rolling_with_leave(tmp_path, capsys):
 def test_no_secret_on_any_command_line():
     s = config.parse({"node": [{"id": "hub-1", "zone": "eu", "ssh": "root@192.0.2.10"}]})
     n = cli.new_node(s, "root@192.0.2.30", "hub-3", "asia")
-    plan = steps.add_plan(s, s.nodes[0], n, "yo-hub")
+    plan = steps.add_plan(s, s.nodes[0], n, "oy")
     secret = [st for st in plan if st.stdin and st.stdin[0] in ("secret", "value")]
     assert {st.stdin[1] for st in secret} == {"tailscale-auth-key", "invite"} | {f"key:{k}" for k in config.KEYS}
     lines = []
@@ -140,7 +140,7 @@ def test_waits_read_the_status_contract():
 
 
 def test_status_script_against_a_fake_hub(tmp_path):
-    hub = tmp_path / "yo-hub"
+    hub = tmp_path / "oy"
     hub.write_text('#!/bin/sh\n[ "$1 $2" = "status --json" ] && echo \'{"role":"leader","lag":0}\'\n')
     hub.chmod(0o755)
     n = config.Node("hub-1", "local", "local", bin=str(hub), run_as="", listen="127.0.0.1:1")
@@ -173,7 +173,7 @@ def plans(tmp_path):
 def test_add_never_copies_a_data_dir_from_another_node(tmp_path):
     s, n = plans(tmp_path)
     src = s.node("hub-1")
-    plan = steps.add_plan(s, src, n, "yo-hub")
+    plan = steps.add_plan(s, src, n, "oy")
     assert not [st for st in plan if st.node.id != n.id and (src.data in st.script or "node.key" in st.script)]
     copied = plan + [steps.Step("node", "copy the data dir", src, f"tar -C {src.data}/murmur -c .", capture="state")]
     with pytest.raises(ValueError, match="Murmur state"):
@@ -207,7 +207,7 @@ def run_join(tmp_path, state_files):
 ])
 def test_join_refuses_a_lost_or_restored_data_dir(tmp_path, files, why):
     done = run_join(tmp_path, files)
-    assert done.returncode == 78 and why in done.stderr and "yo-hub remove hub-3" in done.stderr, done
+    assert done.returncode == 78 and why in done.stderr and "oy remove hub-3" in done.stderr, done
     assert "systemctl" not in done.stdout, "nothing started"
 
 
@@ -225,7 +225,7 @@ def test_join_starts_a_member_and_joins_an_empty_dir(tmp_path):
 ])
 def test_update_refuses_unless_the_hub_says_it_is_safe(tmp_path, status, ok):
     import subprocess
-    hub = tmp_path / "yo-hub"
+    hub = tmp_path / "oy"
     hub.write_text(f"#!/bin/sh\n[ \"$1 $2\" = \"status --json\" ] && echo '{status}'\n")
     hub.chmod(0o755)
     n = config.Node("hub-1", "local", "local", bin=str(hub), run_as="", listen="127.0.0.1:1")

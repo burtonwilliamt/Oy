@@ -67,7 +67,7 @@ def test_unit_passes_every_key_as_credential():
     u = config.unit(n)
     for key, var in config.KEYS.items():
         assert f"LoadCredential={key}:/etc/yo/{key}" in u and f"{var}=%d/{key}" in u
-    assert "ExecStart=/opt/yo/yo-hub --config /etc/yo/hub.toml" in u and "User=yo" in u
+    assert "ExecStart=/opt/yo/oy --config /etc/yo/hub.toml" in u and "User=yo" in u
     assert "EnvironmentFile=-/run/yo-node/join.env" in u
 
 

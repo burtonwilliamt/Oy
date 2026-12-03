@@ -27,7 +27,7 @@ pub async fn request(command: &[&str], config: &Path) -> io::Result<String> {
                 e.kind(),
                 format!(
                     "the hub is not running ({e}), and a stopped hub is still a member of the mesh: start it and \
-                     leave again, or remove it on another member with `yo-hub remove {}`",
+                     leave again, or remove it on another member with `oy remove {}`",
                     config.node.id
                 ),
             ));
@@ -89,7 +89,7 @@ impl Admin {
             let mut socket = match self.listener.accept().await {
                 Ok((socket, _)) => socket,
                 Err(error) => {
-                    eprintln!("yo-hub: admin socket: {error}");
+                    eprintln!("oy: admin socket: {error}");
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                     continue;
                 }
@@ -119,8 +119,8 @@ impl Admin {
                         e.kind(),
                         format!(
                             "leave did not finish: {e}. This hub keeps running and is still counted until it leaves \
-                             (it may already be retired and answer 503): run `yo-hub leave` again once the other \
-                             voters and the leader answer, or remove it on another member with `yo-hub remove {}`",
+                             (it may already be retired and answer 503): run `oy leave` again once the other \
+                             voters and the leader answer, or remove it on another member with `oy remove {}`",
                             store.node_id()
                         ),
                     )
@@ -139,7 +139,7 @@ impl Admin {
             let quit = cmd == ["leave"] && result.is_ok();
             if quit {
                 if let Err(error) = fs::write(self.dir().join(LEFT), b"") {
-                    eprintln!("yo-hub: noting the leave: {error}");
+                    eprintln!("oy: noting the leave: {error}");
                 }
             }
             let reply = serde_json::to_vec(&result.map_err(|e| e.to_string()))?;
@@ -231,20 +231,20 @@ impl Admin {
     }
 }
 
-/// `yo-hub remove NAME`: the member this node knows by that name, removed by its id and generation (`remove_id`): a
+/// `oy remove NAME`: the member this node knows by that name, removed by its id and generation (`remove_id`): a
 /// repeat after an unknown outcome acts on that admission only, never on another node that took the name meanwhile,
 /// nor on the same id admitted again.
 async fn remove_named(store: &crate::murmur::Store, name: &str) -> io::Result<String> {
     let Some(member) = store.handle.members().into_iter().find(|m| m.name == name) else {
         return Err(io::Error::new(
             ErrorKind::NotFound,
-            format!("no member named {name} (removed already, or never one): `yo-hub status --json` lists them"),
+            format!("no member named {name} (removed already, or never one): `oy status --json` lists them"),
         ));
     };
     remove_id(store, member.id, member.generation, Some(name)).await
 }
 
-/// `yo-hub remove --id ID --generation G`, and `remove_named`'s step: Murmur's `remove_id`, the safe repeat. Its answer
+/// `oy remove --id ID --generation G`, and `remove_named`'s step: Murmur's `remove_id`, the safe repeat. Its answer
 /// names the member id and generation; an unknown outcome (`TimedOut`: it may have been removed) says to repeat with
 /// them. A repeat for an admission that is no member any more (Murmur refuses a remove that names no member) is done.
 async fn remove_id(store: &crate::murmur::Store, id: u64, generation: u64, name: Option<&str>) -> io::Result<String> {
@@ -258,7 +258,7 @@ async fn remove_id(store: &crate::murmur::Store, id: u64, generation: u64, name:
         Err(e) if e.kind() == ErrorKind::TimedOut => Err(io::Error::new(
             e.kind(),
             format!(
-                "removing {what}: the outcome is unknown ({e}); check `yo-hub status --json`, then repeat only with                  `yo-hub remove --id {id} --generation {generation}`, which is safe (a name may belong to another node                  by then)"
+                "removing {what}: the outcome is unknown ({e}); check `oy status --json`, then repeat only with                  `oy remove --id {id} --generation {generation}`, which is safe (a name may belong to another node                  by then)"
             ),
         )),
         Err(e) if !listed() => Ok(format!("ok: {what} is no member any more ({e})")),
