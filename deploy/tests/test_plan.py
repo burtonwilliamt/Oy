@@ -83,7 +83,8 @@ def test_no_secret_on_any_command_line():
     n = cli.new_node(s, "root@192.0.2.30", "hub-3", "asia")
     plan = steps.add_plan(s, s.nodes[0], n, "oy")
     secret = [st for st in plan if st.stdin and st.stdin[0] in ("secret", "value")]
-    assert {st.stdin[1] for st in secret} == {"tailscale-auth-key", "invite"} | {f"key:{k}" for k in config.KEYS}
+    assert {st.stdin[1] for st in secret} == {"tailscale-auth-key", "invite"} | {f"key:{k}" for k in config.KEYS} | {
+        f"key:{config.ENV_FILE}"}
     lines = []
     runner = run.Runner({"tailscale-auth-key": SECRET}, dry_run=True, out=lines.append)
     runner.run(plan)

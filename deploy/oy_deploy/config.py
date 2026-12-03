@@ -21,6 +21,32 @@ MODULES = {"mail": True, "push": False, "attestation": False, "support": False, 
 # The hub's key files: copied from an existing node, passed to the hub as systemd credentials.
 KEYS = {"hub.key": "YO_HUB_KEY_FILE", "server.cert": "YO_SERVER_CERT_FILE", "zk.params": "YO_ZK_PARAMS_FILE",
         "ohttp.key": "YO_OHTTP_KEY_FILE"}
+# The server's YO_* settings (the legacy configuration: push and attestation ids, YO_MIN_APP, YO_ADMIN_TOKEN,
+# YO_BOT_ACCOUNTS, YO_TRUST_CLOUDFLARE, name rules ...): an environment file beside hub.toml, read by systemd (root,
+# 0600), copied node to node as the keys are. Optional: a server without it runs on the defaults.
+ENV_FILE = "oy.env"
+# Further credentials, as the live hub loads them (LoadCredential, root 0600, copied node to node like the keys):
+# the file name in /etc/yo and the variable that names its path (%d/NAME). `credentials = [...]` in the config.
+CREDENTIALS = {"apns.p8": "YO_APNS_KEY_FILE", "fcm.json": "YO_FCM_SERVICE_ACCOUNT_FILE",
+               "assetlinks.json": "YO_ASSET_LINKS_FILE"}
+
+# A server from before Oy (Yo's single hub, /etc/yo): where each of Oy's files comes from there. ("file", NAME) is
+# a file in the legacy /etc/yo, ("env", VAR) a value of its hub.env. `oy-deploy found` reads them over SSH into
+# memory and writes them on the new first node; nothing is printed or written on the operator's disk.
+LEGACY_KEYS = {"hub.key": ("file", "hub-key"), "server.cert": ("file", "server-cert"),
+               "zk.params": ("file", "zk-params"), "ohttp.key": ("file", "ohttp-key")}
+LEGACY_CREDENTIALS = {"apns.p8": ("file", "apns.p8"), "fcm.json": ("file", "fcm-service-account.json"),
+                      "assetlinks.json": ("file", "assetlinks.json")}
+LEGACY_APP_FILES = {"server.cert": ("file", "server-cert"), "zk.params": ("file", "zk-params"),
+                    "apns_key_file": ("file", "apns.p8"),
+                    "fcm_service_account_file": ("file", "fcm-service-account.json"),
+                    "play_decrypt_key_file": ("env", "YO_PLAY_INTEGRITY_DECRYPT_KEY"),
+                    "play_verify_key_file": ("env", "YO_PLAY_INTEGRITY_VERIFY_KEY")}
+# With [[app]]: only these hub.env lines become oy.env (the rest are the app's section). Without (the legacy
+# configuration, the 5 Dec path): the whole hub.env, its credential paths turned to this unit's (LEGACY_UNIT -> oy).
+LEGACY_ENV = ("YO_ADMIN_TOKEN", "YO_BOT_ACCOUNTS", "YO_TRUST_CLOUDFLARE")
+LEGACY_UNIT = "yo-hub.service"
+SERVICE_UNIT = "oy.service"
 
 
 # The files of an app every node has, beside hub.toml in a directory of the app's name (`[apps.NAME]` names them so
@@ -45,14 +71,18 @@ class App:
 
     def files(self) -> list[str]:
         """The key files this app's nodes need, relative to its key directory."""
+        return [name for name, _ in self.named_files()]
+
+    def named_files(self) -> list[tuple[str, str]]:
+        """(file relative to the key directory, the section's key naming it: server.cert, zk.params, apns_key_file…)."""
         table = self.table()
-        names = list(APP_KEYS)
+        names = [(k, k) for k in APP_KEYS]
         for sub, keys in APP_FILE_KEYS.items():
             for key in keys:
                 value = table.get(sub, {}).get(key)
                 if value:
-                    names.append(str(Path(value).relative_to(self.name)) if value.startswith(self.name + "/")
-                                 else value)
+                    names.append((str(Path(value).relative_to(self.name)) if value.startswith(self.name + "/")
+                                   else value, key))
         return names
 
 
@@ -86,6 +116,12 @@ class Settings:
     timezone: str = "UTC"
     tailscale_tags: str = ""  # e.g. "tag:oy-deploy"
     public_ssh: bool = True  # False: SSH only over the tailnet once it is up
+    # False: no tailnet; the nodes dial each other's `mesh` addresses (public or a provider's private network) and
+    # the firewall admits the mesh port from those hosts only. Murmur's link is mutual TLS by node key either way.
+    tailscale: bool = True
+    # Behind Cloudflare (cloudflared on each node to 127.0.0.1): the client's address from CF-Connecting-IP.
+    trust_cloudflare: bool = False
+    credentials: list = field(default_factory=list)  # of CREDENTIALS: e.g. ["apns.p8", "fcm.json", "assetlinks.json"]
     limits: dict = field(default_factory=lambda: dict(LIMITS))
     modules: dict = field(default_factory=lambda: dict(MODULES))
     apps: list[App] = field(default_factory=list)
@@ -122,6 +158,9 @@ def parse(raw: dict) -> Settings:
     nodes = [Node(**n) for n in raw.pop("node", [])]
     apps = [App(**a) for a in raw.pop("app", [])]
     s = Settings(**{k: v for k, v in raw.items() if k not in ("limits", "modules")})
+    for c in s.credentials:
+        if c not in CREDENTIALS:
+            raise SystemExit(f"oy-deploy: credentials: {c!r}: one of {', '.join(CREDENTIALS)}")
     s.limits.update(raw.get("limits", {}))
     s.modules.update(raw.get("modules", {}))
     for a in apps:
@@ -148,7 +187,9 @@ def fill(s: Settings, n: Node, index: int) -> Node:
     if not re.match(r"^[a-z0-9-]+$", n.zone):
         raise SystemExit(f"oy-deploy: {n.id}: zone {n.zone!r}: lowercase letters, digits, dashes")
     n.mesh = n.mesh or f"{n.id}:{s.mesh_port}"
-    n.mesh_listen = n.mesh_listen or f"0.0.0.0:{s.mesh_port}"
+    # 0.0.0.0: Murmur advertises the node by resolving its id (MagicDNS on the tailnet); without a tailnet it
+    # listens on its mesh address itself (an IP:port: Murmur's listen is a socket address).
+    n.mesh_listen = n.mesh_listen or (f"0.0.0.0:{s.mesh_port}" if s.tailscale else n.mesh)
     if not n.reboot:
         minutes = (3 * 60 + 20 * index) % (24 * 60)  # 03:00, 03:20, 03:40, ...
         n.reboot = f"{minutes // 60:02d}:{minutes % 60:02d}"
@@ -219,10 +260,12 @@ def murmur_toml(s: Settings, n: Node, peers: list[Node]) -> str:
     return "\n".join(out) + "\n" + tables(s.tables)
 
 
-def unit(n: Node) -> str:
+def unit(n: Node, s: Settings | None = None) -> str:
     """The systemd unit: the hub as user yo, keys as credentials, state in StateDirectory."""
-    creds = "\n".join(f"LoadCredential={k}:{n.etc}/{k}" for k in KEYS)
-    env = " ".join(f"{var}=%d/{k}" for k, var in KEYS.items())
+    files = {**KEYS, **{c: CREDENTIALS[c] for c in (s.credentials if s else [])}}
+    creds = "\n".join(f"LoadCredential={k}:{n.etc}/{k}" for k in files)
+    env = " ".join(f"{var}=%d/{k}" for k, var in files.items())
+    cloudflare = "\nEnvironment=YO_TRUST_CLOUDFLARE=1" if s and s.trust_cloudflare else ""
     return f"""[Unit]
 Description=Oy, a Murmur node (oy-deploy)
 After=network-online.target tailscaled.service
@@ -231,9 +274,11 @@ Wants=network-online.target
 [Service]
 User={n.run_as or "root"}
 ExecStart={n.bin} --config {n.etc}/hub.toml
+# The server's secrets and operator settings (YO_ADMIN_TOKEN, YO_BOT_ACCOUNTS, ...), root-only, optional.
+EnvironmentFile=-{n.etc}/{ENV_FILE}
 EnvironmentFile=-/run/oy-deploy/join.env
 Environment=YO_DB={n.data}/yo-hub.sqlite YO_BLOB_DIR={n.data}/blobs
-Environment={env}
+Environment={env}{cloudflare}
 {creds}
 StateDirectory=yo
 UMask=0077

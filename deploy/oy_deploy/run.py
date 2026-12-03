@@ -46,7 +46,7 @@ class Printer:
 
 class Runner:
     def __init__(self, secrets: dict[str, str] | None = None, dry_run: bool = False, observer=None,
-                 poll: float = 2.0, timeout: float = 3600.0, out=print):
+                 poll: float = 2.0, timeout: float = 3600.0, out=print, voters: int | None = None):
         self.secrets = secrets or {}
         self.values: dict[str, str] = {}
         self.dry_run = dry_run
@@ -54,6 +54,7 @@ class Runner:
         self.poll = poll
         self.timeout = timeout
         self.out = out
+        self.voters = voters
 
     def run(self, steps: list[Step]) -> None:
         for step in steps:
@@ -133,18 +134,22 @@ class Runner:
         end = time.monotonic() + self.timeout
         while True:
             st = probe(step.node)
-            if done(step.wait, st, self.obs):
+            if done(step.wait, st, self.obs, self.voters):
                 return
             if time.monotonic() > end:
                 raise Failed(f"{step.node.id}: not {step.wait} after {self.timeout:g} s")
             time.sleep(self.poll)
 
 
-def done(kind: str, st: dict, obs) -> bool:
+def done(kind: str, st: dict, obs, voters: int | None = None) -> bool:
     """Whether a wait is over, given a probe; reports progress on the way."""
     hub = st.get("status") or {}
     if kind == "online":
-        return bool(st.get("healthy")) and hub.get("role", "follower") in ("leader", "follower")
+        # A new member is a learner until Murmur makes it a voter; one beyond the mesh's `voters` stays a learner
+        # (the first `voters` members vote): online as such once there are more members than voters.
+        role = hub.get("role", "follower")
+        beyond = voters is not None and len(hub.get("members", [])) > voters
+        return bool(st.get("healthy")) and (role in ("leader", "follower") or (role == "learner" and beyond))
     if kind == "sync":
         sync = hub.get("sync")
         if sync is None:  # a hub without the counters: its lag is all there is

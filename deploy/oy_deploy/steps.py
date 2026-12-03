@@ -11,7 +11,8 @@ import shlex
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config import KEYS, App, Node, Settings, hub_toml, murmur_toml, unit
+from .config import (ENV_FILE, KEYS, LEGACY_APP_FILES, LEGACY_CREDENTIALS, LEGACY_ENV, LEGACY_KEYS, LEGACY_UNIT,
+                     SERVICE_UNIT, App, Node, Settings, hub_toml, murmur_toml, unit)
 
 SERVICE = "oy"
 
@@ -71,11 +72,15 @@ PermitRootLogin prohibit-password
 EOF
 sshd -t && systemctl reload ssh
 """
-    public = "ufw allow 22/tcp" if s.public_ssh else "ufw delete allow 22/tcp >/dev/null 2>&1 || true"
+    public = "ufw allow 22/tcp" if s.public_ssh or not s.tailscale else "ufw delete allow 22/tcp >/dev/null 2>&1 || true"
+    if s.tailscale:
+        mesh = "ufw allow in on tailscale0\nufw allow 41641/udp"
+    else:  # the mesh port from the other nodes' mesh hosts only (Murmur: mutual TLS by node key on top)
+        hosts = sorted({p.mesh.rsplit(":", 1)[0] for p in s.nodes if p.id != n.id})
+        mesh = "\n".join(f"ufw allow proto tcp from {q(h)} to any port {s.mesh_port}" for h in hosts) or "true"
     firewall = f"""ufw default deny incoming
 ufw default allow outgoing
-ufw allow in on tailscale0
-ufw allow 41641/udp
+{mesh}
 {public}
 ufw --force enable
 """
@@ -92,12 +97,14 @@ systemctl enable --now unattended-upgrades
         Step("base", "packages", n, packages),
         Step("base", "user yo and directories", n, users),
         Step("base", "SSH by key only", n, ssh),
-        Step("base", "firewall: tailnet only", n, firewall),
+        Step("base", "firewall: tailnet only" if s.tailscale else "firewall: mesh port from the nodes only", n, firewall),
         Step("base", f"unattended upgrades, reboot at {n.reboot}", n, upgrades),
     ]
 
 
 def tailscale(s: Settings, n: Node) -> list[Step]:
+    if not s.tailscale:
+        return []
     tags = f" --advertise-tags={q(s.tailscale_tags)}" if s.tailscale_tags else ""
     install = "command -v tailscale >/dev/null || curl -fsSL https://tailscale.com/install.sh | sh\n"
     up = f"""if tailscale status >/dev/null 2>&1; then echo "tailscale already up"; cat >/dev/null; exit 0; fi
@@ -119,8 +126,36 @@ def node_files(s: Settings, n: Node, peers: list[Node], binary: str) -> list[Ste
         Step("node", "murmur.toml", n, put(f"{n.etc}/murmur.toml"),
              stdin=("text", murmur_toml(s, n, peers))),
         Step("node", "systemd unit", n, put(f"/etc/systemd/system/{SERVICE}.service", "0644", "root")
-             + f"\nsystemctl daemon-reload\nsystemctl enable {SERVICE}\n", stdin=("text", unit(n))),
+             + f"\nsystemctl daemon-reload\nsystemctl enable {SERVICE}\n", stdin=("text", unit(n, s))),
     ]
+
+
+def copy_value(src: Node, n: Node, name: str, read: str, write_path: str, mode: str, group: str,
+               optional: bool = False) -> list[Step]:
+    """A secret from `src` to `n` through memory: `read` prints it on src (base64 here), never shown or logged."""
+    absent = "exit 0" if optional else f"echo {q(name + ': missing on ' + src.id)} >&2; exit 1"
+    write = f"""v=$(cat)
+if [ -z "$v" ]; then {absent}; fi
+printf '%s' "$v" | base64 -d | {put(write_path, mode, group)}
+"""
+    return [Step("node", f"read {name}", src, read, capture=f"key:{name}"),
+            Step("node", f"write {name}", n, write, stdin=("value", f"key:{name}"))]
+
+
+def read_file(path: str, optional: bool = False) -> str:
+    """Prints a file base64, or nothing for an optional one that is not there."""
+    if optional:
+        return f"if [ -f {q(path)} ]; then base64 -w0 {q(path)}; fi\n"
+    return f"base64 -w0 {q(path)}\n"
+
+
+def server_files(s: Settings, src: Node, n: Node) -> list[Step]:
+    """oy.env and the further credentials (root only), from an existing node."""
+    out = copy_value(src, n, ENV_FILE, read_file(f"{src.etc}/{ENV_FILE}", True), f"{n.etc}/{ENV_FILE}", "0600",
+                     "root", optional=True)
+    for c in s.credentials:
+        out += copy_value(src, n, c, read_file(f"{src.etc}/{c}"), f"{n.etc}/{c}", "0600", "root")
+    return out
 
 
 def keys(src: Node, n: Node) -> list[Step]:
@@ -193,8 +228,76 @@ def copies_no_data_dir(plan: list[Step], new: Node) -> list[Step]:
 def add_plan(s: Settings, src: Node, n: Node, binary: str) -> list[Step]:
     peers = [p for p in s.nodes if p.id != n.id] + [n]
     plan = base(s, n) + tailscale(s, n) + node_files(s, n, peers, binary) + keys(src, n) + app_keys(s, src, n)
+    plan += server_files(s, src, n)
+    if not s.tailscale:  # the members' firewalls admit the new node's mesh host before it dials them
+        host = q(n.mesh.rsplit(":", 1)[0])
+        # A node of the config not provisioned yet has no firewall: its own base step admits every listed node.
+        plan += [Step("join", f"firewall on {p.id}: mesh port from {n.id}", p,
+                      f"if command -v ufw >/dev/null; then ufw allow proto tcp from {host} to any port {s.mesh_port}; fi\n")
+                 for p in s.nodes if p.id != n.id]
     plan += join(src, n)
     return copies_no_data_dir(plan, n)
+
+
+# --- found: the first node of a new network, from a server from before Oy (Yo's single hub) -------------------
+
+def legacy_read(legacy: Node, source: tuple[str, str], optional: bool = False) -> str:
+    """The script that prints one legacy secret base64 on the legacy server, writing nothing there."""
+    kind, name = source
+    if kind == "file":
+        return read_file(f"{legacy.etc}/{name}", optional)
+    return f"""python3 -I - {q(name)} {q(legacy.etc + '/hub.env')} <<'EOF'
+import base64, sys
+var, path = sys.argv[1:]
+value = None
+for line in open(path):
+    line = line.strip()
+    if line.startswith(var + "="):
+        value = line[len(var) + 1:]
+if value and len(value) >= 2 and value[0] == value[-1] and value[0] in "\\"'":
+    value = value[1:-1]
+if value:
+    sys.stdout.write(base64.b64encode(value.encode()).decode())
+EOF
+"""
+
+
+def legacy_env(legacy: Node, whole: bool = True) -> str:
+    """oy.env from the legacy hub.env, nothing written there. whole (the legacy configuration): every line, its
+    credential paths turned from the legacy unit's to this one's. Else (with [[app]]): the server's lines only."""
+    env = q(legacy.etc + "/hub.env")
+    if whole:
+        old, new = f"/run/credentials/{LEGACY_UNIT}/", f"/run/credentials/{SERVICE_UNIT}/"
+        return f"sed 's#{old}#{new}#g' {env} | base64 -w0\n"
+    names = "|".join(LEGACY_ENV)
+    return f"{{ grep -E '^({names})=' {env} || true; }} | base64 -w0\n"
+
+
+def found_plan(s: Settings, legacy: Node, n: Node, binary: str) -> list[Step]:
+    """A bare server made the first node of a new network from a legacy hub: base, tailscale, the hub's files (no
+    seeds: `oy migrate` takes only a first node), every key and the server's settings from the legacy /etc/yo, and an
+    empty data dir. It starts nothing: the data comes next (`oy migrate`), then `systemctl start oy`."""
+    plan = base(s, n) + tailscale(s, n) + node_files(s, n, [n], binary)
+    for name, source in LEGACY_KEYS.items():
+        plan += copy_value(legacy, n, name, legacy_read(legacy, source), f"{n.etc}/{name}", "0600", "root")
+    for app in s.apps:
+        for fname, key in app.named_files():
+            if key not in LEGACY_APP_FILES:
+                raise SystemExit(f"oy-deploy found: {app.name}: no legacy source for {key}")
+            plan += copy_value(legacy, n, f"{app.name}/{fname}", legacy_read(legacy, LEGACY_APP_FILES[key]),
+                               f"{n.etc}/{app.name}/{fname}", "0640", "yo")
+    for name in s.credentials:
+        plan += copy_value(legacy, n, name, legacy_read(legacy, LEGACY_CREDENTIALS[name]), f"{n.etc}/{name}", "0600",
+                           "root")
+    plan += copy_value(legacy, n, ENV_FILE, legacy_env(legacy, whole=not s.apps), f"{n.etc}/{ENV_FILE}", "0600",
+                       "root")
+    state = f"{n.data}/murmur"
+    plan.append(Step("node", "empty data dir", n, f"""if [ -e {q(state)} ]; then
+  echo {q('refused: ' + state + ' exists; a first node starts from an empty one')} >&2; exit 1
+fi
+install -d -m 0750 -o yo -g yo {q(n.data)}
+"""))
+    return plan
 
 
 # --- apps: their sections and keys on every node, then a reload, one node at a time -----------------------------

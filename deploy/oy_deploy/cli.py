@@ -61,11 +61,30 @@ def cmd_add(s: config.Settings, a) -> int:
     src, n = s.node(a.source), new_node(s, a.ssh, a.id, a.zone)
     plan = steps.add_plan(s, src, n, binary(s, a))
     secrets = {}
+    if not a.dry_run and s.tailscale:
+        secrets["tailscale-auth-key"] = auth_key() or getpass.getpass("Tailscale auth key: ")
+    run.Runner(secrets, dry_run=a.dry_run, timeout=a.timeout, voters=s.voters).run(plan)
     if not a.dry_run:
+        print(f"\n{n.id} is in the mesh. Add it to your oy-deploy config:\n\n{snippet(n)}")
+    return 0
+
+
+def cmd_found(s: config.Settings, a) -> int:
+    """The first node of a new network from a legacy hub (Yo's single server): provisioned, keys and settings copied
+    through memory, an empty data dir; nothing started (the runbook's `oy migrate` comes next)."""
+    missing = [f for f in ("legacy", "ssh", "id", "zone") if not getattr(a, f)]
+    if missing:
+        raise SystemExit("oy-deploy found: missing " + ", ".join("--" + f for f in missing))
+    legacy = config.Node(id="legacy", zone="legacy", ssh=a.legacy, etc=a.legacy_etc, run_as="")
+    n = new_node(s, a.ssh, a.id, a.zone)
+    plan = steps.found_plan(s, legacy, n, binary(s, a))
+    secrets = {}
+    if not a.dry_run and s.tailscale:
         secrets["tailscale-auth-key"] = auth_key() or getpass.getpass("Tailscale auth key: ")
     run.Runner(secrets, dry_run=a.dry_run, timeout=a.timeout).run(plan)
     if not a.dry_run:
-        print(f"\n{n.id} is in the mesh. Add it to your oy-deploy config:\n\n{snippet(n)}")
+        print(f"\n{n.id} is ready for `oy migrate` (nothing started). Its entry in your oy-deploy config:\n\n"
+              f"{snippet(n)}")
     return 0
 
 
@@ -132,6 +151,15 @@ def parser() -> argparse.ArgumentParser:
     add.add_argument("--binary", help="the oy binary to install")
     common(add)
 
+    fo = sub.add_parser("found", help="the first node of a new network, keys and settings from a legacy Yo hub")
+    fo.add_argument("--legacy", help="SSH login of the legacy hub (read only: keys from its /etc/yo)")
+    fo.add_argument("--legacy-etc", default="/etc/yo", help="its key directory (default /etc/yo)")
+    fo.add_argument("--ssh", help="SSH login of the new server")
+    fo.add_argument("--id", help="node id of the new server, hub-0 to hub-1023")
+    fo.add_argument("--zone", help="failure zone of the new server")
+    fo.add_argument("--binary", help="the oy binary to install")
+    common(fo)
+
     up = sub.add_parser("update", help="rolling update: leave, replace binary, restart, wait healthy")
     up.add_argument("nodes", nargs="*", help="node ids (in this order)")
     up.add_argument("--all", action="store_true", help="every node in the config, one after the other")
@@ -157,7 +185,7 @@ def main(argv: list[str] | None = None) -> int:
     a = parser().parse_args(argv)
     s = config.load(a.config)
     try:
-        return {"add": cmd_add, "update": cmd_update, "apps": cmd_apps, "status": cmd_status}[a.command](s, a)
+        return {"add": cmd_add, "found": cmd_found, "update": cmd_update, "apps": cmd_apps, "status": cmd_status}[a.command](s, a)
     except run.Failed as e:
         print(f"oy-deploy: failed: {e}", file=sys.stderr)
         return 1
