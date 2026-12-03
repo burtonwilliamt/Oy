@@ -346,7 +346,14 @@ pub(crate) async fn put_blob(
             Ok::<_, Refusal>((device, claim, quota))
         })
         .await??;
-    match hub.db.blob_ready_state(&id).await? {
+    let state = match hub.db.blob_ready_state(&id).await {
+        // While a member is out of reach Murmur cannot tell "none" (an incomplete lookup) and no new photo would go
+        // up. The put below refuses an id that is there (409); an earlier copy only on the absent node is the same
+        // device's same upload.
+        Err(error) if hub.db.murm.is_some() && error.to_string().contains("incomplete row lookup") => None,
+        state => state?,
+    };
+    match state {
         Some(true) => return Err(refuse(StatusCode::CONFLICT)),
         // Another upload of it is not done: "later", not "there" (spec 4.3).
         Some(false) => return Err(refuse(StatusCode::SERVICE_UNAVAILABLE)),

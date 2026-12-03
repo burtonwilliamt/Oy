@@ -285,11 +285,40 @@ def main():
         _, url = start(d, peer, {"YO_MURMUR_JOIN": authorization})
         check(wait_http(url + "/", 120), f"hub-{i} joined and serves")
         urls.append(url)
-    time.sleep(3)
     SUMMARY["nodes"] = urls
 
-    step("5. Yo main's CLI, as before, against the new nodes (each on another node)")
-    bob.url, carol.url, alice.url = urls[1], urls[2], urls[0]
+    step("4b. the joined nodes hold their copies; then the imported node is lost (stopped, no leave)")
+
+    def status(d):
+        r = run([OY, "status", "--json"], env={**keys.env(), "MURMUR_CONFIG": str(d / "murmur.toml")}, check_ok=False)
+        try:
+            return json.loads(r.stdout)
+        except json.JSONDecodeError:
+            return {}
+
+    dirs = [n1, W / "oy" / "hub-2", W / "oy" / "hub-3"]
+    end = time.time() + 180
+    while time.time() < end:
+        st = [status(d) for d in dirs]
+        done = all(x.get("sync", {}).get("done") == x.get("sync", {}).get("total") and
+                   x.get("media", {}).get("done") == x.get("media", {}).get("total") and
+                   x.get("pending_parity_copies") == 0 and x.get("role") in ("leader", "follower") for x in st if x)
+        if len([x for x in st if x]) == 3 and done:
+            break
+        time.sleep(1)
+    print("   " + json.dumps([{k: x.get(k) for k in ("id", "role", "sync", "media", "pending_parity_copies")}
+                               for x in st]), flush=True)
+    check(done, "every node caught up and a voter: sync and media done, no parity copies pending, no learner")
+    held = sum(sqlite3.connect(f"file:{d / 'data' / 'stray.db'}?mode=ro", uri=True)
+               .execute("SELECT count(*) FROM message").fetchone()[0] for d in dirs[1:])
+    check(held >= counts["message"], f"the joined nodes hold copies of the waiting envelopes ({held})")
+    nodes[0].send_signal(signal.SIGKILL)
+    nodes[0].wait(timeout=30)
+    print("   hub-1 killed", flush=True)
+
+    step("5. Yo main's CLI, as before, against the two nodes left (each account on another node)")
+    bob.url, carol.url, alice.url = urls[1], urls[2], urls[1]
+    urls = urls[1:] + urls[1:]
     events = bob("sync", "--wait", "5")
     events = events if isinstance(events, list) else [events]
     text = json.dumps(events)
@@ -299,7 +328,7 @@ def main():
     kinds = [e.get("kind") or e.get("type") for e in events if isinstance(e, dict)]
     print("   bob's events:", text[:600], flush=True)
     # The photo that waited, as its blob: from each node that joined after the move, byte for byte.
-    for (blob_id, *_rest), url in ((b, u) for b in src_blobs for u in urls[1:]):
+    for (blob_id, *_rest), url in ((b, u) for b in src_blobs for u in sorted(set(urls))):
         status, body = http("GET", f"{url}/v1/blobs/{base64.urlsafe_b64encode(blob_id).decode().rstrip('=')}",
                             headers={"yo-app": "ios/300"})
         check(status == 200 and hashlib.sha256(body).hexdigest() in blob_hashes.values(),
@@ -319,8 +348,18 @@ def main():
     r = restored("signin", "--recovery-key", alice_key, ok=False)
     check(isinstance(r, dict) and r.get("username") == names["alice"] or "Alice" in json.dumps(r),
           f"alice signs in with her recovery key (her backup came along): {json.dumps(r)[:200]}")
-    status, _ = http("GET", urls[1] + "/v1/username/BossRehearsal", headers={"yo-app": "ios/300"})
-    check(status == 409, "the reserved name is still taken")
+    status_code, _ = http("GET", urls[1] + "/v1/username/BossRehearsal", headers={"yo-app": "ios/300"})
+    check(status_code == 409, "the reserved name is still taken")
+
+    step("6. the imported node comes back (a restart, as after a crash) and catches up")
+    _, back = start(n1, peer1, {})
+    check(wait_http(back + "/", 120), "hub-1 serves again")
+    bob.url = back
+    alice("send", names["bob"])
+    got = bob("sync", "--wait", "5")
+    got = got if isinstance(got, list) else [got]
+    check(any(e.get("type") == "message" and e.get("from") == ids["alice"] for e in got if isinstance(e, dict)),
+          "bob, on the node that was gone, gets alice's Yo sent meanwhile on another")
     for proc in nodes:
         proc.send_signal(signal.SIGTERM)
     for proc in nodes:

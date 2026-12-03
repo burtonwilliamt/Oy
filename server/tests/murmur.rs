@@ -1023,6 +1023,56 @@ async fn download_with_recipient_home_and_hash_node_down() {
     .await;
 }
 
+/// A node down (no leave): new photos still go up on the others, whichever node their id hashes to, and come down
+/// from another; the same upload again is still 409.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_photo_goes_up_while_a_node_is_down() {
+    let mut cluster = MurmCluster::start(false).await;
+    let [a, c] = [cluster.urls[0].clone(), cluster.urls[2].clone()];
+    let uploader = Phone::register_with_prekeys(&a, "uploader", [12; 16], 1).await;
+    wait_until(Duration::from_secs(10), || {
+        cluster.db(2, "app").query_row("SELECT count(*) = 1 FROM account", [], |r| r.get(0)).unwrap()
+    })
+    .await;
+    cluster.hubs[1].kill().unwrap();
+    cluster.hubs[1].wait().unwrap();
+    // Ids that hash to each node, the dead one among them.
+    for target in ["hub-0", "hub-1", "hub-2"] {
+        let id = (0..=255)
+            .map(|byte| [byte; 16])
+            .find(|id| {
+                ["hub-0", "hub-1", "hub-2"]
+                    .into_iter()
+                    .max_by_key(|name| Sha256::new().chain_update(id).chain_update(name).finalize())
+                    == Some(target)
+            })
+            .unwrap();
+        let data = vec![id[0]; 50_000];
+        uploader.upload_blob(&a, id, 1, &data).await;
+        let path = api::blob_path(&id);
+        let mut got = None;
+        for _ in 0..50 {
+            let response = reqwest::get(format!("{c}{path}")).await.unwrap();
+            if response.status() == 200 {
+                got = Some(response.bytes().await.unwrap());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert_eq!(got.as_deref(), Some(data.as_slice()), "the photo hashed to {target} from another node");
+        let body_hash: [u8; 32] = Sha256::digest(&data).into();
+        let put = format!("{}/{}?fetches=1", api::BLOBS, oyip::b64(&id));
+        let mut req = reqwest::Client::new()
+            .put(format!("{a}{put}"))
+            .header(reqwest::header::CONTENT_LENGTH, data.len().to_string())
+            .header(api::HEADER_BODY_HASH, oyip::b64(&body_hash));
+        for (k, v) in uploader.headers_for_hash("PUT", &put, &body_hash) {
+            req = req.header(k, v);
+        }
+        assert_eq!(req.body(data.clone()).send().await.unwrap().status(), 409, "the same upload again");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lookup_under_concurrent_device_replacement_never_omits_bundle() {
     let cluster = MurmCluster::start(false).await;
