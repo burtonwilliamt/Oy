@@ -11,7 +11,9 @@
 #   undo       HOST   rollback of step 0: drop-in back, Corrosion on, hub central again, edges on
 #
 # INSTANCE=live (default): yo-hub, Corrosion yo-corrosion-live, 127.0.0.1:8080, /var/lib/yo, edge hub yo-hub-edge-live
-#          dev:            yo-hub-dev, Corrosion yo-corrosion (dev's cluster), 8090, /var/lib/yo-dev, edge hub yo-hub-edge
+#          dev:            yo-hub-full-dev (full mode), dev's Corrosion yo-corrosion, edge hub yo-hub-edge: edges-off,
+#                          converge, undo only
+#          dev-plain:      yo-hub-dev, Corrosion yo-corrosion (dev's cluster), 8090, /var/lib/yo-dev, edge hub yo-hub-edge
 # Both share the edges' connector (cloudflared-yo): edges-off takes it out for both. For dev, Corrosion keeps running
 # (the dev cluster; nothing reads it once the dev hub is standalone and the dev edge hubs are off).
 set -euo pipefail
@@ -19,9 +21,16 @@ step=${1:?usage: phase0.sh edges-off|converge|back|check|undo HOST} host=${2:?HO
 EDGES=${EDGES:-}
 case ${INSTANCE:-live} in
 live) HUB=yo-hub BIN=/opt/yo/yo-hub CORRO=yo-corrosion-live CDB=/var/lib/yo-corrosion-live/corrosion.db PORT=8080 STATE=/var/lib/yo EDGE=yo-hub-edge-live STOP_CORRO=1 ;;
-dev) HUB=yo-hub-dev BIN=/opt/yo/yo-hub-dev CORRO=yo-corrosion CDB=/var/lib/yo-corrosion/corrosion.db PORT=8090 STATE=/var/lib/yo-dev EDGE=yo-hub-edge STOP_CORRO=0 ;;
-*) echo "INSTANCE: live or dev" >&2; exit 2 ;;
+dev) HUB=yo-hub-full-dev BIN=/opt/yo/yo-hub-full-dev CORRO=yo-corrosion CDB=/var/lib/yo-corrosion/corrosion.db PORT=8090 STATE=/var/lib/yo-full-dev EDGE=yo-hub-edge STOP_CORRO=0 FULL=1 ;;
+dev-plain) HUB=yo-hub-dev BIN=/opt/yo/yo-hub-dev CORRO=yo-corrosion CDB=/var/lib/yo-corrosion/corrosion.db PORT=8090 STATE=/var/lib/yo-dev EDGE=yo-hub-edge STOP_CORRO=0 ;;
+*) echo "INSTANCE: live, dev or dev-plain" >&2; exit 2 ;;
 esac
+# dev = the full-mode dev hub (yo-hub-full-dev): no corrosion-back; its envelopes stay in dev's Corrosion and
+# inplace.sh import merges them. Step 0 for it is edges-off and converge only.
+if [ "${FULL:-0}" = 1 ] && { [ "$step" = back ] || [ "$step" = check ]; }; then
+    echo "phase0.sh $step: not for the full-mode dev hub (inplace.sh import merges dev's Corrosion); edges-off and converge are its step 0" >&2
+    exit 2
+fi
 vars="HUB=$HUB BIN=$BIN CORRO=$CORRO CDB=$CDB PORT=$PORT STATE=$STATE STOP_CORRO=$STOP_CORRO"
 ssh_() { ssh -o BatchMode=yes "$@"; }
 corro_sum() { ssh_ "$1" "sudo -n python3 -I -c \"import sqlite3; c=sqlite3.connect('file:$CDB?mode=ro',uri=True); print(*c.execute('select count(*), max(id) from message').fetchone())\""; }

@@ -44,6 +44,21 @@ def main(argv):
         db.execute("DETACH DATABASE corro")
     else:
         out["corrosion_messages"] = None
+    # A full-mode hub (yo-hub-full-dev) keeps some tables in a second file (yo-hub.sqlite.local): photos'
+    # message_blob, upload quotas, stats. Copied as local.sqlite, each table the main copy lacks comes over whole.
+    local_path = os.path.join(d, "local.sqlite")
+    if os.path.exists(local_path):
+        db.execute("ATTACH DATABASE ? AS loc", (f"file:{local_path}?mode=ro",))
+        moved = {}
+        db.execute("BEGIN IMMEDIATE")
+        for name, sql in db.execute("SELECT name, sql FROM loc.sqlite_schema WHERE type='table'").fetchall():
+            if db.execute("SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=?", (name,)).fetchone():
+                continue
+            db.execute(sql)
+            moved[name] = db.execute(f'INSERT INTO main."{name}" SELECT * FROM loc."{name}"').rowcount
+        db.execute("COMMIT")
+        db.execute("DETACH DATABASE loc")
+        out["from_local"] = moved
     out["message_after"] = db.execute("SELECT count(*) FROM message").fetchone()[0]
     out["message_max_id"] = db.execute("SELECT max(id) FROM message").fetchone()[0]
     out["message_seq"] = db.execute("SELECT seq FROM sqlite_sequence WHERE name='message'").fetchone()

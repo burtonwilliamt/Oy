@@ -20,9 +20,14 @@
 #                                                (Murmur: a data dir or node key is never reused); Oy must be off
 #   status  HOST                                 what runs, `oy status --json`, the port
 #
-# INSTANCE=live (default) or dev: the legacy hub it takes over and the names of Oy's files:
-#   live  yo-hub      127.0.0.1:8080  /etc/yo/hub.env      /var/lib/yo      -> oy      /etc/oy      /var/lib/oy      user yo
-#   dev   yo-hub-dev  127.0.0.1:8090  /etc/yo/hub-dev.env  /var/lib/yo-dev  -> oy-dev  /etc/oy-dev  /var/lib/oy-dev  user yo-dev
+# INSTANCE: the legacy hub it takes over and the names of Oy's files:
+#   live       yo-hub           127.0.0.1:8080  /etc/yo/hub.env           /var/lib/yo           -> oy      /etc/oy      /var/lib/oy      user yo
+#   dev        yo-hub-full-dev  127.0.0.1:8090  /etc/yo/hub-full-dev.env  /var/lib/yo-full-dev  -> oy-dev  /etc/oy-dev  /var/lib/oy-dev  user yo-dev
+#   dev-plain  yo-hub-dev       127.0.0.1:8090  /etc/yo/hub-dev.env       /var/lib/yo-dev       -> oy-dev  (as dev)
+# dev is the full-mode dev hub (Raft voter, no socket unit): its dev-only mesh node yo-mesh-node-7010 stops and comes
+# back with it; its tables are in two files (yo-hub.sqlite, yo-hub.sqlite.local) and its waiting envelopes in dev's
+# Corrosion: `import` copies all three (backup API) and merge-inbox.py puts them together. Its Raft and full-mode
+# settings stay behind (left out of oy.env). Its memory limit (320M) is too small for Oy on its data: MEM sets Oy's.
 # Murmur round 21: MESH (default "yo", dev "yo-dev") and OPERATOR_KEYS (the operator keys' pins, comma-separated,
 # `oy operator-key public`; required at prep, else no node can ever join). The first node's ML-DSA-87 node key is made
 # by `oy migrate` in the state directory and never leaves the server; the operator key is never on a server.
@@ -34,27 +39,40 @@ set -euo pipefail
 step=${1:?usage: inplace.sh prep|check|backup|stop|import|start|back|status HOST ...} host=${2:?HOST}
 shift 2
 here=$(cd "$(dirname "$0")" && pwd)
+# UNITS: the legacy units stopped/disabled and, by `back`, enabled/started again (in this order). LOCALDB, CORRODB:
+# further files of the legacy hub `import` copies. MEM: Oy's memory limits (empty: the legacy unit's).
+LOCALDB="" CORRODB="" MEM=""
 case ${INSTANCE:-live} in
-live) LEGACY=yo-hub PORT=8080 LENV=hub.env LSTATE=/var/lib/yo SUFFIX="" OY=oy USER_=yo MESH=${MESH:-yo} ;;
-dev) LEGACY=yo-hub-dev PORT=8090 LENV=hub-dev.env LSTATE=/var/lib/yo-dev SUFFIX=-dev OY=oy-dev USER_=yo-dev MESH=${MESH:-yo-dev} ;;
-*) echo "INSTANCE: live or dev" >&2; exit 2 ;;
+live) LEGACY=yo-hub PORT=8080 LENV=hub.env LSTATE=/var/lib/yo SUFFIX="" OY=oy USER_=yo MESH=${MESH:-yo}
+      UNITS="yo-hub.socket yo-hub.service" ;;
+dev) LEGACY=yo-hub-full-dev PORT=8090 LENV=hub-full-dev.env LSTATE=/var/lib/yo-full-dev SUFFIX=-dev OY=oy-dev
+     USER_=yo-dev MESH=${MESH:-yo-dev} UNITS="yo-mesh-node-7010.service yo-hub-full-dev.service"
+     LOCALDB=/var/lib/yo-full-dev/yo-hub.sqlite.local CORRODB=/var/lib/yo-corrosion/corrosion.db
+     MEM=${MEM:-"MemoryHigh=512M MemoryMax=768M"} ;;
+dev-plain) LEGACY=yo-hub-dev PORT=8090 LENV=hub-dev.env LSTATE=/var/lib/yo-dev SUFFIX=-dev OY=oy-dev USER_=yo-dev
+     MESH=${MESH:-yo-dev} UNITS="yo-hub-dev.socket yo-hub-dev.service" ;;
+*) echo "INSTANCE: live, dev or dev-plain" >&2; exit 2 ;;
 esac
 ETC=/etc/$OY STATE=/var/lib/$OY BIN=/opt/yo/$OY
 # The legacy files Oy copies (legacy name in /etc/yo : name in $ETC : the variable naming its path). The keys are the
 # instance's own; push and app-link credentials are shared by live and dev. One that is absent is left out.
 FILES="hub-key$SUFFIX:hub.key:YO_HUB_KEY_FILE server-cert$SUFFIX:server.cert:YO_SERVER_CERT_FILE
-zk-params$SUFFIX:zk.params:YO_ZK_PARAMS_FILE ohttp-key$SUFFIX:ohttp.key:YO_OHTTP_KEY_FILE apns.p8:apns.p8:
+zk-params$SUFFIX:zk.params:YO_ZK_PARAMS_FILE ohttp-key$SUFFIX:ohttp.key:YO_OHTTP_KEY_FILE apns.p8:apns.p8:YO_APNS_KEY_FILE
 fcm-service-account.json:fcm.json:YO_FCM_SERVICE_ACCOUNT_FILE assetlinks.json:assetlinks.json:"
 # Settings of the legacy unit that stay behind on purpose: the Corrosion and the old mesh era, the legacy paths and
 # the unit's own credential paths (Oy sets its own for each file above).
-LEFTOVER="YO_CORROSION_API YO_CORROSION_DB YO_HUB_NAME YO_HUB_INDEX YO_MESH_PEERS YO_MESH_HOST YO_MESH_CONFIG YO_DB YO_LISTEN"
+LEFTOVER="YO_CORROSION_API YO_CORROSION_DB YO_CORROSION_METRICS YO_HUB_NAME YO_HUB_INDEX YO_MESH_PEERS YO_MESH_HOST
+YO_MESH_CONFIG YO_MESH_MODE YO_PEER_LISTEN YO_RAFT_VOTERS YO_RAFT_ID YO_RAFT_PREFER YO_RAFT_HEARTBEAT_MS
+YO_RAFT_ELECTION_MS YO_DB YO_LISTEN YO_BLOB_DIR"
 # oy.env = the legacy environment file, its credential paths this unit's: the legacy unit's directory and its
 # credential names (hub-key ...) turned to Oy's (hub.key ...), as systemd lets EnvironmentFile= win over Environment=.
 ENVSED='s#/run/credentials/LEGACY.service/#/run/credentials/OY.service/#g; s#/run/credentials/OY.service/hub-key$#/run/credentials/OY.service/hub.key#; s#/run/credentials/OY.service/server-cert$#/run/credentials/OY.service/server.cert#; s#/run/credentials/OY.service/zk-params$#/run/credentials/OY.service/zk.params#; s#/run/credentials/OY.service/ohttp-key$#/run/credentials/OY.service/ohttp.key#'
 ENVSED=${ENVSED//LEGACY/$LEGACY}; ENVSED=${ENVSED//OY.service/$OY.service}
+# Full mode's own settings (Raft, the peer listener) are no settings of Oy's: left out of oy.env.
+ENVSED="$ENVSED; /^YO_RAFT_[A-Z_]*=/d; /^YO_MESH_MODE=/d; /^YO_PEER_LISTEN=/d"
 ssh_() { ssh -o BatchMode=yes "$@"; }
 t() { python3 -c "import sys,time; print(round(time.time()-float(sys.argv[1]),1))" "$1"; }
-vars="ENVSED='$ENVSED' LEGACY=$LEGACY PORT=$PORT LENV=$LENV LSTATE=$LSTATE SUFFIX='$SUFFIX' OY=$OY USER_=$USER_ ETC=$ETC STATE=$STATE BIN=$BIN"
+vars="ENVSED='$ENVSED' UNITS='$UNITS' LOCALDB='$LOCALDB' CORRODB='$CORRODB' MEM='$MEM' LEGACY=$LEGACY PORT=$PORT LENV=$LENV LSTATE=$LSTATE SUFFIX='$SUFFIX' OY=$OY USER_=$USER_ ETC=$ETC STATE=$STATE BIN=$BIN"
 
 case $step in
 prep)
@@ -115,6 +133,7 @@ mv hub.toml.new hub.toml; chown root:$USER_ hub.toml; chmod 0640 hub.toml
 mv murmur.toml.new murmur.toml; chown root:$USER_ murmur.toml; chmod 0640 murmur.toml
 # Memory limits as the legacy unit has them (a drop-in there), else none.
 mem=$(systemctl show -p MemoryHigh -p MemoryMax $LEGACY.service | grep -v '=infinity$' || true)
+[ -z "$MEM" ] || mem=$(printf '%s\n' $MEM)
 cat > /etc/systemd/system/$OY.socket <<UNIT
 [Unit]
 Description=Oy socket on $LEGACY's port ($LEGACY.socket must be stopped; inplace.sh)
@@ -204,8 +223,11 @@ for c in $(grep -o "/run/credentials/[^/]*/[^\" ]*" $ETC/oy.env | sort -u); do
 done
 for k in MemoryHigh MemoryMax; do
   a=$(systemctl show -p $k --value $LEGACY.service) b=$(systemctl show -p $k --value $OY.service)
-  [ "$a" = "$b" ] && echo "  unit $k $a: equal" || { echo "  unit $k: $LEGACY $a, $OY $b: DIFFERENT"; bad=1; }
+  if [ -n "$MEM" ]; then echo "  unit $k: $OY $b (set: MEM), $LEGACY $a"
+  elif [ "$a" = "$b" ]; then echo "  unit $k $a: equal"
+  else echo "  unit $k: $LEGACY $a, $OY $b: DIFFERENT"; bad=1; fi
 done
+echo "  legacy units stopped by stop, started by back: $UNITS"
 [ $bad = 0 ] && echo "check: ok" || echo "check: FAILED"
 exit $bad
 EOF
@@ -236,8 +258,8 @@ EOF
     ;;
 stop)
     s=$(date +%s.%N)
-    ssh_ "$host" "systemctl stop $LEGACY.socket $LEGACY.service; systemctl disable -q $LEGACY.socket $LEGACY.service
-      echo \"$LEGACY: \$(systemctl is-active $LEGACY.service) \$(systemctl is-active $LEGACY.socket) (disabled)\""
+    ssh_ "$host" "systemctl stop $UNITS; systemctl disable -q $UNITS
+      for u in $UNITS; do echo \"\$u: \$(systemctl is-active \$u) (\$(systemctl is-enabled \$u 2>&1))\"; done"
     echo "stop: $(t "$s") s" ;;
 import)
     scp -q "$here/merge-inbox.py" "$host:/usr/local/bin/merge-inbox.py"
@@ -245,13 +267,20 @@ import)
 set -euo pipefail
 t() { python3 -c "import sys,time; print(round(time.time()-float(sys.argv[1]),1))" "$1"; }
 s=$(date +%s.%N)
-if systemctl is-active -q $LEGACY.service $LEGACY.socket; then echo "refused: $LEGACY still runs (inplace.sh stop first)" >&2; exit 1; fi
+for u in $UNITS; do ! systemctl is-active -q $u || { echo "refused: $u still runs (inplace.sh stop first)" >&2; exit 1; }; done
 I=$STATE/import
 rm -rf "$I"; mkdir -p "$I"
-LSTATE=$LSTATE I=$I python3 -I -c '
+LSTATE=$LSTATE I=$I LOCALDB=$LOCALDB CORRODB=$CORRODB python3 -I -c '
 import os, sqlite3
-src = sqlite3.connect("file:" + os.environ["LSTATE"] + "/yo-hub.sqlite?mode=ro", uri=True)
-dst = sqlite3.connect(os.environ["I"] + "/yo-hub.sqlite"); src.backup(dst); dst.close()'
+def copy(src, dst):
+    s = sqlite3.connect("file:" + src + "?mode=ro", uri=True)
+    d = sqlite3.connect(dst); s.backup(d); d.close()
+copy(os.environ["LSTATE"] + "/yo-hub.sqlite", os.environ["I"] + "/yo-hub.sqlite")
+# a full-mode hub: its second file, and its waiting envelopes in Corrosion (merge-inbox.py puts them together)
+if os.environ["LOCALDB"]:
+    copy(os.environ["LOCALDB"], os.environ["I"] + "/local.sqlite")
+if os.environ["CORRODB"]:
+    copy(os.environ["CORRODB"], os.environ["I"] + "/corrosion.db")'
 echo "snapshot: $(t $s) s ($(du -sh $I | cut -f1))"
 ln -s $LSTATE/blobs "$I/blobs"
 # Photos not fetched yet never hold the move up: a missing file drops its row (DROP_BLOBS=1: all of them).
@@ -277,7 +306,7 @@ start)
 back)
     s=$(date +%s.%N)
     ssh_ "$host" "systemctl disable -q --now $OY.service $OY.socket
-      systemctl enable -q $LEGACY.socket $LEGACY.service; systemctl start $LEGACY.socket $LEGACY.service
+      systemctl enable -q $UNITS; systemctl start $UNITS
       for i in \$(seq 60); do curl -fsS -o /dev/null http://127.0.0.1:$PORT/.well-known/yo-hub && { echo '$LEGACY answers on :$PORT'; exit 0; }; sleep 0.5; done
       journalctl -u $LEGACY -n 20 --no-pager; exit 1"
     echo "back: $(t "$s") s" ;;
@@ -287,7 +316,7 @@ reset)
       rm -rf $STATE/murmur $STATE/murmur.last-run $STATE/import $STATE/blobs
       echo \"$OY: this attempt's mesh is gone ($STATE/murmur, .last-run, import); next: stop, import, start\"" ;;
 status)
-    ssh_ "$host" "echo \"$LEGACY: \$(systemctl is-active $LEGACY.service) \$(systemctl is-enabled $LEGACY.service 2>&1); $OY: \$(systemctl is-active $OY.service) \$(systemctl is-enabled $OY.service 2>&1)\"
+    ssh_ "$host" "for u in $UNITS $OY.service; do echo -n \"\$u: \$(systemctl is-active \$u) \$(systemctl is-enabled \$u 2>&1); \"; done; echo
       runuser -u $USER_ -- env YO_CONFIG=$ETC/hub.toml $BIN status --json 2>/dev/null || echo '(no oy status)'
       curl -sS -o /dev/null -w ':$PORT /.well-known/yo-hub %{http_code} %{time_total}s\n' http://127.0.0.1:$PORT/.well-known/yo-hub" ;;
 *) echo "usage: inplace.sh prep|check|backup|stop|import|start|back|status HOST ..." >&2; exit 2 ;;
