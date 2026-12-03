@@ -1,0 +1,534 @@
+//! Two apps on one hub (SPEC.md, Apps): `alpha` and `beta`, each with accounts of its own, told apart by
+//! configuration only. A real hub over TCP (standalone SQLite), clients as raw HTTP with oyip.
+//!
+//! The series (PLAN.md 3.6): 1 the same username in both, 2 reserved names per app, 3 lookups never cross,
+//! 4 deliveries never cross and sender certificates carry each app's key id, 5 groups by each app's zk params,
+//! 6 blobs: per-app retention, 7 limits by address per app, 8 inbox limits per app, 9 pushes by each app's
+//! credentials and text, 10 attestation per app, 11 minimum builds per app, 12 help threads per app, 13 legacy
+//! clients are `yo`, 14 reload: add, change, refuse removal, disable, 15 an app another node serves is "later",
+//! 16 totals per app (accounts, blob bytes). 17 (old client versions against a newer server) comes with oy-client.
+
+use libsignal_protocol::{Aci, KeyPair, Pni, SenderCertificate};
+use oy_hub::config::{AppConfig, Config, PushText};
+use oy_hub::{now_ms, push, Hub};
+use oyip::net::{api, cert, devices, handle::Handle, request};
+use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use zkgroup::auth::{AuthCredentialWithPni, AuthCredentialWithPniZkcResponse};
+use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
+use zkgroup::{ServerPublicParams, ServerSecretParams, Timestamp};
+
+const ADMIN: &str = "test-admin-token";
+
+/// A hub serving `apps` on a free port of localhost, with test settings changed by `tweak`.
+struct Running {
+    url: String,
+    hub: Arc<Hub>,
+    pushes: Arc<push::Recorder>,
+    _stop: tokio::sync::oneshot::Sender<()>,
+}
+
+async fn serve(apps: Vec<AppConfig>, tweak: impl FnOnce(&mut Config)) -> Running {
+    let mut config = Config::for_tests();
+    config.apps = apps;
+    config.admin_token = Some(ADMIN.into());
+    tweak(&mut config);
+    let pushes = Arc::new(push::Recorder::default());
+    let hub = Hub::new(config, pushes.clone()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(hub.clone().serve(listener, async move {
+        let _ = stopped.await;
+    }));
+    Running { url, hub, pushes, _stop: stop }
+}
+
+fn alpha() -> AppConfig {
+    AppConfig::for_tests("alpha")
+}
+
+fn beta() -> AppConfig {
+    AppConfig::for_tests("beta")
+}
+
+/// `Yo-App` of an app's iOS client, build 100.
+fn named(app: &str) -> String {
+    format!("{app}/ios/100")
+}
+
+fn public(pair: &KeyPair) -> [u8; 32] {
+    pair.public_key.public_key_bytes().try_into().unwrap()
+}
+
+fn signed_prekey(id: u32) -> api::SignedPrekey {
+    api::SignedPrekey { id, key: vec![(id & 0xff) as u8; 32].into(), signature: vec![0x5a; 64].into() }
+}
+
+/// A device of an account on the hub.
+struct Phone {
+    app: String,
+    user: oyip::UserId,
+    device: oyip::DeviceId,
+    hash: [u8; 32],
+    auth: KeyPair,
+    last_time: AtomicU64,
+}
+
+/// What a registration answered: the phone, or the status.
+async fn register(url: &str, app: Option<&str>, name: &str, push: api::Push) -> Result<Phone, u16> {
+    let account = KeyPair::generate(&mut rand::rng());
+    let auth = KeyPair::generate(&mut rand::rng());
+    let device_key = public(&KeyPair::generate(&mut rand::rng()));
+    let mut device_id = [0u8; 16];
+    getrandom::fill(&mut device_id).unwrap();
+    let handle = Handle::username(name);
+    let sign =
+        |msg: &[u8]| (*account.private_key.calculate_signature(msg, &mut rand::rng()).unwrap()).try_into().unwrap();
+    let certificate =
+        cert::DeviceCertificate { account_key: public(&account), signature: sign(&cert::to_be_signed(&device_key)) };
+    let body = oyip::encode(&api::Register {
+        username: handle.value.clone(),
+        attest: None,
+        device: api::NewDevice {
+            device_id,
+            device_key,
+            auth_key: public(&auth),
+            certificate: certificate.to_bytes().into(),
+            push,
+            registration_id: 1,
+            proof: sign(&api::registration_to_be_signed(&handle, &device_id, &device_key, &public(&auth))),
+            prekeys: api::Prekeys {
+                signed: Some(signed_prekey(1)),
+                last_resort: Some(signed_prekey(2)),
+                one_time: Vec::new(),
+                kyber: Vec::new(),
+            },
+        },
+    });
+    let mut post = reqwest::Client::new().post(format!("{url}{}", api::REGISTER)).body(body);
+    // A client of before apps names its platform and build only.
+    post = post.header(api::HEADER_APP, app.map_or("ios/100".to_owned(), named));
+    let answer = post.send().await.unwrap();
+    let status = answer.status().as_u16();
+    if status != 200 {
+        return Err(status);
+    }
+    let registered: api::Registered = oyip::decode(&answer.bytes().await.unwrap()).unwrap();
+    Ok(Phone {
+        app: app.unwrap_or("yo").to_owned(),
+        user: registered.user_id,
+        device: device_id,
+        hash: devices::hash(&public(&account), &[device_key]),
+        auth,
+        last_time: AtomicU64::new(0),
+    })
+}
+
+impl Phone {
+    async fn new(url: &str, app: &str, name: &str) -> Phone {
+        register(url, Some(app), name, api::Push::none()).await.unwrap_or_else(|s| panic!("register {name}: {s}"))
+    }
+
+    fn headers(&self, method: &str, path: &str, body_hash: &[u8; 32]) -> Vec<(&'static str, String)> {
+        let now = now_ms();
+        let time = now.max(self.last_time.fetch_add(1, Ordering::Relaxed) + 1);
+        self.last_time.store(time, Ordering::Relaxed);
+        let data = request::to_be_signed_hash(method, path, time, body_hash);
+        let signature = self.auth.private_key.calculate_signature(&data, &mut rand::rng()).unwrap();
+        vec![
+            (request::HEADER_TIME, time.to_string()),
+            (request::HEADER_SIGNATURE, oyip::b64(&signature)),
+            (request::HEADER_DEVICE, oyip::b64(&self.device)),
+            (api::HEADER_APP, named(&self.app)),
+        ]
+    }
+
+    async fn signed(&self, url: &str, method: reqwest::Method, path: &str, body: Vec<u8>) -> reqwest::Response {
+        let hash: [u8; 32] = Sha256::digest(&body).into();
+        let mut req = reqwest::Client::new().request(method.clone(), format!("{url}{path}"));
+        for (name, value) in self.headers(method.as_str(), path, &hash) {
+            req = req.header(name, value);
+        }
+        req.body(body).send().await.unwrap()
+    }
+
+    /// A lookup of `handle` by this phone: the status, and the user found.
+    async fn lookup(&self, url: &str, handle: Handle) -> (u16, Option<oyip::UserId>) {
+        let body = oyip::encode(&api::Lookup { handle, flags: 0, except: Vec::new() });
+        let answer = self.signed(url, reqwest::Method::POST, api::LOOKUP, body).await;
+        let status = answer.status().as_u16();
+        let found = (status == 200).then_some(()).map(|_| answer.bytes());
+        let user = match found {
+            Some(bytes) => Some(oyip::decode::<api::LookupResult>(&bytes.await.unwrap()).unwrap().user_id),
+            None => None,
+        };
+        (status, user)
+    }
+}
+
+/// A sealed envelope to every device of `to`, sent as a client of `app`: the status.
+async fn deliver(url: &str, app: &str, to: &Phone) -> u16 {
+    let mut body = vec![oyip::seal::envelope::SEALED; 1024];
+    body[1] = 7;
+    reqwest::Client::new()
+        .post(format!("{url}{}", api::deliver_path(&to.user)))
+        .header(api::HEADER_DEVICES, oyip::b64(&to.hash))
+        .header(api::HEADER_APP, named(app))
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+/// An anonymous GET as a client of `app` (`Yo-App` exactly `header`): the status.
+async fn get(url: &str, path: &str, header: &str) -> u16 {
+    let req = reqwest::Client::new().get(format!("{url}{path}")).header(api::HEADER_APP, header);
+    req.send().await.unwrap().status().as_u16()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t01_the_same_username_is_one_account_in_each_app() {
+    let hub = serve(vec![AppConfig::for_tests("yo"), alpha(), beta()], |_| {}).await;
+    let a = Phone::new(&hub.url, "alpha", "Robin").await;
+    let b = Phone::new(&hub.url, "beta", "Robin").await;
+    assert_ne!(a.user, b.user);
+    // Within one app the name is taken.
+    assert_eq!(register(&hub.url, Some("alpha"), "robin", api::Push::none()).await.err(), Some(409));
+    assert_eq!(a.lookup(&hub.url, Handle::username("Robin")).await, (200, Some(a.user)));
+    assert_eq!(b.lookup(&hub.url, Handle::username("Robin")).await, (200, Some(b.user)));
+    // The name check answers by app.
+    assert_eq!(get(&hub.url, &api::username_path("Robin"), &named("alpha")).await, 409);
+    assert_eq!(get(&hub.url, &api::username_path("Robin"), &named("yo")).await, 204);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t02_a_reserved_name_is_one_apps() {
+    let hub = serve(vec![alpha(), beta()], |_| {}).await;
+    let reserve = reqwest::Client::new()
+        .post(format!("{}/v1/admin/reserved?app=alpha", hub.url))
+        .header("yo-admin-token", ADMIN)
+        .body(r#"["Boss"]"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reserve.status(), 200);
+    let listed: serde_json::Value = reserve.json().await.unwrap();
+    assert_eq!((listed["app"].as_str(), listed["names"].clone()), (Some("alpha"), serde_json::json!(["Boss"])));
+    assert_eq!(register(&hub.url, Some("alpha"), "Boss", api::Push::none()).await.err(), Some(409));
+    assert!(register(&hub.url, Some("beta"), "Boss", api::Push::none()).await.is_ok(), "free in beta");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t03_lookups_never_find_another_apps_account() {
+    let hub = serve(vec![alpha(), beta()], |_| {}).await;
+    let a = Phone::new(&hub.url, "alpha", "Ann").await;
+    let b = Phone::new(&hub.url, "beta", "Ben").await;
+    assert_eq!(a.lookup(&hub.url, Handle::user(&b.user)).await.0, 404, "by user id");
+    assert_eq!(a.lookup(&hub.url, Handle::username("Ben")).await.0, 404, "by name");
+    assert_eq!(b.lookup(&hub.url, Handle::user(&a.user)).await.0, 404);
+    assert_eq!(a.lookup(&hub.url, Handle::user(&a.user)).await, (200, Some(a.user)));
+    // A signed request naming another app than its account's is refused.
+    let mut lying = a.headers("POST", api::LOOKUP, &[0; 32]);
+    lying.retain(|(name, _)| *name != api::HEADER_APP);
+    let body = oyip::encode(&api::Lookup { handle: Handle::user(&a.user), flags: 0, except: Vec::new() });
+    let hash: [u8; 32] = Sha256::digest(&body).into();
+    let mut req = reqwest::Client::new().post(format!("{}{}", hub.url, api::LOOKUP)).body(body);
+    for (name, value) in a.headers("POST", api::LOOKUP, &hash) {
+        req = req.header(name, if name == api::HEADER_APP { named("beta") } else { value });
+    }
+    assert_eq!(req.send().await.unwrap().status(), 400);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t04_deliveries_never_cross_and_certificates_carry_each_apps_key_id() {
+    let hub = serve(vec![alpha(), beta()], |_| {}).await;
+    let a = Phone::new(&hub.url, "alpha", "Ann").await;
+    let b = Phone::new(&hub.url, "beta", "Ben").await;
+    assert_eq!(deliver(&hub.url, "alpha", &a).await, 202, "within its app");
+    assert_eq!(deliver(&hub.url, "alpha", &b).await, 404, "to another app's account: none such");
+    assert_eq!(deliver(&hub.url, "beta", &b).await, 202);
+    // Sender certificates: one trust root, each app's own key id. A beta device accepts only beta's key ids, so a
+    // sealed message from an alpha account fails at the recipient even past a server that routed it wrongly.
+    async fn certificate(url: &str, phone: &Phone) -> SenderCertificate {
+        let answer = phone.signed(url, reqwest::Method::GET, api::CERTIFICATE, Vec::new()).await;
+        assert_eq!(answer.status(), 200);
+        SenderCertificate::deserialize(&answer.bytes().await.unwrap()).unwrap()
+    }
+    let (ca, cb) = (certificate(&hub.url, &a).await, certificate(&hub.url, &b).await);
+    let id = |c: &SenderCertificate| c.signer().unwrap().key_id().unwrap();
+    assert_ne!(id(&ca), id(&cb));
+    let root = libsignal_protocol::PrivateKey::deserialize(&oyip::seal::envelope::TEST_TRUST_ROOT).unwrap();
+    let root = root.public_key().unwrap();
+    let at = libsignal_protocol::Timestamp::from_epoch_millis(now_ms());
+    assert!(ca.validate(&root, at).unwrap() && cb.validate(&root, at).unwrap(), "one root for both");
+}
+
+/// A group create request of `user` of an app whose zk secret params are `params`, as its client makes it.
+fn new_group(params: &[u8], issued: &api::GroupAuthCredential, user: &oyip::UserId) -> (api::NewGroup, [u8; 32]) {
+    let secret_params: ServerSecretParams = zkgroup::deserialize(params).unwrap();
+    let public: ServerPublicParams = secret_params.get_public_params();
+    let response: AuthCredentialWithPniZkcResponse = zkgroup::deserialize(issued.credential.as_slice()).unwrap();
+    let credential = response
+        .receive(
+            Aci::from_uuid_bytes(*user),
+            Pni::from_uuid_bytes(*user),
+            Timestamp::from_epoch_seconds(issued.redemption_s),
+            &public,
+        )
+        .unwrap();
+    let mut master = [0u8; 32];
+    getrandom::fill(&mut master).unwrap();
+    let secret = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(master));
+    let presentation = AuthCredentialWithPni::Zkc(credential).present(&public, &secret, rand::random());
+    let me = zkgroup::serialize(&secret.encrypt_service_id(Aci::from_uuid_bytes(*user).into()));
+    let group = api::NewGroup {
+        public_params: zkgroup::serialize(&secret.get_public_params()).into(),
+        auth: zkgroup::serialize(&presentation).into(),
+        title: Vec::new().into(),
+        members: vec![api::NewMember { user: me.into(), presentation: Vec::new().into() }],
+    };
+    (group, secret.get_group_identifier())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t05_groups_hold_by_each_apps_zk_params_only() {
+    let (alpha, beta) = (alpha(), beta());
+    let alpha_params = alpha.zk_params.clone();
+    let hub = serve(vec![alpha, beta], |_| {}).await;
+    let a = Phone::new(&hub.url, "alpha", "Ann").await;
+    let answer = a.signed(&hub.url, reqwest::Method::GET, api::GROUP_AUTH, Vec::new()).await;
+    let issued: api::GroupAuthCredential = oyip::decode(&answer.bytes().await.unwrap()).unwrap();
+    let put = |app: &str, group: &api::NewGroup, id: &[u8; 32]| {
+        let req = reqwest::Client::new()
+            .put(format!("{}{}", hub.url, api::group_path(id)))
+            .header(api::HEADER_APP, named(app))
+            .body(oyip::encode(group));
+        async move { req.send().await.unwrap().status().as_u16() }
+    };
+    let (group, id) = new_group(&alpha_params, &issued, &a.user);
+    assert_eq!(put("beta", &group, &id).await, 403, "alpha's credential does not hold under beta's params");
+    assert_eq!(put("alpha", &group, &id).await, 200);
+    // Alpha's group is no group to beta.
+    let ask = api::GroupRequest { auth: group.auth.clone(), revision: 1, actions: Vec::new() };
+    let post = |app: &str| {
+        let req = reqwest::Client::new()
+            .post(format!("{}{}", hub.url, api::group_path(&id)))
+            .header(api::HEADER_APP, named(app))
+            .body(oyip::encode(&ask));
+        async move { req.send().await.unwrap().status().as_u16() }
+    };
+    assert_eq!(post("beta").await, 404);
+    assert_eq!(post("alpha").await, 200);
+    // Each app's public params, as its clients pin them.
+    let params = |app: &str| {
+        let req = reqwest::Client::new()
+            .get(format!("{}{}", hub.url, api::ZK_PARAMS_PATH))
+            .header(api::HEADER_APP, named(app));
+        async move { req.send().await.unwrap().bytes().await.unwrap().to_vec() }
+    };
+    assert_ne!(params("alpha").await, params("beta").await);
+}
+
+/// Uploads a blob of `size` bytes as `phone`: the status.
+async fn upload(url: &str, phone: &Phone, id: [u8; 16], size: usize) -> u16 {
+    let payload = vec![9u8; size];
+    let path = format!("{}/{}?fetches=1", api::BLOBS, oyip::b64(&id));
+    let hash: [u8; 32] = Sha256::digest(&payload).into();
+    let mut req = reqwest::Client::new()
+        .put(format!("{url}{path}"))
+        .header(reqwest::header::CONTENT_LENGTH, size.to_string())
+        .header(api::HEADER_BODY_HASH, oyip::b64(&hash));
+    for (name, value) in phone.headers("PUT", &path, &hash) {
+        req = req.header(name, value);
+    }
+    req.body(payload).send().await.unwrap().status().as_u16()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t06_blobs_go_by_their_apps_retention() {
+    let mut alpha = alpha();
+    alpha.limits.blob_ttl_days = 1;
+    let mut beta = beta();
+    beta.limits.blob_ttl_days = 30;
+    let hub = serve(vec![alpha, beta], |_| {}).await;
+    let a = Phone::new(&hub.url, "alpha", "Ann").await;
+    let b = Phone::new(&hub.url, "beta", "Ben").await;
+    assert_eq!(upload(&hub.url, &a, [1; 16], 64).await, 201);
+    assert_eq!(upload(&hub.url, &b, [2; 16], 64).await, 201);
+    hub.hub.prune(now_ms() + 2 * 24 * 3600 * 1000).unwrap();
+    let path = |id: [u8; 16]| format!("{}/{}", api::BLOBS, oyip::b64(&id));
+    assert_eq!(get(&hub.url, &path([1; 16]), &named("alpha")).await, 404, "past alpha's day");
+    assert_eq!(get(&hub.url, &path([2; 16]), &named("beta")).await, 200, "beta keeps its 30");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t07_limits_by_address_are_each_apps() {
+    let mut alpha = alpha();
+    alpha.limits.anonymous_per_ip_minute = 2;
+    let hub = serve(vec![alpha, beta()], |_| {}).await;
+    for _ in 0..2 {
+        assert_eq!(get(&hub.url, &api::username_path("Free"), &named("alpha")).await, 204);
+    }
+    assert_eq!(get(&hub.url, &api::username_path("Free"), &named("alpha")).await, 429, "alpha's spent");
+    for _ in 0..5 {
+        assert_eq!(get(&hub.url, &api::username_path("Free"), &named("beta")).await, 204, "beta's untouched");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t08_inbox_limits_are_each_apps() {
+    let mut alpha = alpha();
+    alpha.limits.max_pending_per_device = 2;
+    let hub = serve(vec![alpha, beta()], |_| {}).await;
+    let a = Phone::new(&hub.url, "alpha", "Ann").await;
+    let b = Phone::new(&hub.url, "beta", "Ben").await;
+    for _ in 0..2 {
+        assert_eq!(deliver(&hub.url, "alpha", &a).await, 202);
+    }
+    assert_eq!(deliver(&hub.url, "alpha", &a).await, 507, "alpha's inbox full at 2");
+    for _ in 0..5 {
+        assert_eq!(deliver(&hub.url, "beta", &b).await, 202, "beta's takes more");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t09_pushes_go_by_each_apps_credentials_and_text() {
+    let apns = |topic: &str| oy_hub::config::ApnsConfig {
+        key_pem: include_str!("fixtures/test-apns.p8").into(),
+        key_id: "KEYID12345".into(),
+        team_id: "TEAMID1234".into(),
+        topic: topic.into(),
+    };
+    let mut alpha = alpha();
+    alpha.apns = Some(apns("app.example.alpha"));
+    alpha.push_text =
+        PushText { alert: "Alpha!".into(), sound: "a.caf".into(), category: "a".into(), data_key: "a".into() };
+    let mut beta = beta();
+    beta.apns = Some(apns("app.example.beta"));
+    let hub = serve(vec![alpha, beta], |_| {}).await;
+    let token = |t: &str| api::Push { platform: api::PUSH_APNS, token: t.as_bytes().to_vec().into() };
+    let a = register(&hub.url, Some("alpha"), "Ann", token("aa11")).await.unwrap();
+    let b = register(&hub.url, Some("beta"), "Ben", token("bb22")).await.unwrap();
+    assert_eq!(deliver(&hub.url, "alpha", &a).await, 202);
+    assert_eq!(deliver(&hub.url, "beta", &b).await, 202);
+    let mut sent = Vec::new();
+    for _ in 0..100 {
+        sent = hub.pushes.sent.lock().unwrap().clone();
+        if sent.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let to = |token: &str| sent.iter().find(|r| r.url.ends_with(token)).expect("a push").clone();
+    let topic = |r: &push::Request| r.headers.iter().find(|(n, _)| n == "apns-topic").unwrap().1.clone();
+    let body = |r: &push::Request| serde_json::from_slice::<serde_json::Value>(&r.body).unwrap();
+    let (pa, pb) = (to("aa11"), to("bb22"));
+    assert_eq!((topic(&pa), topic(&pb)), ("app.example.alpha".into(), "app.example.beta".into()));
+    assert_eq!(body(&pa)["aps"]["alert"]["body"], "Alpha!");
+    assert_eq!(body(&pa)["aps"]["sound"], "a.caf");
+    assert_eq!(body(&pb)["aps"]["alert"]["body"], "New message", "beta names none: the plain text");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t10_attestation_is_each_apps() {
+    let mut alpha = alpha();
+    alpha.attest = true;
+    let hub = serve(vec![alpha, beta()], |_| {}).await;
+    assert_eq!(get(&hub.url, api::ATTEST_CHALLENGE, &named("alpha")).await, 200, "alpha measures: a challenge");
+    assert_eq!(get(&hub.url, api::ATTEST_CHALLENGE, &named("beta")).await, 204, "beta does not");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t11_minimum_builds_are_each_apps() {
+    let mut alpha = alpha();
+    alpha.min_app = vec![("ios".into(), 200)];
+    let hub = serve(vec![alpha, beta()], |_| {}).await;
+    let path = api::username_path("Free");
+    assert_eq!(get(&hub.url, &path, "alpha/ios/100").await, 426, "alpha's build 100 is too old");
+    assert_eq!(get(&hub.url, &path, "alpha/ios/200").await, 204);
+    assert_eq!(get(&hub.url, &path, "beta/ios/100").await, 204, "beta's is not");
+    assert_eq!(get(&hub.url, &path, "alpha/android/1").await, 204, "another platform");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t12_help_threads_are_each_apps() {
+    let hub = serve(vec![alpha(), beta()], |_| {}).await;
+    let install = "0123456789abcdef0123456789abcdef";
+    let message = oyip::encode(&api::Feedback { text: b"hello".to_vec().into(), app_version: b"1".to_vec().into() });
+    let post = reqwest::Client::new()
+        .post(format!("{}{}", hub.url, api::HELP_MESSAGES))
+        .header(api::HEADER_INSTALL, install)
+        .header(api::HEADER_APP, named("alpha"))
+        .body(message);
+    assert_eq!(post.send().await.unwrap().status(), 204);
+    let thread = |app: &str| {
+        let req = reqwest::Client::new()
+            .get(format!("{}{}", hub.url, api::HELP_MESSAGES))
+            .header(api::HEADER_INSTALL, install)
+            .header(api::HEADER_APP, named(app));
+        async move { oyip::decode::<api::SupportThread>(&req.send().await.unwrap().bytes().await.unwrap()).unwrap() }
+    };
+    assert_eq!(thread("alpha").await.messages.len(), 1);
+    assert!(thread("beta").await.messages.is_empty(), "the same install id in beta: another thread");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t13_a_client_that_names_no_app_is_yo() {
+    let hub = serve(vec![AppConfig::for_tests("yo"), alpha()], |_| {}).await;
+    let old = register(&hub.url, None, "Leo", api::Push::none()).await.unwrap();
+    let new = Phone::new(&hub.url, "yo", "Mia").await;
+    // The old client's account is yo's: found by yo, not by alpha.
+    assert_eq!(new.lookup(&hub.url, Handle::username("Leo")).await, (200, Some(old.user)));
+    let a = Phone::new(&hub.url, "alpha", "Ann").await;
+    assert_eq!(a.lookup(&hub.url, Handle::username("Leo")).await.0, 404);
+    assert_eq!(get(&hub.url, &api::username_path("Leo"), "ios/100").await, 409, "PLATFORM/BUILD is yo");
+    // A server without the app yo answers such clients 404.
+    let only = serve(vec![alpha()], |_| {}).await;
+    assert_eq!(get(&only.url, &api::username_path("Leo"), "ios/100").await, 404);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t14_reload_adds_changes_refuses_a_removal_and_disables() {
+    let hub = serve(vec![alpha(), beta()], |_| {}).await;
+    let path = api::username_path("Free");
+    assert_eq!(get(&hub.url, &path, &named("gamma")).await, 404, "no such app yet");
+    let mut alpha_now = alpha();
+    alpha_now.limits.anonymous_per_ip_minute = 1;
+    let digest = hub.hub.set_apps(vec![alpha_now.clone(), beta(), AppConfig::for_tests("gamma")]).unwrap();
+    assert_eq!(hub.hub.apps().digest(), digest);
+    assert!(Phone::new(&hub.url, "gamma", "Gus").await.user != [0; 16], "gamma registers at once");
+    assert_eq!(get(&hub.url, &path, &named("alpha")).await, 204);
+    assert_eq!(get(&hub.url, &path, &named("alpha")).await, 429, "alpha's new limit holds");
+    // An app with accounts is never removed; disabled, it answers 410 and keeps its data.
+    let _b = Phone::new(&hub.url, "beta", "Ben").await;
+    let refused = hub.hub.set_apps(vec![alpha_now.clone(), AppConfig::for_tests("gamma")]).unwrap_err();
+    assert!(refused.contains("beta has accounts"), "{refused}");
+    assert_eq!(hub.hub.apps().names(), ["alpha", "beta", "gamma"], "the old apps stay");
+    let mut beta_off = beta();
+    beta_off.disabled = true;
+    hub.hub.set_apps(vec![alpha_now, beta_off, AppConfig::for_tests("gamma")]).unwrap();
+    assert_eq!(get(&hub.url, &path, &named("beta")).await, 410);
+    // Two apps under one key id, or a broken certificate: refused whole.
+    let mut twin = beta();
+    twin.name = "delta".into();
+    assert!(hub.hub.set_apps(vec![alpha(), beta(), twin]).unwrap_err().contains("one server certificate key id"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t16_totals_hold_an_app_whatever_the_others_leave() {
+    let mut alpha = alpha();
+    alpha.total_accounts = Some(2);
+    alpha.total_blob_bytes = Some(100);
+    let hub = serve(vec![alpha, beta()], |_| {}).await;
+    let a = Phone::new(&hub.url, "alpha", "Ann").await;
+    let _a2 = Phone::new(&hub.url, "alpha", "Abe").await;
+    assert_eq!(register(&hub.url, Some("alpha"), "Ada", api::Push::none()).await.err(), Some(507), "two at most");
+    let b = Phone::new(&hub.url, "beta", "Ben").await;
+    assert_eq!(upload(&hub.url, &a, [1; 16], 80).await, 201);
+    assert_eq!(upload(&hub.url, &a, [2; 16], 40).await, 507, "alpha's 100 bytes");
+    assert_eq!(upload(&hub.url, &b, [3; 16], 400).await, 201, "beta's room is its own");
+}

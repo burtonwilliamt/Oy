@@ -1,15 +1,65 @@
 use rusqlite::{params, Connection};
 use std::{fs, net::TcpListener, process::Command};
 
+/// Today's store taken back to schema 11, as the live single-node hub has it: no apps.
+fn schema_11(db: &Connection) {
+    db.execute_batch(
+        "DROP INDEX account_by_app;
+         ALTER TABLE account DROP COLUMN app;
+         ALTER TABLE grp DROP COLUMN app;
+         ALTER TABLE support DROP COLUMN app;
+         DROP INDEX account_name_by_user;
+         CREATE TABLE account_name_11 (kind INTEGER NOT NULL, value BLOB NOT NULL, user_id BLOB NOT NULL,
+             spelling TEXT, PRIMARY KEY (kind, value)) WITHOUT ROWID;
+         DROP TABLE account_name; ALTER TABLE account_name_11 RENAME TO account_name;
+         CREATE INDEX account_name_by_user ON account_name(user_id, kind);
+         CREATE TABLE name_reserved_11 (skeleton TEXT PRIMARY KEY, spelling TEXT NOT NULL, note TEXT,
+             created_at INTEGER NOT NULL) WITHOUT ROWID;
+         DROP TABLE name_reserved; ALTER TABLE name_reserved_11 RENAME TO name_reserved;
+         PRAGMA user_version = 11;",
+    )
+    .unwrap();
+}
+
+/// A standalone store of schema 11 opens as 12: its accounts, names, reserved names, groups and help threads are
+/// the app yo's, and a name is then unique per app.
+#[test]
+fn a_schema_11_store_opens_with_everything_the_app_yos() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.db");
+    drop(oy_hub::db::Db::open(path.to_str().unwrap()).unwrap());
+    let db = Connection::open(&path).unwrap();
+    schema_11(&db);
+    db.execute("INSERT INTO account(id,account_key,created_at) VALUES(x'03',zeroblob(32),1)", []).unwrap();
+    db.execute("INSERT INTO account_name VALUES(2,CAST('LEO' AS BLOB),x'03','Leo')", []).unwrap();
+    db.execute("INSERT INTO name_reserved VALUES('BOSS','Boss',NULL,1)", []).unwrap();
+    db.execute("INSERT INTO grp(id,params,revision,state,updated_at) VALUES(x'07',x'',1,x'',1)", []).unwrap();
+    db.execute("INSERT INTO support(install,from_team,text,created_at) VALUES(x'09',0,'hi',1)", []).unwrap();
+    drop(db);
+    drop(oy_hub::db::Db::open(path.to_str().unwrap()).unwrap());
+    let db = Connection::open(&path).unwrap();
+    let one = |sql: &str| db.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
+    assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 12);
+    for table in ["account", "account_name", "name_reserved", "grp", "support"] {
+        assert_eq!(one(&format!("SELECT group_concat(DISTINCT app) FROM {table}")), "yo", "{table}");
+    }
+    // The same name in another app is another row.
+    db.execute("INSERT INTO account_name VALUES('alpha',2,CAST('LEO' AS BLOB),x'03','Leo')", []).unwrap();
+    assert!(db.execute("INSERT INTO account_name VALUES('yo',2,CAST('LEO' AS BLOB),x'03','Leo')", []).is_err());
+}
+
 #[tokio::test]
 async fn imports_schema_11_without_modifying_the_source() {
     let dir = tempfile::tempdir().unwrap();
     let old = dir.path().join("old.db");
     drop(oy_hub::db::Db::open(old.to_str().unwrap()).unwrap());
     let db = Connection::open(&old).unwrap();
+    schema_11(&db);
     let user = [3u8; 16];
+    db.execute("INSERT INTO name_reserved VALUES('BOSS','Boss',NULL,1)", []).unwrap();
     let device = [5u8; 16];
     db.execute("INSERT INTO account(id,account_key,created_at) VALUES(?,zeroblob(32),1)", [user]).unwrap();
+    db.execute("INSERT INTO account_name VALUES(2,CAST('LEO' AS BLOB),?,'Leo')", [user]).unwrap();
     db.execute("INSERT INTO account_device(id,user_id,device_key,auth_key,push_platform,push_token,created_at,last_seen_at) VALUES(?,?,zeroblob(32),zeroblob(32),0,x'',1,1)",params![device,user]).unwrap();
     db.execute("INSERT INTO account_prekey VALUES(?,2,14,x'01',x'')", [device]).unwrap();
     db.execute("INSERT INTO message(id,device_id,envelope,received_at) VALUES(42,?,x'01ff',1234)", [device]).unwrap();
@@ -51,6 +101,12 @@ async fn imports_schema_11_without_modifying_the_source() {
     assert_eq!(value("app.db", "SELECT id FROM account_prekey"), 14);
     assert_eq!(value("local.db", "SELECT n FROM stat_minute"), 2);
     assert_eq!(value("stray.db", "SELECT count(*) FROM records WHERE id='message'||char(0)||'42'"), 1);
+    // A store from before apps: every account, name and reserved name is the app yo's.
+    let text =
+        |sql| Connection::open(dst.join("app.db")).unwrap().query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
+    assert_eq!(text("SELECT group_concat(DISTINCT app) FROM account"), "yo");
+    assert_eq!(text("SELECT app || ':' || spelling FROM account_name"), "yo:Leo");
+    assert_eq!(text("SELECT app || ':' || spelling FROM name_reserved"), "yo:Boss");
     cfg["node"]["data_dir"] = dst.to_str().unwrap().into();
     let config = murmur::Config::from_toml(&toml::to_string(&cfg).unwrap()).unwrap();
     let node = murmur::Node::start(config).await.unwrap();

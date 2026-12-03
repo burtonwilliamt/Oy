@@ -153,3 +153,52 @@ fn digest(configs: &[AppConfig]) -> String {
     }
     oyip::b64(&oyip::sha256(text.as_bytes()))
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::config::{AppConfig, Config};
+    use crate::Hub;
+    use axum::http::StatusCode;
+    use std::sync::Arc;
+
+    /// Test 15 of the two-app series: during a rolling reload, a node that does not know an app another node already
+    /// serves answers its requests "later" (`503`), never "no such app" (`404`), so a client tries again instead of
+    /// giving up; an app no node knows is `404`. Every node notes its apps and their digest in the mesh.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_app_another_node_serves_is_later_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg: toml::Table = toml::from_str(include_str!("../murmur.toml")).unwrap();
+        let node = cfg["node"].as_table_mut().unwrap();
+        node.insert("id".into(), "hub-0".into());
+        node.insert("listen".into(), "127.0.0.1:0".into());
+        node.insert("data_dir".into(), dir.path().join("data").to_str().unwrap().into());
+        let path = dir.path().join("murmur.toml");
+        std::fs::write(&path, toml::to_string(&cfg).unwrap()).unwrap();
+        let murmur = crate::config::MurmurConfig { config: path, join: None, new_mesh: true };
+        let config = Config { murmur: Some(murmur), ..Config::for_tests() };
+        let hub = tokio::task::block_in_place(|| Hub::new(config, Arc::new(crate::push::Recorder::default()))).unwrap();
+        tokio::task::block_in_place(|| hub.note_apps()).unwrap();
+        // Another node, reloaded already: it serves alpha too.
+        let store = hub.db.murm.as_ref().unwrap();
+        let other = crate::murmur::statement(
+            "INSERT INTO node_app(node, names, digest, at) VALUES ('hub-9', 'yo,alpha', 'newer', 0)",
+            &[],
+        )
+        .unwrap();
+        tokio::task::block_in_place(|| store.wait(store.execute(other))).unwrap();
+        assert!(hub.app("yo").is_ok());
+        assert_eq!(hub.app("alpha").err().map(|r| r.0), Some(StatusCode::SERVICE_UNAVAILABLE), "later");
+        assert_eq!(hub.app("zeta").err().map(|r| r.0), Some(StatusCode::NOT_FOUND), "no node knows it");
+        let nodes = hub.db.nodes_apps().unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert!(nodes
+            .iter()
+            .any(|(node, names, digest)| node == "hub-0" && names == "yo" && digest == hub.apps().digest()));
+        // This node reloads with alpha: served here too, and its row says so.
+        tokio::task::block_in_place(|| hub.set_apps(vec![AppConfig::for_tests("yo"), AppConfig::for_tests("alpha")]))
+            .unwrap();
+        assert!(hub.app("alpha").is_ok());
+        let nodes = hub.db.nodes_apps().unwrap();
+        assert!(nodes.iter().any(|(node, names, _)| node == "hub-0" && names == "alpha,yo"));
+    }
+}

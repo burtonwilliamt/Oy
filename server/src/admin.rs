@@ -201,9 +201,11 @@ async fn put_diagnostics(State(hub): Hubs, body: Bytes) -> Res<Json<Value>> {
 // ---- reserved names (spec 2.2) ----
 
 /// The names and the rules they are compared by.
-async fn get_reserved(State(hub): Hubs) -> Res<Json<Value>> {
-    let mut state = hub.db.reserved_state(crate::config::DEFAULT_APP)?;
-    state["name_min"] = json!(hub.apps().default_app().map_or(crate::config::NAME_MIN, |app| app.config.name_min));
+async fn get_reserved(State(hub): Hubs, uri: axum::http::Uri) -> Res<Json<Value>> {
+    let app = admin_app(&hub, &uri)?;
+    let mut state = hub.db.reserved_state(app.name())?;
+    state["app"] = json!(app.name());
+    state["name_min"] = json!(app.config.name_min);
     state["name_max"] = json!(oyip::net::handle::USERNAME_MAX);
     state["name_comparison"] = json!("skeleton");
     state["name_form"] =
@@ -213,7 +215,8 @@ async fn get_reserved(State(hub): Hubs) -> Res<Json<Value>> {
 
 /// A list of names to reserve: `"Name"` adds it, `{"name": "Name", "note": "why"}` adds it or, if reserved
 /// already, replaces its note (empty or absent clears it).
-async fn post_reserved(State(hub): Hubs, body: Bytes) -> Res<Json<Value>> {
+async fn post_reserved(State(hub): Hubs, uri: axum::http::Uri, body: Bytes) -> Res<Json<Value>> {
+    let app = admin_app(&hub, &uri)?;
     let entries: Vec<Value> = serde_json::from_slice(&body).map_err(|_| bad())?;
     if entries.len() > 1000 {
         return Err(bad());
@@ -241,15 +244,22 @@ async fn post_reserved(State(hub): Hubs, body: Bytes) -> Res<Json<Value>> {
         }
         list.push(db::Reserved { spelling: name.trim().into(), note });
     }
-    hub.db.add_reserved(crate::config::DEFAULT_APP, &plain, now_ms()).await?;
-    hub.db.set_reserved_notes(crate::config::DEFAULT_APP, &noted, now_ms()).await?;
-    get_reserved(State(hub)).await
+    hub.db.add_reserved(app.name(), &plain, now_ms()).await?;
+    hub.db.set_reserved_notes(app.name(), &noted, now_ms()).await?;
+    get_reserved(State(hub), uri).await
 }
 
 /// The longest reason kept with a reserved name, in characters.
 const RESERVED_NOTE_MAX: usize = 200;
 
-async fn delete_reserved(State(hub): Hubs, Path(name): Path<String>) -> Res<StatusCode> {
-    hub.db.remove_reserved(crate::config::DEFAULT_APP, &name).await?;
+async fn delete_reserved(State(hub): Hubs, uri: axum::http::Uri, Path(name): Path<String>) -> Res<StatusCode> {
+    let app = admin_app(&hub, &uri)?;
+    hub.db.remove_reserved(app.name(), &name).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The app an operator's request is about: `?app=NAME`, else `yo`; one this network serves (disabled or not).
+fn admin_app(hub: &Hub, uri: &axum::http::Uri) -> Res<std::sync::Arc<crate::apps::App>> {
+    let name = crate::request::query::<String>(uri, "app").unwrap_or_else(|| crate::config::DEFAULT_APP.into());
+    hub.apps().get(&name).cloned().ok_or_else(|| crate::error::refuse(StatusCode::NOT_FOUND))
 }
