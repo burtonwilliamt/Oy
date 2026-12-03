@@ -69,8 +69,10 @@ impl Store {
     ) -> rusqlite::Result<Vec<(u64, Vec<u8>, u64)>> {
         let params = [home.clone().into(), hex(device).into()];
         let fetch = async |hints: &[&str]| {
-            self.handle.query_stray("message", "to_node=? AND device=?", &params, "CAST(id AS INTEGER)", most, hints)
-                .await.map_err(sql_err)
+            self.handle
+                .query_stray("message", "to_node=? AND device=?", &params, "CAST(id AS INTEGER)", most, hints)
+                .await
+                .map_err(sql_err)
         };
         let page = fetch(&[&home]).await?;
         // The sender or a parity holder can still serve mail while the inbox home is down.
@@ -225,13 +227,19 @@ impl super::Db {
             let mut rows: Vec<(String, AckRow)> = {
                 let (predicate, args) = filter(page);
                 let conn = self.conn();
-                let sql = format!("SELECT id,to_node,from_node,device,received_at FROM stray.message WHERE {predicate}");
+                let sql =
+                    format!("SELECT id,to_node,from_node,device,received_at FROM stray.message WHERE {predicate}");
                 let mut stmt = conn.prepare_cached(&sql)?;
                 let rows = stmt
                     .query_map(rusqlite::params_from_iter(&args), |r| {
                         Ok((
                             r.get(0)?,
-                            AckRow { to_node: r.get(1)?, from_node: r.get(2)?, device: r.get(3)?, received_at: r.get(4)? },
+                            AckRow {
+                                to_node: r.get(1)?,
+                                from_node: r.get(2)?,
+                                device: r.get(3)?,
+                                received_at: r.get(4)?,
+                            },
                         ))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -322,7 +330,14 @@ impl Store {
             loop {
                 let page = match self
                     .handle
-                    .query_stray("message", "device=? AND id>?", &[hex(device).into(), after.clone().into()], "id", 128, &[])
+                    .query_stray(
+                        "message",
+                        "device=? AND id>?",
+                        &[hex(device).into(), after.clone().into()],
+                        "id",
+                        128,
+                        &[],
+                    )
                     .await
                 {
                     Ok(page) => page,

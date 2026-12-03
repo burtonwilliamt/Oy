@@ -176,9 +176,10 @@ impl Hub {
         if !self.db.create_group(id, request.public_params.as_slice(), &made, now_ms()).await? {
             // Taken; or this very group, made by this request sent before (its answer lost, or "later" with the
             // outcome unknown, committed after all): that one is done.
-            let ours = self.db.group(id)?.is_some_and(|(params, stored)| {
-                params == request.public_params.as_slice() && stored == made
-            });
+            let ours = self
+                .db
+                .group(id)?
+                .is_some_and(|(params, stored)| params == request.public_params.as_slice() && stored == made);
             if !ours {
                 return Err(refuse(StatusCode::CONFLICT));
             }

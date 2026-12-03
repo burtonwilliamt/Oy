@@ -1182,8 +1182,11 @@ impl Db {
             // Synced: through the mesh, with an account for it (its key made up from the id).
             let key = [&user[..], &user[..]].concat();
             let batch = vec![
-                statement("INSERT OR IGNORE INTO account(id,account_key,created_at) VALUES(?1,?2,0)", params![user, key])
-                    .unwrap(),
+                statement(
+                    "INSERT OR IGNORE INTO account(id,account_key,created_at) VALUES(?1,?2,0)",
+                    params![user, key],
+                )
+                .unwrap(),
                 statement(
                     "INSERT OR REPLACE INTO account_profile (user_id, commitment) VALUES (?1, ?2)",
                     params![user, commitment],
@@ -1274,8 +1277,10 @@ impl Db {
                     )?,
                 };
                 let found = match user {
-                    Some(user) => row(&conn, "SELECT account_key,bot FROM account WHERE id=?", [&user],
-                        |r| Ok((array(r.get(0)?)?, r.get(1)?)))?.map(|found| (user, found)),
+                    Some(user) => row(&conn, "SELECT account_key,bot FROM account WHERE id=?", [&user], |r| {
+                        Ok((array(r.get(0)?)?, r.get(1)?))
+                    })?
+                    .map(|found| (user, found)),
                     None => None,
                 };
                 match found {
@@ -1394,8 +1399,11 @@ impl Db {
         let batch = vec![
             cleanup::note("device", &devices, params![id, now])?,
             cleanup::note("account", &account, params![id, now])?,
-            statement(&format!("INSERT INTO account_device_gone SELECT id,?2 {devices} RETURNING id"),params![id,now])?,
-            statement(&format!("DELETE {account} RETURNING id"),params![id])?,
+            statement(
+                &format!("INSERT INTO account_device_gone SELECT id,?2 {devices} RETURNING id"),
+                params![id, now],
+            )?,
+            statement(&format!("DELETE {account} RETURNING id"), params![id])?,
         ];
         let r = m.batch(batch).await?;
         // Done now if every holder answers, else by `settle_cleanups`: the account is gone either way.

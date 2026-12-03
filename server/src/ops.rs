@@ -128,7 +128,10 @@ impl Admin {
                 ["remove", name] => remove_named(store, name).await,
                 ["remove-id", id, generation] => match (id.parse::<u64>(), generation.parse::<u64>()) {
                     (Ok(id), Ok(generation)) => remove_id(store, id, generation, None).await,
-                    _ => Err(io::Error::new(ErrorKind::InvalidInput, format!("not a member id and generation: {id} {generation}"))),
+                    _ => Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!("not a member id and generation: {id} {generation}"),
+                    )),
                 },
                 ["status"] => self.status(store).await.map(|v| v.to_string()),
                 _ => Err(io::Error::other("invalid admin command")),
@@ -189,7 +192,8 @@ impl Admin {
         };
         let sync = store.sync_progress();
         let (done, committed) = (sync.applied, sync.leader_committed);
-        let barrier = store.last_barrier_failure().map(|(why, ago)| json!({"reason": why, "ago_ms": ago.as_millis() as u64}));
+        let barrier =
+            store.last_barrier_failure().map(|(why, ago)| json!({"reason": why, "ago_ms": ago.as_millis() as u64}));
         // Safe to stop every node and update (Murmur's `upgrade_blockers`: no retired member, no recent removal or
         // join, ...). It asks the leader first (a read barrier), so it can say "not safe" because nobody answers.
         let upgrade = match tokio::time::timeout(std::time::Duration::from_secs(8), node.upgrade_blockers()).await {

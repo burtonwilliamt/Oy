@@ -11,9 +11,9 @@
 //! in this hub's `local.blob_cleanup`: no synced write owes it (the marker, a stray row, is already stored), and if
 //! this hub is gone for good the photo still goes with its time. Every hub settles its own such notes.
 use super::{array, Db};
-use yoip::seal::content::BlobId;
 use crate::murmur::statement;
 use rusqlite::params;
+use yoip::seal::content::BlobId;
 use yoip::{DeviceId, UserId};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -26,10 +26,16 @@ pub(crate) enum Owed {
 
 /// The note a write's batch adds, before the statement that retires the rows: `INSERT … SELECT kind, id, since
 /// … RETURNING kind, id`. `from` is the `FROM … WHERE …` of those rows, its parameters `args` with `since` last.
-pub(super) fn note(kind: &str, from: &str, args: &[&dyn rusqlite::ToSql]) -> rusqlite::Result<crate::murmur::Statement> {
+pub(super) fn note(
+    kind: &str,
+    from: &str,
+    args: &[&dyn rusqlite::ToSql],
+) -> rusqlite::Result<crate::murmur::Statement> {
     let since = args.len();
     statement(
-        &format!("INSERT OR IGNORE INTO account_cleanup(kind,id,since) SELECT '{kind}',id,?{since} {from} RETURNING kind,id"),
+        &format!(
+            "INSERT OR IGNORE INTO account_cleanup(kind,id,since) SELECT '{kind}',id,?{since} {from} RETURNING kind,id"
+        ),
         args,
     )
 }

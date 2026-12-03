@@ -8,8 +8,8 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Child, Command};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use yo_hub::now_ms;
@@ -665,14 +665,19 @@ async fn three_hubs_register_prekeys_mail_blobs_and_username_race() {
     // Keep metadata visible so GET reaches the file lookup. Model the interval
     // between reading metadata and the holders releasing their files.
     let slots = || {
-        (0..3).filter_map(|i| {
-            let slot = cluster.db(i, "stray").query_row(
-                "SELECT slot FROM records WHERE id='message_blob'||char(0)||lower(hex(?)) AND blob=1",
-                [blob_id],
-                |r| r.get::<_, i64>(0),
-            ).ok()?;
-            Some(cluster.root.join(format!("hub-{i}/blobs/{slot}")))
-        }).collect::<Vec<_>>()
+        (0..3)
+            .filter_map(|i| {
+                let slot = cluster
+                    .db(i, "stray")
+                    .query_row(
+                        "SELECT slot FROM records WHERE id='message_blob'||char(0)||lower(hex(?)) AND blob=1",
+                        [blob_id],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .ok()?;
+                Some(cluster.root.join(format!("hub-{i}/blobs/{slot}")))
+            })
+            .collect::<Vec<_>>()
     };
     wait_until(Duration::from_secs(10), || slots().len() == 2).await;
     let files = slots();
@@ -1110,7 +1115,8 @@ async fn a_replacement_on_a_cut_off_leader_is_503_in_time_and_still_clears_the_o
         cluster.signal(i, "-STOP");
     }
     let auth = KeyPair::generate(&mut rand::rng());
-    let body = build_register_body(&account, &auth, [71; 16], public(&KeyPair::generate(&mut rand::rng())), "dora", prekeys());
+    let body =
+        build_register_body(&account, &auth, [71; 16], public(&KeyPair::generate(&mut rand::rng())), "dora", prekeys());
     let register = format!("{url}{}", api::REGISTER);
     let client = reqwest::Client::new();
     let started = std::time::Instant::now();
@@ -1159,7 +1165,8 @@ async fn an_account_deleted_on_a_cut_off_leader_still_loses_its_rows() {
         cluster.signal(i, "-CONT");
     }
     assert_eq!(status, 503);
-    let replayed = definite(async || phone.signed(&url, reqwest::Method::DELETE, api::ACCOUNT, vec![]).await.status().as_u16());
+    let replayed =
+        definite(async || phone.signed(&url, reqwest::Method::DELETE, api::ACCOUNT, vec![]).await.status().as_u16());
     let replayed = replayed.await;
     assert!(matches!(replayed, 204 | 410), "{replayed}");
     wait_for("the account's envelopes and photos are gone", Duration::from_secs(30), || {
@@ -1192,7 +1199,8 @@ async fn a_cut_off_leader_answers_later_not_unknown() {
         auth: KeyPair::generate(&mut rand::rng()),
         last_time: AtomicU64::new(0),
     };
-    let unknown_device = stranger.signed(&url, reqwest::Method::GET, &api::inbox_path(0), vec![]).await.status().as_u16();
+    let unknown_device =
+        stranger.signed(&url, reqwest::Method::GET, &api::inbox_path(0), vec![]).await.status().as_u16();
     for &i in &followers {
         cluster.signal(i, "-CONT");
     }
@@ -1214,7 +1222,8 @@ async fn a_hub_back_from_a_split_never_stores_for_a_replaced_device() {
     wait_for("the account on every hub", Duration::from_secs(10), || {
         (0..3).all(|i| {
             let db = cluster.db(i, "app");
-            db.query_row("SELECT count(*) FROM account WHERE id=?1", [&first.user], |r| r.get::<_, i64>(0)).unwrap() == 1
+            db.query_row("SELECT count(*) FROM account WHERE id=?1", [&first.user], |r| r.get::<_, i64>(0)).unwrap()
+                == 1
         })
     })
     .await;
@@ -1229,10 +1238,12 @@ async fn a_hub_back_from_a_split_never_stores_for_a_replaced_device() {
     let new_leader = new_leader.unwrap();
     // A new phone with the account key: the first device is retired.
     let auth = KeyPair::generate(&mut rand::rng());
-    let body = build_register_body(&account, &auth, [77; 16], public(&KeyPair::generate(&mut rand::rng())), "hedy", prekeys());
+    let body =
+        build_register_body(&account, &auth, [77; 16], public(&KeyPair::generate(&mut rand::rng())), "hedy", prekeys());
     let register = format!("{}{}", cluster.urls[new_leader], api::REGISTER);
     let client = reqwest::Client::new();
-    let registered = definite(async || client.post(&register).body(body.clone()).send().await.unwrap().status().as_u16());
+    let registered =
+        definite(async || client.post(&register).body(body.clone()).send().await.unwrap().status().as_u16());
     assert_eq!(registered.await, 200);
     // The new leader goes quiet too, and the old one comes back: it has not heard of the new phone.
     cluster.signal(new_leader, "-STOP");
@@ -1257,7 +1268,8 @@ async fn a_registration_sent_again_into_the_last_place_answers_as_the_first_time
         Phone::register_account(&url, &account, "ivo", [n; 16], 0).await;
     }
     let auth = KeyPair::generate(&mut rand::rng());
-    let last = build_register_body(&account, &auth, [99; 16], public(&KeyPair::generate(&mut rand::rng())), "ivo", prekeys());
+    let last =
+        build_register_body(&account, &auth, [99; 16], public(&KeyPair::generate(&mut rand::rng())), "ivo", prekeys());
     let client = reqwest::Client::new();
     let mut answers = Vec::new();
     for _ in 0..2 {
@@ -1565,7 +1577,6 @@ async fn a_photo_deleted_while_a_holder_is_down_is_gone_everywhere_once_it_is_ba
     }
 }
 
-
 // ---- operator rules: a lost or restored node never comes back (oy14, "tooling forbids risky ops") ----
 
 /// A data dir an operator marked `restored-from-backup` does not start: exit 78 (not restarted), and the hub says to
@@ -1614,7 +1625,11 @@ async fn a_join_with_node_key_but_no_data_is_refused() {
     for entry in fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
         if path.file_name().is_some_and(|name| name != "node.key") {
-            if path.is_dir() { fs::remove_dir_all(&path).unwrap() } else { fs::remove_file(&path).unwrap() }
+            if path.is_dir() {
+                fs::remove_dir_all(&path).unwrap()
+            } else {
+                fs::remove_file(&path).unwrap()
+            }
         }
     }
     let token = cluster.command(leader, &["invite"]).trim().to_owned();
@@ -1622,7 +1637,6 @@ async fn a_join_with_node_key_but_no_data_is_refused() {
     assert_eq!(code, Some(78), "{said}");
     assert!(said.contains("node.key is there but the data it belongs to is gone"), "{said}");
 }
-
 
 /// `PUT /v1/storage` sent again after its first try was stored (its answer lost, or "later" with the outcome unknown
 /// and committed after all) finds its own write: `204`, not `409` with its own data. Another write at the old
@@ -1633,12 +1647,12 @@ async fn a_storage_write_sent_again_after_it_was_stored_is_done() {
     let url = cluster.urls[1].clone();
     let phone = Phone::register_with_prekeys(&url, "mona", [87; 16], 1).await;
     let write = |data: &[u8]| yoip::encode(&api::Storage { version: 0, data: data.to_vec().into() });
-    let put = async |body: Vec<u8>| phone.signed(&url, reqwest::Method::PUT, api::STORAGE, body).await.status().as_u16();
+    let put =
+        async |body: Vec<u8>| phone.signed(&url, reqwest::Method::PUT, api::STORAGE, body).await.status().as_u16();
     assert_eq!(put(write(b"first")).await, 204);
     assert_eq!(put(write(b"first")).await, 204, "the same write again: done");
     assert_eq!(put(write(b"other")).await, 409, "another write at the old version");
 }
-
 
 /// A hub that joined already and starts again with an invite Murmur refuses for good (spent, or another mesh's, as
 /// here): its data dir holds a member's state, so it starts as that member instead of exiting 78 for good.
@@ -1678,7 +1692,6 @@ async fn a_leave_that_cannot_finish_says_what_to_do_and_the_hub_keeps_running() 
     assert!(cluster.hubs[leaving].try_wait().unwrap().is_none(), "the hub keeps running");
 }
 
-
 /// RUST_LOG brings Murmur's and openraft's own lines (leader changes, elections) to stderr; without it the output
 /// stays as before (warnings only).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1698,11 +1711,11 @@ async fn rust_log_shows_murmur_and_openraft_lines_and_none_without_it() {
         tokio::time::sleep(Duration::from_secs(2)).await;
         said.push(fs::read_to_string(&log).unwrap());
     }
-    let traced = |text: &str| text.lines().any(|l| l.contains(" INFO ") && (l.contains("murmur") || l.contains("openraft")));
+    let traced =
+        |text: &str| text.lines().any(|l| l.contains(" INFO ") && (l.contains("murmur") || l.contains("openraft")));
     assert!(traced(&said[0]), "with RUST_LOG=info: {}", said[0]);
     assert!(!said[1].lines().any(|l| l.contains(" INFO ")), "without it: {}", said[1]);
 }
-
 
 /// `yo-hub remove NAME` resolves the name to the member id and generation, removes by both and names them. Repeating
 /// with them is safe (that admission is gone already, which is no error); the name is no member any more.
@@ -1713,7 +1726,8 @@ async fn operator_remove_names_the_member_id_and_a_repeat_by_id_is_safe() {
     let leader = cluster.leader().await;
     let gone = (leader + 1) % 3;
     let st = cluster.status(gone);
-    let (id, generation) = (st["member_id"].as_str().unwrap().to_owned(), st["generation"].as_str().unwrap().to_owned());
+    let (id, generation) =
+        (st["member_id"].as_str().unwrap().to_owned(), st["generation"].as_str().unwrap().to_owned());
     cluster.kill(gone);
     let name = format!("hub-{gone}");
     let mut removed = cluster.try_command(leader, &["remove", &name]);
@@ -1724,7 +1738,11 @@ async fn operator_remove_names_the_member_id_and_a_repeat_by_id_is_safe() {
         tokio::time::sleep(Duration::from_millis(500)).await;
         removed = cluster.try_command(leader, &["remove", &name]);
     }
-    assert_eq!(removed.1.trim(), format!("ok: removed {name} (member id {id}, generation {generation})"), "{removed:?}");
+    assert_eq!(
+        removed.1.trim(),
+        format!("ok: removed {name} (member id {id}, generation {generation})"),
+        "{removed:?}"
+    );
     let again = cluster.try_command(leader, &["remove", "--id", &id, "--generation", &generation]);
     assert!(again.0 == Some(0) && again.1.contains("is no member any more"), "{again:?}");
     let by_name = cluster.try_command(leader, &["remove", &name]);
@@ -1740,10 +1758,12 @@ async fn status_names_the_member_id_and_the_handover_left() {
     assert!(st["member_id"].as_str().is_some_and(|id| id.parse::<u64>().is_ok()), "{st}");
     assert!(st["generation"].as_str().is_some_and(|g| g.parse::<u64>().is_ok()), "{st}");
     assert!(st["members"].as_array().unwrap().iter().all(|m| m["generation"].is_string()), "{st}");
-    assert_eq!((st["leaving"].clone(), st["handover_pending"].clone()), (serde_json::json!(false), serde_json::Value::Null));
+    assert_eq!(
+        (st["leaving"].clone(), st["handover_pending"].clone()),
+        (serde_json::json!(false), serde_json::Value::Null)
+    );
     assert!(st["members"].as_array().unwrap().iter().all(|m| m["member_id"].is_string()), "{st}");
 }
-
 
 /// `yo-hub status --json` says whether the mesh is safe to update (Murmur's upgrade blockers): not right after two
 /// nodes joined, naming why. It reports sync from Murmur's own progress (applied, the leader's commit, how far behind,
@@ -1781,8 +1801,5 @@ async fn a_failed_read_barrier_is_503_and_status_names_its_reason() {
     assert_eq!(delivery, 503);
     let reason = st["read_barrier_failed"]["reason"].as_str().unwrap_or_default().to_owned();
     assert!(!reason.is_empty() && st["read_barrier_failed"]["ago_ms"].is_u64(), "{st}");
-    assert!(
-        ["leader", "majority", "read point", "applying"].iter().any(|w| reason.contains(w)),
-        "{reason}"
-    );
+    assert!(["leader", "majority", "read point", "applying"].iter().any(|w| reason.contains(w)), "{reason}");
 }

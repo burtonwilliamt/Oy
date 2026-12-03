@@ -478,14 +478,13 @@ pub(crate) async fn get_blob(
             return Err(refuse(StatusCode::NOT_FOUND));
         }
         let preferred = store.handle.members().into_iter().find(|m| m.name == meta.hash_node).map(|m| m.id);
-        let file = store
-            .handle
-            .open_stray_file_from("message_blob", &key, preferred)
-            .await
-            .map_err(|error| match error.kind() {
-                io::ErrorKind::NotFound => refuse(StatusCode::NOT_FOUND),
-                io::ErrorKind::ConnectionRefused => refuse(StatusCode::SERVICE_UNAVAILABLE),
-                _ => Refusal::from(crate::murmur::sql_err(error)),
+        let file =
+            store.handle.open_stray_file_from("message_blob", &key, preferred).await.map_err(|error| {
+                match error.kind() {
+                    io::ErrorKind::NotFound => refuse(StatusCode::NOT_FOUND),
+                    io::ErrorKind::ConnectionRefused => refuse(StatusCode::SERVICE_UNAVAILABLE),
+                    _ => Refusal::from(crate::murmur::sql_err(error)),
+                }
             })?;
         let counter = hub.clone();
         let taken = Taken::new(move |complete| {
@@ -592,7 +591,10 @@ impl crate::murmur::Store {
         let most = meta.recipients.max(1) as usize;
         let hints = [meta.from_node.as_str(), meta.hash_node.as_str(), self.node_id()];
         let ask = async |hints: &[&str]| {
-            self.handle.query_stray("blob_done", "blob_id=?", &args, "id", most, hints).await.map_err(crate::murmur::sql_err)
+            self.handle
+                .query_stray("blob_done", "blob_id=?", &args, "id", most, hints)
+                .await
+                .map_err(crate::murmur::sql_err)
         };
         let mut page = ask(&hints).await?;
         if !page.complete {
@@ -704,8 +706,8 @@ impl crate::murmur::Store {
     pub(crate) fn prune_files(&self, cutoff: u64) -> rusqlite::Result<()> {
         let db = self.read()?;
         for table in ["message_blob", "blob_done"] {
-            let mut expired =
-                db.prepare(&format!("SELECT id FROM stray.{table} WHERE created_at<? AND id>? ORDER BY id LIMIT 1024"))?;
+            let mut expired = db
+                .prepare(&format!("SELECT id FROM stray.{table} WHERE created_at<? AND id>? ORDER BY id LIMIT 1024"))?;
             let (mut after, mut held) = (String::new(), 0usize);
             loop {
                 let ids = expired

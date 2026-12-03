@@ -382,12 +382,7 @@ async fn shutdown_signal() {
 /// What `yo-hub --version` prints: the hub's version, and the git revisions of yo and of the Murmur it was built with
 /// (build.rs; "-dirty" for a tree with changes).
 fn version() -> String {
-    format!(
-        "yo-hub {} (yo {}) murmur {}",
-        env!("CARGO_PKG_VERSION"),
-        env!("YO_HUB_REV"),
-        env!("YO_MURMUR_REV")
-    )
+    format!("yo-hub {} (yo {}) murmur {}", env!("CARGO_PKG_VERSION"), env!("YO_HUB_REV"), env!("YO_MURMUR_REV"))
 }
 
 /// Murmur's and openraft's own log lines (leader changes, elections) to stderr, as `RUST_LOG` asks (default `warn`:
@@ -399,11 +394,8 @@ fn tracing() {
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()));
-    let installed = if var("YO_LOG_TIME").as_deref() == Some("0") {
-        fmt.without_time().try_init()
-    } else {
-        fmt.try_init()
-    };
+    let installed =
+        if var("YO_LOG_TIME").as_deref() == Some("0") { fmt.without_time().try_init() } else { fmt.try_init() };
     if let Err(error) = installed {
         eprintln!("yo-hub: no log subscriber: {error}");
     }
@@ -438,7 +430,8 @@ async fn main() {
     if let Some((command, args)) =
         args.split_first().filter(|(cmd, _)| matches!(cmd.as_str(), "invite" | "leave" | "remove" | "status"))
     {
-        const USAGE: &str = "usage: yo-hub {invite|leave|remove NODE|remove --id ID --generation G|status --json} [--config DIR]";
+        const USAGE: &str =
+            "usage: yo-hub {invite|leave|remove NODE|remove --id ID --generation G|status --json} [--config DIR]";
         // The command as the running hub takes it, and what is left for `--config`.
         let (sent, args): (Vec<&str>, Option<&[String]>) = match (command.as_str(), args) {
             ("status", [flag, rest @ ..]) if flag == "--json" => (vec!["status"], Some(rest)),
@@ -456,8 +449,7 @@ async fn main() {
             _ => return or_exit(Err(USAGE.into())),
         };
         let path = or_exit(
-            node_config_path(hub_config_path(config_arg).as_deref())
-                .ok_or_else(|| "missing Murmur config".to_owned()),
+            node_config_path(hub_config_path(config_arg).as_deref()).ok_or_else(|| "missing Murmur config".to_owned()),
         );
         let reply = or_exit(yo_hub::ops::request(&sent, &path).await.map_err(|e| e.to_string()));
         println!("{reply}");

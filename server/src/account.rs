@@ -104,7 +104,11 @@ pub(crate) async fn post_register(
         Some(att) if hub.config.attest => {
             let by = (account_key, device.device_id);
             taken = crate::attest::named_challenge(&headers).and_then(|c| {
-                hub.challenges.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take_open(&c, hub.clock_ms(), by)
+                hub.challenges.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take_open(
+                    &c,
+                    hub.clock_ms(),
+                    by,
+                )
             });
             crate::attest::check(&hub, att, taken.map(|(c, _)| c), hub.clock_ms())?
         }
