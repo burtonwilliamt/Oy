@@ -1,6 +1,6 @@
 use super::*;
 
-impl Client {
+impl<C: AppContent> Client<C> {
     /// Silent probe requests for an echo service; never app events or synced content.
     pub fn take_probe_requests(&mut self) -> Vec<(String, [u8; 32])> {
         std::mem::take(&mut self.probe_requests)
@@ -8,12 +8,12 @@ impl Client {
 
     /// Echoes a probe token without app events. Accepts protocol replies so subsequent probes can use sealed delivery
     /// in both directions.
-    pub fn echo_probe(&mut self, user: &str, token: [u8; 32]) -> Result<Vec<Event>> {
+    pub fn echo_probe(&mut self, user: &str, token: [u8; 32]) -> Result<Vec<Event<C>>> {
         let result = self
             .atomic(|c| {
                 c.accept_writing(user);
                 c.queue_key(user)?;
-                c.send_message(user, Content::ProbeReply(token))?;
+                c.send_message(user, C::from_control(oyip::seal::control::Control::ProbeReply(token)))?;
                 c.encrypt_waiting(user);
                 c.persist()
             })
@@ -38,7 +38,7 @@ impl Client {
         self.atomic(|c| {
             c.queue_key(&user)?;
             c.state.contacts.get_mut(&user).expect("service").probe_pending = Some(ticket);
-            c.send_message(&user, Content::Probe(ticket))?;
+            c.send_message(&user, C::from_control(oyip::seal::control::Control::Probe(ticket)))?;
             c.encrypt_waiting(&user);
             c.persist()
         })?;
@@ -55,8 +55,8 @@ impl Client {
             item.user != user
                 || !decode::<Plain>(&item.plain)
                     .ok()
-                    .and_then(|plain| Message::decode(plain.content.as_slice()).ok())
-                    .is_some_and(|message| message.content == Content::Probe(ticket))
+                    .and_then(|plain| Message::<C>::decode(plain.content.as_slice()).ok())
+                    .is_some_and(|message| message.content.control() == Some(oyip::seal::control::Control::Probe(ticket)))
         });
         self.persist()?;
         delivered?;

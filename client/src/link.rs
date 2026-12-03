@@ -2,11 +2,12 @@
 //! and waits (`wait`); the old device reads it (`offer`), and only after the owner's tap (the app's) seals the account
 //! to it (`Client::link_approve`). The new device then registers with the bundle's account secret as an added device
 //! (`Client::register_username` with it, `legacy_storage_key` from `Linked::legacy_storage_key`) and loads the storage.
+use crate::AppContent;
 use crate::error::{Error, Result};
 use crate::{Client, Transport};
 use hpke::{Deserializable, OpModeR, OpModeS, Serializable};
-use yoip::net::api::{self, status};
-use yoip::{b64, decode, encode, unb64};
+use oyip::net::api::{self, status};
+use oyip::{b64, decode, encode, unb64};
 
 type Kem = hpke::kem::X25519HkdfSha256;
 type Kdf = hpke::kdf::HkdfSha256;
@@ -105,7 +106,7 @@ pub fn open(request: &Request, sealed: &[u8]) -> Result<Linked> {
     .map_err(|_| bad())?;
     let bundle: api::LinkBundle = decode(&plain)?;
     let username = String::from_utf8(bundle.username.as_slice().to_vec()).map_err(|_| bad())?;
-    let derived = yoip::protocol::storage::key(&bundle.account_secret);
+    let derived = oyip::seal::storage::key(&bundle.account_secret);
     let legacy_storage_key = (bundle.storage_key != derived).then_some(bundle.storage_key);
     Ok(Linked { username, account_secret: bundle.account_secret, legacy_storage_key })
 }
@@ -119,13 +120,13 @@ pub fn seal(offer: &Offer, bundle: &api::LinkBundle) -> Result<Vec<u8>> {
     Ok([enc.to_bytes().as_slice(), &ciphertext].concat())
 }
 
-impl Client {
+impl<C: AppContent> Client<C> {
     /// The owner confirmed (spec 2.5: never without that tap): seals this account (username, account secret, storage
     /// key) to the new device and leaves it at the link. `Refused(404)`: the link is over; `Refused(409)`: answered.
     pub fn link_approve(&mut self, offer: &Offer) -> Result<()> {
         let username = self.state.username.clone().ok_or(Error::Protocol("no username"))?;
         let storage_key =
-            self.state.legacy_storage_key.unwrap_or_else(|| yoip::protocol::storage::key(&self.state.account_secret));
+            self.state.legacy_storage_key.unwrap_or_else(|| oyip::seal::storage::key(&self.state.account_secret));
         let bundle = api::LinkBundle {
             username: username.into_bytes().into(),
             account_secret: self.state.account_secret,
@@ -140,6 +141,19 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    type C = crate::demo::Demo;
+    #[allow(dead_code)]
+    type Client<X = C> = crate::Client<X>;
+    #[allow(dead_code)]
+    type State<X = C> = crate::state::State<X>;
+    #[allow(dead_code)]
+    type Event<X = C> = crate::Event<X>;
+    #[allow(dead_code)]
+    type Message<X = C> = crate::Message<X>;
+    #[allow(unused_imports)]
+    use crate::demo::Demo;
+    #[allow(unused_imports)]
+    use oyip::seal::control::Control;
 
     #[test]
     fn a_bundle_opens_only_with_its_key_and_link_id() {

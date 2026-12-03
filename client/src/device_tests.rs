@@ -1,6 +1,19 @@
 //! Exercise the real session stores and payloads without a network or device.
 use super::*;
-use yoip::protocol::content::{Read, SyncMessage};
+type C = crate::demo::Demo;
+#[allow(dead_code)]
+type Client<X = C> = crate::Client<X>;
+#[allow(dead_code)]
+type State<X = C> = crate::state::State<X>;
+#[allow(dead_code)]
+type Event<X = C> = crate::Event<X>;
+#[allow(dead_code)]
+type Message<X = C> = crate::Message<X>;
+#[allow(unused_imports)]
+use crate::demo::Demo;
+#[allow(unused_imports)]
+use oyip::seal::control::Control;
+use oyip::seal::control::{Read, SyncMessage};
 
 struct NoNetwork;
 impl Transport for NoNetwork {
@@ -10,7 +23,7 @@ impl Transport for NoNetwork {
 }
 
 fn phone(account: u8, number: u8) -> Client {
-    let mut state = State::default();
+    let mut state = State::<C>::default();
     state.user_id = hex(&[account; 16]);
     state.account_secret = [account; 32];
     state.device_key = [number; 32];
@@ -18,7 +31,7 @@ fn phone(account: u8, number: u8) -> Client {
     state.registration_id = 100;
     state.requests_open = true;
     let records = Records::new(&Default::default(), &state.account_secret, 100).unwrap();
-    Client::with(Arc::new(NoNetwork), records, state)
+    Client::<C>::with(Arc::new(NoNetwork), records, state)
 }
 
 fn rostered(c: &Client) -> api::Device {
@@ -36,7 +49,7 @@ fn bundle(c: &mut Client) -> api::Bundle {
     }
 }
 
-fn plaintext(to: Option<UserId>, content: Content) -> Vec<u8> {
+fn plaintext(to: Option<UserId>, content: C) -> Vec<u8> {
     encode(&Plain { to, content: Message { sent_at_ms: 100, group: None, content }.encode().unwrap().into() })
 }
 
@@ -54,7 +67,7 @@ fn a_stranger_only_has_a_chat_after_a_visible_yo() {
     let mut client = phone(1, 1);
     let user = hex(&[2; 16]);
     client.state.contacts.insert(user.clone(), Contact::default());
-    let yo = Message { sent_at_ms: 1, group: None, content: Content::Yo };
+    let yo = Message { sent_at_ms: 1, group: None, content: Demo::Ping };
     client.state.requests_open = false;
     client.received(&user, &[3; 32], b"first", yo.clone()).unwrap();
     assert!(!client.has_direct_chat(&user));
@@ -78,7 +91,7 @@ fn sixteen_devices_get_a_payload_each_and_every_device_can_answer() {
     let roster: Vec<_> = peers.iter().map(rostered).collect();
     sender.take_devices(&user, key, &roster, Some("Peer".into())).unwrap();
     sender.take_bundles(&user, key, &peers.iter_mut().map(bundle).collect::<Vec<_>>()).unwrap();
-    let yo = plaintext(None, Content::Yo);
+    let yo = plaintext(None, Demo::Ping);
     let (first, _) = sender.encrypt_for(&user, &yo, false, &[]).unwrap();
     assert_eq!(first.len(), 16);
     for p in &first {
@@ -118,15 +131,15 @@ fn sixteen_devices_get_a_payload_each_and_every_device_can_answer() {
         .map(|p| {
             let envelope = sealed::seal(&cert, &own, &signal::identity_of(&key).unwrap(), &p.payload, false).unwrap();
             // A Yo per device: a small envelope each (a first message carries the PQXDH prekey material).
-            assert!(envelope.len() <= yoip::protocol::envelope::BUCKETS[1]);
+            assert!(envelope.len() <= oyip::seal::envelope::BUCKETS[1]);
             api::CopyFor { device: p.device, envelope: envelope.into() }
         })
         .collect();
-    assert!(encode(&api::Copies { copies }).len() <= yoip::net::limits::MAX_DELIVERY_BODY);
+    assert!(encode(&api::Copies { copies }).len() <= oyip::net::limits::MAX_DELIVERY_BODY);
 
-    let (misdirected, _) = sender.encrypt_for(&user, &plaintext(Some([5; 16]), Content::Yo), false, &[]).unwrap();
+    let (misdirected, _) = sender.encrypt_for(&user, &plaintext(Some([5; 16]), Demo::Ping), false, &[]).unwrap();
     assert_eq!(receive(&mut peers[0], &misdirected[0].payload), Err(Error::Protocol("a copy for another")));
-    let seen = Content::Sync(SyncMessage::Read(vec![Read { user: Some([7; 16]), group: None, through_sent_at: 90 }]));
+    let seen = Demo::Control(Control::Sync(SyncMessage::Read(vec![Read { user: Some([7; 16]), group: None, through_sent_at: 90 }])));
     let (contact_seen, _) = sender.encrypt_for(&user, &plaintext(None, seen), false, &[]).unwrap();
     receive(&mut peers[0], &contact_seen[0].payload).unwrap();
     assert!(peers[0].state.seen_through.is_empty());
@@ -168,10 +181,10 @@ fn siblings_take_reads_and_skip_sent_copies_without_an_event_or_response() {
     a.take_bundles(&user, b.my_account_key(), &[bundle(&mut b)]).unwrap();
     let direct = [3; 16];
     let group = [4; 32];
-    let mut messages = vec![plaintext(Some(direct), Content::Yo)];
+    let mut messages = vec![plaintext(Some(direct), Demo::Ping)];
     for at in [18, 8] {
         let read = Read { user: None, group: Some(group), through_sent_at: at };
-        messages.push(plaintext(None, Content::Sync(SyncMessage::Read(vec![read]))));
+        messages.push(plaintext(None, Demo::Control(Control::Sync(SyncMessage::Read(vec![read])))));
     }
     for plain in messages {
         let (payloads, _) = a.encrypt_for(&user, &plain, false, &[]).unwrap();
@@ -204,21 +217,21 @@ fn a_sent_message_is_a_transcript_on_the_sibling() {
         phone.take_devices(&peer, [6; 32], &[api::Device { key: [7; 32], id: 1 }], None).unwrap();
     }
     assert!(!b.state.contacts[&peer].accepted);
-    a.queue(std::slice::from_ref(&peer), None, Content::Yo).unwrap();
+    a.queue(std::slice::from_ref(&peer), None, Demo::Ping).unwrap();
     let copy = a.state.outbox.iter().find(|o| o.user == user).expect("a transcript").clone();
     assert_eq!(copy.audience, [b.state.device_key]);
     let plain: Plain = decode(&copy.plain).unwrap();
     assert_eq!(plain.to, Some([5; 16]));
-    let sent_at_ms = Message::decode(plain.content.as_slice()).unwrap().sent_at_ms;
+    let sent_at_ms = Message::<C>::decode(plain.content.as_slice()).unwrap().sent_at_ms;
     let (payloads, _) = a.encrypt_for(&user, &copy.plain, false, &[]).unwrap();
     receive(&mut b, for_device(&payloads, 2)).unwrap();
-    assert_eq!(b.state.events, [Event::Sent { user: peer.clone(), sent_at_ms, content: Content::Yo }]);
+    assert_eq!(b.state.events, [Event::Sent { user: peer.clone(), sent_at_ms, content: Demo::Ping }]);
     assert!(b.state.contacts[&peer].accepted && b.state.contacts[&peer].chat);
     assert!(b.state.outbox.is_empty(), "nothing goes back for it");
 
     // Someone b does not know: nothing made of it.
     let stranger = [8; 16];
-    let (payloads, _) = a.encrypt_for(&user, &plaintext(Some(stranger), Content::Yo), false, &[]).unwrap();
+    let (payloads, _) = a.encrypt_for(&user, &plaintext(Some(stranger), Demo::Ping), false, &[]).unwrap();
     b.state.events.clear();
     receive(&mut b, for_device(&payloads, 2)).unwrap();
     assert!(b.state.events.is_empty() && !b.state.contacts.contains_key(&hex(&stranger)));
@@ -226,7 +239,7 @@ fn a_sent_message_is_a_transcript_on_the_sibling() {
     // A sibling the roster dropped before gets none.
     a.state.outbox.clear();
     a.state.siblings_retired = vec![b.state.device_key];
-    a.queue(std::slice::from_ref(&peer), None, Content::Yo).unwrap();
+    a.queue(std::slice::from_ref(&peer), None, Demo::Ping).unwrap();
     assert!(a.state.outbox.iter().all(|o| o.user != user));
 }
 
@@ -252,7 +265,7 @@ fn a_later_sibling_is_announced_and_served_a_dropped_one_never() {
     assert!(b.state.siblings_retired.is_empty() && b.state.events.is_empty());
     b.take_bundles(&user, a.my_account_key(), &[bundle(&mut a)]).unwrap();
     let (payloads, _) =
-        b.encrypt_for(&user, &plaintext(None, Content::Sync(SyncMessage::StorageChanged)), false, &[]).unwrap();
+        b.encrypt_for(&user, &plaintext(None, Demo::Control(Control::Sync(SyncMessage::StorageChanged))), false, &[]).unwrap();
     receive(&mut a, for_device(&payloads, 1)).unwrap();
     assert!(!a.state.storage_fetched, "the storage is read after the batch, not in it");
 
@@ -328,7 +341,7 @@ fn lookup_and_signed_conflict_keep_usable_sessions_and_reencrypt() {
     c.transport = hub.clone();
     c.set_hub_keys(vec![identity::account_key(&signer())]);
     c.start_chat(&Handle::user(&[2; 16])).unwrap();
-    c.enqueue(&user, plaintext(None, Content::Yo));
+    c.enqueue(&user, plaintext(None, Demo::Ping));
     let deliveries = c.deliveries().unwrap();
     let item = &deliveries.items[0];
     let devices = vec![rostered(&q), rostered(&r)];
@@ -351,7 +364,7 @@ fn lookup_and_signed_conflict_keep_usable_sessions_and_reencrypt() {
         .iter()
         .map(|copy| {
             let payload =
-                yoip::protocol::envelope::unpad(copy.envelope.as_slice(), &yoip::protocol::envelope::BUCKETS).unwrap();
+                oyip::seal::envelope::unpad(copy.envelope.as_slice(), &oyip::seal::envelope::BUCKETS).unwrap();
             decode::<Payload>(payload).unwrap().copies[0].device_key
         })
         .collect();
@@ -383,8 +396,8 @@ fn sibling_storage_changed_is_read_after_the_batch_and_merges_dirty_fields() {
     let remote = storage::Storage { version: 3, icon: (Some("Original".into()), 19).into(), ..Default::default() };
     let data = storage::seal(&b.account_secret(), &[1; 16], &remote).unwrap().into();
     b.transport = Arc::new(StorageRead(encode(&api::Storage { version: 3, data })));
-    let plain: Plain = decode(&plaintext(None, Content::Sync(SyncMessage::StorageChanged))).unwrap();
-    let message = Message::decode(plain.content.as_slice()).unwrap();
+    let plain: Plain = decode(&plaintext(None, Demo::Control(Control::Sync(SyncMessage::StorageChanged)))).unwrap();
+    let message = Message::<C>::decode(plain.content.as_slice()).unwrap();
     b.receive_sibling(plain, message).unwrap();
     assert!(!b.state.storage_fetched && b.after_due);
     b.read_storage().unwrap();
@@ -401,7 +414,7 @@ fn an_envelope_too_large_is_dropped() {
     let peer = phone(2, 2);
     let user = peer.user_id();
     sender.take_devices(user, peer.my_account_key(), &[rostered(&peer)], None).unwrap();
-    sender.enqueue(user, plaintext(None, Content::Yo));
+    sender.enqueue(user, plaintext(None, Demo::Ping));
     let item = sender.state.outbox.back_mut().unwrap();
     item.payloads = vec![state::DevicePayload { device: 2, payload: vec![5; 65536] }];
     item.made_for = vec![peer.state.device_key];
@@ -437,7 +450,7 @@ fn photo_can_be_reencrypted_for_a_replacement_device() {
     sender.take_bundles(&user, key, &[bundle(&mut old)]).unwrap();
     let (photo, _) = media::seal(b"photo", 1, 1).unwrap();
     let _ = sender.upload(&photo, 1).unwrap();
-    let plain = plaintext(None, Content::Photo(photo.clone()));
+    let plain = plaintext(None, Demo::Media(photo.clone()));
     let _ = sender.encrypt_for(&user, &plain, false, &[]).unwrap();
 
     // Recipient replaces its phone before the delivery is accepted (409 Devices).
@@ -452,7 +465,7 @@ fn photo_can_be_reencrypted_for_a_replacement_device() {
         .state
         .events
         .iter()
-        .any(|event| matches!(event, Event::Message { content: Content::Photo(media), .. } if media == &photo)));
+        .any(|event| matches!(event, Event::Message { content: Demo::Media(media), .. } if media == &photo)));
 }
 
 #[test]
@@ -465,8 +478,8 @@ fn outbox_drops_a_photo_with_no_remaining_sibling() {
 
     let (photo, _) = media::seal(b"photo", 1, 1).unwrap();
     let own = sender.user_id().to_owned();
-    sender.enqueue(&own, plaintext(None, Content::Photo(photo)));
-    sender.enqueue(&user, plaintext(None, Content::Yo));
+    sender.enqueue(&own, plaintext(None, Demo::Media(photo)));
+    sender.enqueue(&user, plaintext(None, Demo::Ping));
     assert_eq!(sender.deliveries().unwrap().items.len(), 1);
     assert_eq!(sender.state.outbox.len(), 1);
     assert_eq!(sender.state.outbox[0].user, user);

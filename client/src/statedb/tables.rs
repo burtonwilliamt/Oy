@@ -1,5 +1,6 @@
 //! The state as rows of one table: its JSON split so that a write touches only what changed (a contact, an outbox
 //! item, a session), every value sealed under the state key.
+use crate::AppContent;
 use crate::{error::Error, signal::Entries, state::State};
 use rusqlite::{params, Connection};
 use serde_json::{Map, Value};
@@ -116,7 +117,7 @@ fn signal_rows(rows: &mut Rows, records: &Entries) {
     }
 }
 
-fn encode(state: &State, records: &Entries) -> Rows {
+fn encode<C: AppContent>(state: &State<C>, records: &Entries) -> Rows {
     let mut rows = Rows::new();
     let Value::Object(mut root) = serde_json::to_value(state).expect("state encodes") else {
         unreachable!("the state serializes as an object")
@@ -201,10 +202,10 @@ thread_local! {
 
 /// Writes the rows that changed, and returns the rows as now written. `baseline`: the rows as the database has them
 /// (the snapshot last read or written), so they need not be read back to compare.
-pub(super) fn write(
+pub(super) fn write<C: AppContent>(
     db: &Connection,
     key: &[u8; 32],
-    state: &State,
+    state: &State<C>,
     records: &Entries,
     baseline: Option<&Rows>,
 ) -> crate::Result<Rows> {
@@ -252,7 +253,7 @@ pub(super) fn write(
 }
 
 /// The state and libsignal's records, with the rows they came from.
-pub(super) fn read(db: &Connection, key: &[u8; 32]) -> crate::Result<(State, Entries, Rows)> {
+pub(super) fn read<C: AppContent>(db: &Connection, key: &[u8; 32]) -> crate::Result<(State<C>, Entries, Rows)> {
     let rows = load(db, key)?;
     let (_, root) = under(&rows, ROOT, "").next().ok_or(Error::State)?;
     let mut root: Object = parse(root)?;
@@ -270,6 +271,19 @@ pub(super) fn clear(db: &Connection) -> rusqlite::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    type C = crate::demo::Demo;
+    #[allow(dead_code)]
+    type Client<X = C> = crate::Client<X>;
+    #[allow(dead_code)]
+    type State<X = C> = crate::state::State<X>;
+    #[allow(dead_code)]
+    type Event<X = C> = crate::Event<X>;
+    #[allow(dead_code)]
+    type Message<X = C> = crate::Message<X>;
+    #[allow(unused_imports)]
+    use crate::demo::Demo;
+    #[allow(unused_imports)]
+    use oyip::seal::control::Control;
     use crate::state::{Contact, Outgoing, Slot};
     use serde_json::json;
 
@@ -279,7 +293,7 @@ mod tests {
         db.execute_batch(include_str!("schema.sql")).unwrap();
         let user = crate::state::hex(&[2; 16]);
         let slot = Slot { key: [3; 32], slot: 7 };
-        let mut state = State::default();
+        let mut state = State::<C>::default();
         state
             .contacts
             .insert(user.clone(), Contact { devices: vec![slot], chat: true, accepted: true, ..Default::default() });
@@ -316,7 +330,7 @@ mod tests {
             let sealed = super::super::cipher::seal(&key, aad(kind, owner, entry), value).unwrap();
             db.execute("INSERT INTO rows VALUES (?1, ?2, ?3, ?4)", params![kind, owner, entry, sealed]).unwrap();
         }
-        let (loaded, sessions, _) = read(&db, &key).unwrap();
+        let (loaded, sessions, _) = read::<C>(&db, &key).unwrap();
         assert_eq!(loaded.contacts[&user], state.contacts[&user]);
         assert_eq!(loaded.outbox[0], queued);
         assert_eq!(sessions, records);
@@ -332,7 +346,7 @@ mod tests {
     }
 
     fn full() -> State {
-        let mut state = State::default();
+        let mut state = State::<C>::default();
         state.seen = (0..crate::SEEN as u32).map(|i| crate::sha256(&i.to_be_bytes())).collect();
         state.received = state.seen.iter().rev().copied().collect();
         state
@@ -361,7 +375,7 @@ mod tests {
         for (field, list) in [("seen", &state.seen), ("received", &state.received)] {
             rows.remove(&(whole(field), String::new(), String::new()));
             for (index, hash) in list.iter().enumerate() {
-                put(&mut rows, field, "", &ordinal(index), json(&Value::String(yoip::b64(hash))));
+                put(&mut rows, field, "", &ordinal(index), json(&Value::String(oyip::b64(hash))));
             }
         }
         for ((kind, owner, entry), value) in &rows {
@@ -372,14 +386,14 @@ mod tests {
             )
             .unwrap();
         }
-        let (read_back, _, baseline) = read(&db, &KEY).unwrap();
+        let (read_back, _, baseline) = read::<C>(&db, &KEY).unwrap();
         assert_eq!((&read_back.seen, &read_back.received), (&state.seen, &state.received));
         write(&db, &KEY, &read_back, &Entries::new(), Some(&baseline)).unwrap();
         let count = |kind: &str| -> i64 {
             db.query_row("SELECT count(*) FROM rows WHERE kind = ?1", [kind], |row| row.get(0)).unwrap()
         };
         assert_eq!((count("seen"), count("received"), count("seen.all"), count("received.all")), (0, 0, 1, 1));
-        let (again, _, _) = read(&db, &KEY).unwrap();
+        let (again, _, _) = read::<C>(&db, &KEY).unwrap();
         assert_eq!((&again.seen, &again.received), (&state.seen, &state.received));
     }
 }

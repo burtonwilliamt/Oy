@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["protocol", "server"]
+members = ["protocol", "client", "server"]
 
 [workspace.package]
 edition = "2021"
@@ -38,6 +38,9 @@ zkgroup = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.7" }
 libsignal-core = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.7" }
 # Its account entropy pool, the recovery key, and the backup key derived from it (spec 2.4).
 libsignal-account-keys = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.7" }
+async-trait = "=0.1.92"
+# The client core for Swift and Kotlin (oy-client, feature ffi).
+uniffi = "=0.33.0"
 # Pinned to 0.9: libsignal (v0.108.5) takes rand 0.9 RNGs; rand 0.10's rng() does not fit its CryptoRng bound.
 rand = "=0.9.5"
 # Murmur (MIT): the mesh the hub's synced tables live in. A reviewed commit here, the same in Cargo.lock; a newer

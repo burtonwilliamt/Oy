@@ -2,7 +2,7 @@
 //! without holding it, so receiving goes on meanwhile. The same for every app and the CLI.
 
 use crate::media::Media;
-use crate::{Client, Content, Error, Event, Sent};
+use crate::{AppContent, Client, Error, Event, Sent};
 
 /// What `group:` and a group's id name; anything else is a user id or a name.
 pub const GROUP_PREFIX: &str = "group:";
@@ -27,7 +27,8 @@ impl Target {
 /// A client behind a lock: `step` runs one step on it, the lock held for that step only.
 pub trait Locked {
     type Error: From<Error>;
-    fn step<T>(&self, step: impl FnOnce(&mut Client) -> T) -> Result<T, Self::Error>;
+    type Content: AppContent;
+    fn step<T>(&self, step: impl FnOnce(&mut Client<Self::Content>) -> T) -> Result<T, Self::Error>;
 
     /// Deliveries whose answers no step took (the lock refused): their users may go again, else nothing more to them
     /// would leave in this process. Without the lock: what is on its way is the process's own, not the state's.
@@ -37,7 +38,7 @@ pub trait Locked {
 /// The user a name is: a user id as it is, a pinned contact's name locally (spec 3.1), any other name asked without
 /// the client (no prekey spent).
 pub fn user_for<L: Locked>(locked: &L, to: &str) -> Result<String, L::Error> {
-    if Client::is_user_id(to) {
+    if Client::<L::Content>::is_user_id(to) {
         return Ok(to.to_owned());
     }
     if let Some(user) = locked.step(|c| c.pinned_contact(to))? {
@@ -50,7 +51,7 @@ pub fn user_for<L: Locked>(locked: &L, to: &str) -> Result<String, L::Error> {
 }
 
 /// Posts deliveries, and what may go after them, without the client, until done.
-pub fn deliver<L: Locked>(locked: &L, mut deliveries: crate::Deliveries) -> Result<Vec<Event>, L::Error> {
+pub fn deliver<L: Locked>(locked: &L, mut deliveries: crate::Deliveries) -> Result<Vec<Event<L::Content>>, L::Error> {
     loop {
         let answers = deliveries.send();
         match locked.step(|c| c.send_end(&deliveries, answers)) {
@@ -66,7 +67,7 @@ pub fn deliver<L: Locked>(locked: &L, mut deliveries: crate::Deliveries) -> Resu
 }
 
 /// A Yo, with a photo or video or not. Where sessions are in place its way to the hub does not hold the client.
-pub fn send<L: Locked>(locked: &L, target: &Target, content: Content) -> Result<Vec<Event>, L::Error> {
+pub fn send<L: Locked>(locked: &L, target: &Target, content: L::Content) -> Result<Vec<Event<L::Content>>, L::Error> {
     match target {
         Target::User(to) => {
             let pinned = locked.step(|c| c.pinned_contact(to))?;
@@ -85,7 +86,7 @@ pub fn send<L: Locked>(locked: &L, target: &Target, content: Content) -> Result<
 }
 
 /// A Yo to a user id, its way to the hub without the client where sessions are in place.
-fn send_to<L: Locked>(locked: &L, to: &str, content: Content) -> Result<Vec<Event>, L::Error> {
+fn send_to<L: Locked>(locked: &L, to: &str, content: L::Content) -> Result<Vec<Event<L::Content>>, L::Error> {
     match locked.step(|c| c.send_begin(to, content.clone()))? {
         Some(deliveries) => deliver(locked, deliveries),
         None => Ok(locked.step(|c| c.send(to, content))??),
@@ -99,7 +100,7 @@ pub fn upload<L: Locked>(
     target: &Target,
     media: &Media,
     ciphertext: &[u8],
-) -> Result<Vec<Event>, L::Error> {
+) -> Result<Vec<Event<L::Content>>, L::Error> {
     let (fetches, received) = locked.step(|c| match target {
         Target::User(to) => match c.media_fetches(to) {
             Some(fetches) => Ok((fetches, Vec::new())),
@@ -119,6 +120,19 @@ pub fn upload<L: Locked>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    type C = crate::demo::Demo;
+    #[allow(dead_code)]
+    type Client<X = C> = crate::Client<X>;
+    #[allow(dead_code)]
+    type State<X = C> = crate::state::State<X>;
+    #[allow(dead_code)]
+    type Event<X = C> = crate::Event<X>;
+    #[allow(dead_code)]
+    type Message<X = C> = crate::Message<X>;
+    #[allow(unused_imports)]
+    use crate::demo::Demo;
+    #[allow(unused_imports)]
+    use oyip::seal::control::Control;
 
     #[test]
     fn a_target_is_a_group_only_by_its_prefix() {

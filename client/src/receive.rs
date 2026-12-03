@@ -1,4 +1,5 @@
 use super::*;
+use oyip::seal::control::Control;
 use std::collections::VecDeque;
 
 pub(super) fn inbox_path(wait: u64) -> String {
@@ -9,7 +10,7 @@ pub(super) fn inbox_path(wait: u64) -> String {
     }
 }
 
-impl Client {
+impl<C: AppContent> Client<C> {
     /// Fetches and processes the inbox until it is empty. Transport failures stop it with nothing lost.
     pub(super) fn receive_all(&mut self, wait_s: u64) -> Result<()> {
         self.storage_fetched()?;
@@ -524,7 +525,7 @@ impl Client {
         }
         self.note_updated(&user);
         let plain: Plain = decode(&plaintext)?;
-        let message = Message::decode(plain.content.as_slice())?;
+        let message = Message::<C>::decode(plain.content.as_slice())?;
         if user == self.state.user_id {
             if self.first_time(&user, &payload.device_key, &plaintext) {
                 self.receive_sibling(plain, message)?;
@@ -534,7 +535,7 @@ impl Client {
         if plain.to.is_some() {
             return Err(Error::Protocol("a copy for another"));
         }
-        if matches!(message.content, Content::Sync(_)) {
+        if matches!(message.content.control(), Some(Control::Sync(_))) {
             return Ok(());
         }
         if certified.is_none() && !self.probe_service(&user) {
@@ -559,13 +560,11 @@ impl Client {
     }
 
     /// The keys of photos and videos are dropped as they arrive, for a client that never opens them.
-    pub(super) fn forget_keys(&self, content: Content) -> Content {
-        match content {
-            Content::Photo(media) if self.media_keys_forgotten => Content::Photo(media::without_key(media)),
-            Content::Video { media, duration_ms } if self.media_keys_forgotten => {
-                Content::Video { media: media::without_key(media), duration_ms }
-            }
-            content => content,
+    pub(super) fn forget_keys(&self, content: C) -> C {
+        if self.media_keys_forgotten {
+            content.without_media_key()
+        } else {
+            content
         }
     }
 
@@ -613,14 +612,15 @@ impl Client {
     }
 
     /// A message from a contact.
-    pub(super) fn received(&mut self, user: &str, device: &Key, plaintext: &[u8], message: Message) -> Result<()> {
-        if matches!(message.content, Content::Unknown(_)) {
-            self.drop_one(yoip::Error::Unsupported.to_string());
+    pub(super) fn received(&mut self, user: &str, device: &Key, plaintext: &[u8], message: Message<C>) -> Result<()> {
+        if message.content.unknown().is_some() {
+            self.drop_one(oyip::Error::Unsupported.to_string());
             return Ok(());
         }
-        if let Content::Probe(token) | Content::ProbeReply(token) = message.content {
+        let control = message.content.control();
+        if let Some(Control::Probe(token) | Control::ProbeReply(token)) = control {
             if self.first_time(user, device, plaintext) && message.group.is_none() {
-                if matches!(message.content, Content::Probe(_)) {
+                if matches!(control, Some(Control::Probe(_))) {
                     if self.probe_requests.len() < 256 {
                         self.probe_requests.push((user.to_owned(), token));
                     }
@@ -633,38 +633,38 @@ impl Client {
             }
             return Ok(());
         }
-        if let Content::Connect { kind, code } = message.content {
+        if let Some((kind, code)) = message.content.connection() {
             if message.group.is_none() && self.first_time(user, device, plaintext) {
                 self.connection_received(user, kind, code);
             }
             return Ok(());
         }
         // Group content is checked against membership; the probe service stays hidden in one-to-one exchanges.
-        let in_group = message.group.is_some() || matches!(message.content, Content::Group(_));
+        let in_group = message.group.is_some() || matches!(control, Some(Control::Group(_)));
         if self.probe_service(user) && !in_group {
             // Kept locally so repeated probes are not stranger requests; `store_key` keeps them out of the storage.
-            if let Some((key, generation)) = Message::profile_key_of(plaintext) {
+            if let Some((key, generation)) = Message::<C>::profile_key_of(plaintext) {
                 self.take_key_carried(user, key, generation);
             }
-            if let Content::ProfileKey(key) = &message.content {
+            if let Some(Control::ProfileKey(key)) = &control {
                 self.adopt_key(user, *key);
             }
             self.first_time(user, device, plaintext);
             return Ok(());
         }
         // The carried key is kept even from a blocked user: after an unblock theirs is a contact's again (spec 3.3).
-        if let Some((key, generation)) = Message::profile_key_of(plaintext) {
+        if let Some((key, generation)) = Message::<C>::profile_key_of(plaintext) {
             self.take_key_carried(user, key, generation);
         }
         // A blocked user's messages are opened (sessions go on) and dropped unseen (3.3); group changes still count.
-        if self.blocked(user) && !matches!(message.content, Content::Group(_) | Content::ProfileKey(_)) {
+        if self.blocked(user) && !matches!(control, Some(Control::Group(_) | Control::ProfileKey(_))) {
             return Ok(());
         }
         // Requests off: drop strangers' direct messages and group changes, and anyone's Yos to an unjoined group.
         // A group known and not fetched yet holds its Yos until it is (`release_held` decides).
         if !self.state.requests_open && (message.group.is_some() || self.stranger(user)) {
-            let tag = match &message.content {
-                Content::Group(tag) => Some(tag),
+            let tag = match &control {
+                Some(Control::Group(tag)) => Some(tag),
                 _ => message.group.as_ref(),
             };
             let unseen = match tag {
@@ -684,35 +684,35 @@ impl Client {
             return Ok(());
         }
         // Everything but a receipt gets a receipt so the ratchet moves on (spec 3.2); not a request yet (3.3).
-        if !matches!(message.content, Content::Receipt) {
+        if !matches!(control, Some(Control::Receipt)) {
             if let Some(contact) = self.state.contacts.get_mut(user).filter(|c| c.accepted && !c.blocked) {
                 contact.receipt_due = true;
             }
         }
-        match message.content {
-            Content::Receipt => Ok(()),
-            Content::ProfileKey(key) => {
+        match (control, message.content) {
+            (Some(Control::Receipt), _) => Ok(()),
+            (Some(Control::ProfileKey(key)), _) => {
                 self.adopt_key(user, key);
                 Ok(())
             }
-            Content::Group(tag) => {
+            (Some(Control::Group(tag)), _) => {
                 self.group_named(tag, user);
                 Ok(())
             }
-            content if message.group.is_some() => {
+            (_, content) if message.group.is_some() => {
                 let tag = message.group.expect("a group");
                 self.group_yo(user, tag, message.sent_at_ms, content);
                 Ok(())
             }
             // A name from an app before profiles went: kept, so old apps' names still show.
-            Content::Profile { name } => {
+            (Some(Control::Profile { name }), _) => {
                 if let Some(contact) = self.state.contacts.get_mut(user) {
                     contact.name = Some(name.clone());
                 }
                 self.push_event(Event::Profile { user: user.to_owned(), name });
                 Ok(())
             }
-            content => {
+            (_, content) => {
                 let contact = self.state.contacts.get_mut(user).ok_or(Error::Internal("contact"))?;
                 let accepted = contact.accepted;
                 contact.receipt_due = accepted;
@@ -753,7 +753,7 @@ impl Client {
         // A sibling's: syncs are not kept to resend; a receipt starts the new session, as for a contact.
         if user == self.state.user_id {
             if archived {
-                self.queue_own(Content::Receipt)?;
+                self.queue_own(C::from_control(Control::Receipt))?;
             }
             return Ok(());
         }
@@ -763,12 +763,12 @@ impl Client {
             .sent
             .iter()
             .filter(|_| intended)
-            .find(|m| Message::decode(m).is_ok_and(|m| m.sent_at_ms == sent_at))
+            .find(|m| Message::<C>::decode(m).is_ok_and(|m| m.sent_at_ms == sent_at))
             .cloned();
         match kept {
             Some(message) => {
                 // A group's message only while both are still in it (left, or the user removed: not again).
-                let tag = Message::decode(&message).ok().and_then(|m| m.group);
+                let tag = Message::<C>::decode(&message).ok().and_then(|m| m.group);
                 let in_group = self.both_in(tag.as_ref(), user);
                 if in_group {
                     self.enqueue_with_urgency(user, encode(&Plain { to: None, content: message.into() }), true);
@@ -807,7 +807,7 @@ impl Client {
                     c.enqueue_plaintext(&user, error.device, error.content.clone());
                 }
                 if receipt {
-                    c.send_message(&user, Content::Receipt)?;
+                    c.send_message(&user, C::from_control(Control::Receipt))?;
                 }
                 let contact = c.state.contacts.get_mut(&user).ok_or(Error::Internal("contact"))?;
                 contact.receipt_due &= !receipt;

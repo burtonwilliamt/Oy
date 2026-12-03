@@ -2,14 +2,15 @@
 //! entropy pool), the app's data sealed under K, the recovery key's locator, and each door's auth key, which signs
 //! the fetch. CryptoKit-compatible: HKDF-SHA256 without salt, ChaCha20-Poly1305 as nonce || ciphertext || tag.
 
+use crate::AppContent;
 use crate::error::{Error, Result};
 use crate::identity::Key;
 use crate::{Client, Transport};
 use std::sync::atomic::{AtomicU64, Ordering};
-use yoip::net::api::{self, status, Backup, LOCATOR_LEN};
-use yoip::net::hubsig;
-use yoip::protocol::backup;
-pub use yoip::protocol::backup::{locator, open, parse_recovery_key, AccountEntropyPool, Door, Opened, PasskeyDoor};
+use oyip::net::api::{self, status, Backup, LOCATOR_LEN};
+use oyip::net::hubsig;
+use oyip::seal::backup;
+pub use oyip::seal::backup::{locator, open, parse_recovery_key, AccountEntropyPool, Door, Opened, PasskeyDoor};
 use zeroize::Zeroizing;
 
 /// A new recovery key: 64 characters, a–z and 0–9 (libsignal's `AccountEntropyPool::generate`).
@@ -32,7 +33,7 @@ pub fn make(k: &[u8; 32], plain: &[u8], code: &AccountEntropyPool, passkey: Pass
 /// The last signing time of a fetch: each signature once (the hub's replay cache), also within one millisecond.
 static SIGNED_AT: AtomicU64 = AtomicU64::new(0);
 
-impl Client {
+impl<C: AppContent> Client<C> {
     /// Fetches a backup record by user id or locator (spec 2.4) before there is an account, signed with the door's auth
     /// key; `None` when there is none this door may fetch. With the hub's keys pinned (`hub_keys`, spec 4.1) the
     /// answer must be the hub's, signed for this request's nonce: no party between (a TLS proxy) can hand back an
@@ -51,17 +52,17 @@ impl Client {
             let signature = key.calculate_signature(message, &mut rand::rng()).expect("a Curve25519 key signs");
             (*signature).try_into().expect("an XEdDSA signature is 64 bytes")
         };
-        let mut headers = crate::signature_headers(sign, "GET", &path, time, &yoip::sha256(&[]));
+        let mut headers = crate::signature_headers(sign, "GET", &path, time, &oyip::sha256(&[]));
         let nonce =
             (!hub_keys.is_empty() && !transport.authenticated()).then(crate::identity::random::<{ hubsig::NONCE_LEN }>);
         if let Some(nonce) = &nonce {
-            headers.push((hubsig::NONCE_HEADER.to_owned(), yoip::b64(nonce)));
+            headers.push((hubsig::NONCE_HEADER.to_owned(), oyip::b64(nonce)));
         }
         let response = transport.request("GET", &path, &headers, &[]).map_err(Error::Network)?;
         match response.status {
             status::OK => {
                 let body = crate::hub_signed(hub_keys, nonce.as_ref(), &path, &[], &response.body)?;
-                let backup: Backup = yoip::decode(body)?;
+                let backup: Backup = oyip::decode(body)?;
                 backup.check()?;
                 Ok(Some(backup))
             }
@@ -90,6 +91,19 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    type C = crate::demo::Demo;
+    #[allow(dead_code)]
+    type Client<X = C> = crate::Client<X>;
+    #[allow(dead_code)]
+    type State<X = C> = crate::state::State<X>;
+    #[allow(dead_code)]
+    type Event<X = C> = crate::Event<X>;
+    #[allow(dead_code)]
+    type Message<X = C> = crate::Message<X>;
+    #[allow(unused_imports)]
+    use crate::demo::Demo;
+    #[allow(unused_imports)]
+    use oyip::seal::control::Control;
 
     /// I3: what is printed of a record opened or a keychain item names no secret.
     #[test]

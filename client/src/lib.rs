@@ -1,10 +1,12 @@
-//! The Yo client core (yoip/SPEC.md): sessions, delivery and the outbox for iOS and Android; the platform supplies
+//! The Yo client core (oyip/SPEC.md): sessions, delivery and the outbox for iOS and Android; the platform supplies
 //! HTTP and opens the local database.
 
 /// Version of the client core.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 mod aead;
+pub mod app;
+pub mod demo;
 pub mod backup;
 pub mod connect;
 mod contacts;
@@ -42,13 +44,14 @@ pub use testing::{Memory, Saved};
 
 pub use error::{Error, Result};
 pub use net::{Response, Transport};
-pub use yoip::net::api::anonymous as anonymous_request;
-pub use yoip::net::api::{
+pub use oyip::net::api::anonymous as anonymous_request;
+pub use oyip::net::api::{
     Backup, OwnDevice, Push, SupportThread, BACKUP_VERSION, REPORT_ABUSE, REPORT_OTHER, REPORT_SPAM,
 };
-pub use yoip::protocol::content::{Content, Media};
+pub use app::{AppContent, Message};
+pub use oyip::seal::media::Media;
 /// Usernames as the hub takes and compares them (spec 2.2), for the apps.
-pub use yoip::{net::handle, unb64};
+pub use oyip::{net::handle, unb64};
 
 use identity::Key;
 use libsignal_protocol::{
@@ -61,14 +64,14 @@ use state::{hex, unhex, Contact, DecryptionError, DevicePayload, Outgoing, Regis
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use yoip::net::api::{self, status};
-use yoip::net::handle::{same_name, Handle, KIND_USER, KIND_USERNAME};
-use yoip::net::hubsig;
-use yoip::net::limits::{MAX_INBOX_FETCH, PREKEY_REFILL_BELOW, PREKEY_TARGET};
-use yoip::net::request::{HEADER_DEVICE, HEADER_SIGNATURE, HEADER_TIME};
-use yoip::protocol::content::Message;
-use yoip::protocol::envelope::{ForDevice, Payload, Plain, KIND_MESSAGE, KIND_PLAINTEXT, KIND_PREKEY};
-use yoip::{decode, encode, sha256, DeviceId as HubDeviceId, UserId};
+use oyip::net::api::{self, status};
+use oyip::net::handle::{same_name, Handle, KIND_USER, KIND_USERNAME};
+use oyip::net::hubsig;
+use oyip::net::limits::{MAX_INBOX_FETCH, PREKEY_REFILL_BELOW, PREKEY_TARGET};
+use oyip::net::request::{HEADER_DEVICE, HEADER_SIGNATURE, HEADER_TIME};
+use oyip::seal::control::Control;
+use oyip::seal::envelope::{ForDevice, Payload, Plain, KIND_MESSAGE, KIND_PLAINTEXT, KIND_PREKEY};
+use oyip::{decode, encode, sha256, DeviceId as HubDeviceId, UserId};
 
 const OUTBOX_KEPT_MS: u64 = 30 * 24 * 3600 * 1000;
 const OUTBOX_PER_RECIPIENT: usize = 1_000;
@@ -105,7 +108,7 @@ fn test_trust_roots() -> Vec<Key> {
     #[cfg(feature = "test-support")]
     {
         let private =
-            libsignal_protocol::PrivateKey::deserialize(&yoip::protocol::envelope::TEST_TRUST_ROOT).expect("a key");
+            libsignal_protocol::PrivateKey::deserialize(&oyip::seal::envelope::TEST_TRUST_ROOT).expect("a key");
         let public = private.public_key().expect("a key").public_key_bytes().try_into().expect("32 bytes");
         vec![public]
     }
@@ -149,17 +152,17 @@ pub fn retry_later(error: &Error) -> bool {
 
 /// What happened, for the app to show. `user` is the contact's user id (hex).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum Event {
+pub enum Event<C> {
     /// Someone wrote to this device for the first time.
     NewChat { user: String },
     /// A message: a Yo, with optional media.
-    Message { user: String, sent_at_ms: u64, content: Content },
+    Message { user: String, sent_at_ms: u64, content: C },
     /// A contact's name.
     Profile { user: String, name: String },
     /// A contact's account key changed: a verification is reset and must be confirmed before sending (spec 2.3).
     IdentityChanged { user: String },
     /// A Yo (with a photo or video or not) from `user` to a group (id, hex): `groups()` describes it.
-    GroupMessage { group: String, user: String, sent_at_ms: u64, content: Content },
+    GroupMessage { group: String, user: String, sent_at_ms: u64, content: C },
     /// A group came, changed (name, members) or was left: `groups()` has it as it is now.
     GroupChanged { group: String },
     /// The hub lists a device more for this account (`user`: its own id), as Signal tells of a newly linked one; not
@@ -169,7 +172,7 @@ pub enum Event {
     ConnectionChanged { user: String },
     /// Another device of this account sent `content` to `user` (Signal's sent transcript): the thread shows it as
     /// sent ("Sent Yo!"), and the contact is accepted.
-    Sent { user: String, sent_at_ms: u64, content: Content },
+    Sent { user: String, sent_at_ms: u64, content: C },
 }
 
 /// What waits in the outbox for one recipient in one conversation (`Client::outbox_view`).
@@ -247,8 +250,8 @@ pub struct SessionInfo {
 }
 
 /// Where the state goes after every operation. A failed save stops the operation before anything leaves (3.2).
-pub trait Store: Send + Sync {
-    fn save_state(&self, state: &State, records: signal::Entries) -> std::result::Result<(), String>;
+pub trait Store<C>: Send + Sync {
+    fn save_state(&self, state: &State<C>, records: signal::Entries) -> std::result::Result<(), String>;
 }
 
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -325,10 +328,10 @@ impl Whois {
 }
 
 /// A username the hub tells, if it is one.
-fn spelled(username: Option<yoip::VLBytes>) -> Option<String> {
+fn spelled(username: Option<oyip::VLBytes>) -> Option<String> {
     username
         .and_then(|n| String::from_utf8(n.into()).ok())
-        .filter(|n| yoip::net::handle::check_username_form(n).is_ok())
+        .filter(|n| oyip::net::handle::check_username_form(n).is_ok())
 }
 
 /// A request signed under the client and sent without it, so the client's lock is not held for the round trip.
@@ -352,11 +355,11 @@ impl Request {
 }
 
 /// What `Client::send_end` leaves to do.
-pub enum Sent {
+pub enum Sent<C> {
     /// More of the outbox to send without the client, then to end again.
     More(Deliveries),
     /// Done: the events, as `send` returns them.
-    Done(Result<Vec<Event>>),
+    Done(Result<Vec<Event<C>>>),
 }
 
 /// An answer from the hub, or why there was none.
@@ -414,21 +417,21 @@ fn carried_key_taken(contact: &Contact, key: &[u8; 32], generation: u32) -> bool
 }
 
 /// Whether a queued message is this account's profile key (type 10).
-fn is_key(item: &state::Outgoing) -> bool {
-    decode::<yoip::protocol::envelope::Plain>(&item.plain)
+fn is_key<C: AppContent>(item: &state::Outgoing) -> bool {
+    decode::<oyip::seal::envelope::Plain>(&item.plain)
         .ok()
-        .and_then(|plain| Message::decode(plain.content.as_slice()).ok())
-        .is_some_and(|m| matches!(m.content, Content::ProfileKey(_)))
+        .and_then(|plain| Message::<C>::decode(plain.content.as_slice()).ok())
+        .is_some_and(|m| matches!(m.content.control(), Some(Control::ProfileKey(_))))
 }
 
 /// Sync copies and protocol traffic must never trigger a visible push.
-fn urgent(plain: &[u8], control_or_own: bool) -> bool {
+fn urgent<C: AppContent>(plain: &[u8], control_or_own: bool) -> bool {
     !control_or_own
-        && decode::<yoip::protocol::envelope::Plain>(plain)
+        && decode::<oyip::seal::envelope::Plain>(plain)
             .ok()
             .filter(|plain| plain.to.is_none())
-            .and_then(|plain| Message::decode(plain.content.as_slice()).ok())
-            .is_some_and(|m| shown(&m.content) && !matches!(m.content, Content::Group(_)))
+            .and_then(|plain| Message::<C>::decode(plain.content.as_slice()).ok())
+            .is_some_and(|m| shown(&m.content) && !matches!(m.content.control(), Some(Control::Group(_))))
 }
 
 /// What a `429` holds back (spec 4.1), by the limit the hub names in its body.
@@ -546,11 +549,11 @@ impl Deliveries {
     }
 }
 
-pub struct Client {
+pub struct Client<C: AppContent> {
     transport: Arc<dyn Transport>,
-    store: Option<(Arc<dyn Store>, [u8; 32])>,
+    store: Option<(Arc<dyn Store<C>>, [u8; 32])>,
     records: Records,
-    state: State,
+    state: State<C>,
     clock: Clock,
     last_request_ms: u64,
     /// The signing time of the answer that set `prekeys.left` last: an older answer does not overwrite it.
@@ -625,7 +628,7 @@ pub struct Client {
 /// Request headers with the nonce a signed answer is asked for (spec 4.1), if any.
 fn with_nonce(mut headers: Vec<(String, String)>, nonce: Option<[u8; hubsig::NONCE_LEN]>) -> Vec<(String, String)> {
     if let Some(nonce) = nonce {
-        headers.push((hubsig::NONCE_HEADER.to_owned(), yoip::b64(&nonce)));
+        headers.push((hubsig::NONCE_HEADER.to_owned(), oyip::b64(&nonce)));
     }
     headers
 }
@@ -634,7 +637,7 @@ fn with_nonce(mut headers: Vec<(String, String)>, nonce: Option<[u8; hubsig::NON
 fn validate_roster(devices: &[api::Device]) -> Result<()> {
     let mut keys = BTreeSet::new();
     let mut numbers = BTreeSet::new();
-    if devices.len() > yoip::net::limits::MAX_DEVICES
+    if devices.len() > oyip::net::limits::MAX_DEVICES
         || devices.iter().any(|d| !(1..=127).contains(&d.id) || !keys.insert(d.key) || !numbers.insert(d.id))
     {
         return Err(Error::Protocol("invalid device roster"));
@@ -670,14 +673,14 @@ fn wall_ms() -> u64 {
 
 /// The time and signature headers of a signed request (spec 4.1), signed by `sign` (XEdDSA).
 fn signature_headers(
-    sign: impl FnOnce(&[u8]) -> [u8; yoip::SIGNATURE_LEN],
+    sign: impl FnOnce(&[u8]) -> [u8; oyip::SIGNATURE_LEN],
     method: &str,
     path: &str,
     time: u64,
     body_hash: &[u8; 32],
 ) -> Vec<(String, String)> {
-    let signature = sign(&yoip::net::request::to_be_signed_hash(method, path, time, body_hash));
-    vec![(HEADER_TIME.to_owned(), time.to_string()), (HEADER_SIGNATURE.to_owned(), yoip::b64(&signature))]
+    let signature = sign(&oyip::net::request::to_be_signed_hash(method, path, time, body_hash));
+    vec![(HEADER_TIME.to_owned(), time.to_string()), (HEADER_SIGNATURE.to_owned(), oyip::b64(&signature))]
 }
 
 fn user_bytes(user: &str) -> Result<UserId> {
@@ -722,18 +725,8 @@ struct Unpinned {
 }
 
 /// Content worth keeping to send again, and a receipt for: what a person sent, not the protocol's own.
-fn shown(content: &Content) -> bool {
-    !matches!(
-        content,
-        Content::Profile { .. }
-            | Content::Receipt
-            | Content::ProfileKey(_)
-            | Content::Probe(_)
-            | Content::Sync(_)
-            | Content::Connect { .. }
-            | Content::ProbeReply(_)
-            | Content::Unknown(_)
-    )
+fn shown<C: AppContent>(content: &C) -> bool {
+    content.control().is_none() && content.unknown().is_none() && content.shown()
 }
 
 /// A device attestation for `Register` (spec 4.2): the platform's payload over an unsigned challenge.
@@ -751,7 +744,7 @@ pub struct NameCheck {
     pub name_min: Option<u32>,
 }
 
-impl Client {
+impl<C: AppContent> Client<C> {
     // ---- registration and state ----
 
     /// Registers this device with a username (spec 4.2): a new account, or with `account_secret` from the backup
@@ -762,7 +755,7 @@ impl Client {
         account_secret: Option<[u8; 32]>,
         name: Option<String>,
         push: Push,
-    ) -> Result<Client> {
+    ) -> Result<Client<C>> {
         let mut client = Client::registering(transport, username, account_secret, None, name, push, None)?;
         client.finish_registration()?;
         Ok(client)
@@ -773,7 +766,7 @@ impl Client {
     #[allow(clippy::too_many_arguments)]
     pub fn register_username_saved(
         transport: Arc<dyn Transport>,
-        store: Arc<dyn Store>,
+        store: Arc<dyn Store<C>>,
         key: [u8; 32],
         username: &str,
         account_secret: Option<[u8; 32]>,
@@ -781,7 +774,7 @@ impl Client {
         name: Option<String>,
         push: Push,
         attest: Option<Attested>,
-    ) -> Result<Client> {
+    ) -> Result<Client<C>> {
         let mut client =
             Client::registering(transport, username, account_secret, legacy_storage_key, name, push, attest)?;
         client.persist_to(store, key)?;
@@ -798,7 +791,7 @@ impl Client {
         name: Option<String>,
         push: Push,
         attest: Option<Attested>,
-    ) -> Result<Client> {
+    ) -> Result<Client<C>> {
         let handle = Handle::parse(username)?;
         if handle.kind != KIND_USERNAME {
             return Err(Error::Protocol("not a username"));
@@ -807,7 +800,7 @@ impl Client {
         let (mut client, device) = Client::new_device(transport, &handle, account, name, push)?;
         let (attest, attest_challenge) = match attest {
             Some(a) => {
-                (Some(api::Attest { platform: a.platform, payload: a.payload.into() }), Some(yoip::b64(&a.challenge)))
+                (Some(api::Attest { platform: a.platform, payload: a.payload.into() }), Some(oyip::b64(&a.challenge)))
             }
             None => (None, None),
         };
@@ -938,7 +931,7 @@ impl Client {
     /// `204` free, `409` taken, `400` no username or too short, `429` asked too often.
     pub fn username_check(transport: &dyn Transport, username: &str, challenge: Option<&[u8]>) -> Result<NameCheck> {
         let headers: Vec<_> =
-            challenge.iter().map(|c| (api::HEADER_ATTEST_CHALLENGE.to_owned(), yoip::b64(c))).collect();
+            challenge.iter().map(|c| (api::HEADER_ATTEST_CHALLENGE.to_owned(), oyip::b64(c))).collect();
         let (response, answer) =
             transport.request_headers("GET", &api::username_path(username), &headers, &[]).map_err(Error::Network)?;
         let name_min = answer
@@ -955,7 +948,7 @@ impl Client {
         account: IdentityKeyPair,
         name: Option<String>,
         push: Push,
-    ) -> Result<(Client, api::NewDevice)> {
+    ) -> Result<(Client<C>, api::NewDevice)> {
         let device_key: Key = identity::random();
         let device_id: HubDeviceId = identity::random();
         let auth_secret = identity::new_account_secret();
@@ -1008,10 +1001,10 @@ impl Client {
     /// Opens a decoded database snapshot. A guest leaves events handed to the app where they are.
     pub fn from_snapshot(
         transport: Arc<dyn Transport>,
-        mut state: State,
+        mut state: State<C>,
         entries: signal::Entries,
         guest: bool,
-    ) -> Result<(Client, bool)> {
+    ) -> Result<(Client<C>, bool)> {
         let discarded = state.discard_profiles();
         if guest {
             let records = Records::new(&entries, &state.account_secret, state.registration_id)?;
@@ -1027,7 +1020,7 @@ impl Client {
         Ok((Client::with(transport, records, state), changed))
     }
 
-    fn with(transport: Arc<dyn Transport>, records: Records, state: State) -> Client {
+    fn with(transport: Arc<dyn Transport>, records: Records, state: State<C>) -> Client<C> {
         Client {
             transport,
             store: None,
@@ -1160,7 +1153,7 @@ impl Client {
     }
 
     /// Reloads rows read in a single database snapshot.
-    pub fn reload_snapshot(&mut self, state: State, entries: signal::Entries) -> Result<()> {
+    pub fn reload_snapshot(&mut self, state: State<C>, entries: signal::Entries) -> Result<()> {
         // Another account's or device's (signed out and in again meanwhile, under the same key): not this client's.
         if state.user_id != self.state.user_id || state.device_id != self.state.device_id {
             return Err(Error::State);
@@ -1178,7 +1171,7 @@ impl Client {
     }
 
     /// Takes in a newer database snapshot, if another process changed the state.
-    pub fn load_db(&self, store: &statedb::DbStore) -> Result<statedb::Loaded> {
+    pub fn load_db(&self, store: &statedb::DbStore) -> Result<statedb::Loaded<C>> {
         let Some((_, key)) = &self.store else { return Err(Error::State) };
         store.load(key)
     }
@@ -1189,13 +1182,13 @@ impl Client {
     }
 
     /// Saves the sealed state to `store` after every operation from now on, and now.
-    pub fn persist_to(&mut self, store: Arc<dyn Store>, key: [u8; 32]) -> Result<()> {
+    pub fn persist_to(&mut self, store: Arc<dyn Store<C>>, key: [u8; 32]) -> Result<()> {
         self.store = Some((store, key));
         self.persist()
     }
 
     /// Saves to `store` after every operation from now on, not now (opened from it, unchanged).
-    pub fn keep_in(&mut self, store: Arc<dyn Store>, key: [u8; 32]) {
+    pub fn keep_in(&mut self, store: Arc<dyn Store<C>>, key: [u8; 32]) {
         self.store = Some((store, key));
     }
 
@@ -1244,9 +1237,9 @@ impl Client {
         let now = (self.clock)();
         let mut entries: Vec<OutboxEntry> = Vec::new();
         for item in &self.state.outbox {
-            let group = decode::<yoip::protocol::envelope::Plain>(&item.plain)
+            let group = decode::<oyip::seal::envelope::Plain>(&item.plain)
                 .ok()
-                .and_then(|plain| Message::decode(plain.content.as_slice()).ok())
+                .and_then(|plain| Message::<C>::decode(plain.content.as_slice()).ok())
                 .and_then(|m| m.group)
                 .map(|tag| groups::group_id_of(&tag.key));
             match entries.iter_mut().find(|e| e.user == item.user && e.group == group) {
@@ -1326,7 +1319,7 @@ impl Client {
         self.state
             .outbox
             .iter()
-            .filter(|item| urgent(&item.plain, item.non_urgent || item.device.is_some()))
+            .filter(|item| urgent::<C>(&item.plain, item.non_urgent || item.device.is_some()))
             .filter(|item| !self.delivering.contains(&item.user))
             .filter(|item| !contact_holds(&item.user) && !self.recipient_holds(&item.user, now))
             .count()
@@ -1372,7 +1365,7 @@ impl Client {
     /// one.
     pub(crate) fn hub_told_time(&self, response: &Response) -> bool {
         let told =
-            (response.status == status::UNAUTHORIZED).then(|| yoip::net::request::clock_of(&response.body)).flatten();
+            (response.status == status::UNAUTHORIZED).then(|| oyip::net::request::clock_of(&response.body)).flatten();
         if let Some(hub) = told {
             let offset = hub as i64 - self.device_wall() as i64;
             self.hub_offset_ms.set(offset);
@@ -1392,7 +1385,7 @@ impl Client {
         Ok(())
     }
 
-    fn push_event(&mut self, event: Event) {
+    fn push_event(&mut self, event: Event<C>) {
         let user = match &event {
             Event::Message { user, .. }
             | Event::NewChat { user }
@@ -1449,7 +1442,7 @@ impl Client {
     }
 
     /// The app has shown or stored the handed-out events `acked` names: they will not come again after a crash.
-    pub fn acknowledge_only(&mut self, mut acked: impl FnMut(&Event) -> bool) {
+    pub fn acknowledge_only(&mut self, mut acked: impl FnMut(&Event<C>) -> bool) {
         if self.guest_events.is_some() {
             return;
         }
@@ -1463,11 +1456,11 @@ impl Client {
 
     /// Events a step handed out whose caller failed after it (an upload that did not go): they wait for the next call
     /// again (`saved_for_app`), as if never handed out.
-    pub fn hand_back(&mut self, events: &[Event]) {
+    pub fn hand_back(&mut self, events: &[Event<C>]) {
         if self.guest_events.is_some() {
             return;
         }
-        let back: Vec<Event> = events
+        let back: Vec<Event<C>> = events
             .iter()
             .filter_map(|event| {
                 self.state.handed.iter().position(|e| e == event).map(|at| self.state.handed.remove(at))
@@ -1481,7 +1474,7 @@ impl Client {
     }
 
     /// Ends a public operation: saves and hands out the events. After an error they wait for the next call.
-    fn finish<T>(&mut self, result: Result<T>) -> Result<Vec<Event>> {
+    fn finish<T>(&mut self, result: Result<T>) -> Result<Vec<Event<C>>> {
         if let Some(returned) = self.guest_events {
             // A guest: the events stay for the app; only those new since the last call are returned.
             let total = self.state.events.len();
@@ -1527,13 +1520,13 @@ impl Client {
     }
 
     /// `finish` with what the operation made.
-    fn finish_with<T: Clone + Default>(&mut self, result: Result<T>) -> Result<(T, Vec<Event>)> {
+    fn finish_with<T: Clone + Default>(&mut self, result: Result<T>) -> Result<(T, Vec<Event<C>>)> {
         let made = result.as_ref().ok().cloned().unwrap_or_default();
         Ok((made, self.finish(result)?))
     }
 
     /// Like `finish`, for receiving: what arrived before a passing trouble ("not now") is handed out now.
-    fn finish_receiving<T>(&mut self, result: Result<T>) -> Result<Vec<Event>> {
+    fn finish_receiving<T>(&mut self, result: Result<T>) -> Result<Vec<Event<C>>> {
         match result {
             Err(error) if retryable(&error) && !self.state.events.is_empty() => self.finish(Ok(())),
             other => self.finish(other),
@@ -1633,7 +1626,7 @@ impl Client {
                 // Until LEGACY_UNTIL_MS, after which no such save is left (remove then).
                 if wall < LEGACY_UNTIL_MS {
                     for plain in contact.sent.iter() {
-                        if let Ok(message) = Message::decode(plain) {
+                        if let Ok(message) = Message::<C>::decode(plain) {
                             contact
                                 .sent_devices
                                 .entry(message.sent_at_ms)
@@ -1686,7 +1679,7 @@ impl Client {
                 self.state.own_roster_at = (self.clock)().max(1);
                 if !std::mem::replace(&mut self.state.own_roster_known, true) {
                     // Joined an account with devices: they read the storage, and learn of this one if they had not.
-                    self.queue_sync(yoip::protocol::content::SyncMessage::StorageChanged)?;
+                    self.queue_sync(oyip::seal::control::SyncMessage::StorageChanged)?;
                 }
             }
             Err(error) => {
@@ -1828,7 +1821,7 @@ impl Client {
             true => self.wall(),
             false => decode::<Plain>(plain)
                 .ok()
-                .and_then(|plain| Message::decode(plain.content.as_slice()).ok())
+                .and_then(|plain| Message::<C>::decode(plain.content.as_slice()).ok())
                 .map_or(0, |m| m.sent_at_ms),
         };
         let mut payloads = Vec::new();
@@ -2002,7 +1995,7 @@ impl Client {
     }
 
     /// Queues a message for a user: one path with a group's messages (`queue`).
-    fn send_message(&mut self, user: &str, content: Content) -> Result<()> {
+    fn send_message(&mut self, user: &str, content: C) -> Result<()> {
         if self.state.contacts.get(user).is_some_and(|c| c.unconfirmed) {
             return Err(Error::Unconfirmed);
         }
@@ -2029,8 +2022,8 @@ impl Client {
 
     // ---- what the app calls ----
 
-    pub fn send_yo(&mut self, to: &str) -> Result<Vec<Event>> {
-        self.send(to, Content::Yo)
+    pub fn send_yo(&mut self, to: &str) -> Result<Vec<Event<C>>> {
+        self.send(to, C::default())
     }
 
     /// Explicitly adding or writing to the probe service makes it an ordinary contact.
@@ -2047,7 +2040,7 @@ impl Client {
     }
 
     /// Sends a message: starts writing to the user if this device has not yet (spec 3.1).
-    pub fn send(&mut self, to: &str, content: Content) -> Result<Vec<Event>> {
+    pub fn send(&mut self, to: &str, content: C) -> Result<Vec<Event<C>>> {
         let pinned = self.pinned_contact(to);
         let mut result = self.send_inner(to, content.clone());
         // A pinned contact's name whose account the hub no longer knows (its handles forgotten): the name may be
@@ -2068,7 +2061,7 @@ impl Client {
 
     /// `finish` for a send: queued and saved before it went (3.2), so a later failed save does not make it unsent
     /// (`Save` would make the app send a second message).
-    pub(crate) fn finish_sent(&mut self, result: Result<()>) -> Result<Vec<Event>> {
+    pub(crate) fn finish_sent(&mut self, result: Result<()>) -> Result<Vec<Event<C>>> {
         let queued = result.is_ok();
         match self.finish(result) {
             Err(Error::Save(_)) if queued => Ok(Vec::new()),
@@ -2077,15 +2070,15 @@ impl Client {
     }
 
     /// Answers a Yo just received by sync, before its deferred maintenance. No inbox fetch.
-    pub fn echo_yo(&mut self, user: &str) -> Result<Vec<Event>> {
+    pub fn echo_yo(&mut self, user: &str) -> Result<Vec<Event<C>>> {
         if Handle::parse(user)?.kind != KIND_USER {
             return Err(Error::Protocol("echo requires a user id"));
         }
-        let result = self.send_inner(user, Content::Yo);
+        let result = self.send_inner(user, C::default());
         self.finish_sent(result)
     }
 
-    fn send_inner(&mut self, to: &str, content: Content) -> Result<()> {
+    fn send_inner(&mut self, to: &str, content: C) -> Result<()> {
         if self.replaced.get() {
             return Err(Error::Replaced);
         }
@@ -2172,7 +2165,7 @@ impl Client {
     /// `send` in three steps, so a caller sharing the client behind a lock need not hold it while the message travels:
     /// `send_begin` (locked) encrypts and takes what can go, `Deliveries::send` (unlocked) posts, `send_end` (locked)
     /// takes the answers. Only to a sendable contact with a session; `None`, with nothing changed: `send` instead.
-    pub fn send_begin(&mut self, to: &str, content: Content) -> Option<Deliveries> {
+    pub fn send_begin(&mut self, to: &str, content: C) -> Option<Deliveries> {
         if self.replaced.get() {
             return None;
         }
@@ -2227,7 +2220,7 @@ impl Client {
 
     /// Takes the answers to deliveries: `More` when the hub took them all and more can go now; else what `send`
     /// returns. What the hub did not take waits in the outbox.
-    pub fn send_end(&mut self, deliveries: &Deliveries, answers: Vec<Option<Answer>>) -> Sent {
+    pub fn send_end(&mut self, deliveries: &Deliveries, answers: Vec<Option<Answer>>) -> Sent<C> {
         let all_taken = answers.len() == deliveries.items.len()
             && answers
                 .iter()
@@ -2257,7 +2250,7 @@ impl Client {
     }
 
     /// What another process (the notification service) received and saved for the app, handed out now.
-    pub fn saved_for_app(&mut self) -> Result<Vec<Event>> {
+    pub fn saved_for_app(&mut self) -> Result<Vec<Event<C>>> {
         if self.state.events.is_empty() {
             return Ok(Vec::new());
         }
@@ -2266,7 +2259,7 @@ impl Client {
 
     /// Waits up to `wait_s` seconds for mail and processes it. Returns once it is saved; the hub's ack and the work
     /// after it wait for `after_sync` or the next call.
-    pub fn sync(&mut self, wait_s: u64) -> Result<Vec<Event>> {
+    pub fn sync(&mut self, wait_s: u64) -> Result<Vec<Event<C>>> {
         let wait = self.sync_begin(wait_s)?;
         let response = wait.send();
         self.sync_end(&wait, response)
@@ -2329,7 +2322,7 @@ impl Client {
         &mut self,
         wait: &InboxWait,
         response: std::result::Result<Response, String>,
-    ) -> Result<Vec<Event>> {
+    ) -> Result<Vec<Event<C>>> {
         let mut saved_later = Vec::new();
         let received = response
             .map_err(Error::Network)
@@ -2385,7 +2378,7 @@ impl Client {
         &mut self,
         wait: &InboxWait,
         response: std::result::Result<Response, String>,
-    ) -> Result<Vec<Event>> {
+    ) -> Result<Vec<Event<C>>> {
         self.hand_unsaved = self.guest_events.is_none();
         let events = self.sync_end(wait, response);
         self.hand_unsaved = false;
@@ -2447,18 +2440,18 @@ impl Client {
     }
 
     /// What the app runs when it comes to the foreground: receive, answer, refill prekeys, deliver.
-    pub fn maintenance(&mut self) -> Result<Vec<Event>> {
+    pub fn maintenance(&mut self) -> Result<Vec<Event<C>>> {
         self.maintenance_with(true)
     }
 
     /// `maintenance` for a client shared behind a lock (the bindings' turn): the outbox is left to the caller
     /// (`deliver_begin`, sent without the lock, before and after), as `sync_begin_shared` leaves it; a key queued for
     /// contacts goes with it and the hub is told in a later round.
-    pub fn maintenance_shared(&mut self) -> Result<Vec<Event>> {
+    pub fn maintenance_shared(&mut self) -> Result<Vec<Event<C>>> {
         self.maintenance_with(false)
     }
 
-    fn maintenance_with(&mut self, deliver: bool) -> Result<Vec<Event>> {
+    fn maintenance_with(&mut self, deliver: bool) -> Result<Vec<Event<C>>> {
         self.refresh_own_roster()?;
         // All of the work after a sync is done here.
         self.after_due = false;
@@ -2560,7 +2553,7 @@ impl Client {
         {
             return Ok(());
         }
-        self.queue(&[user.to_owned()], None, Content::ProfileKey(key))?;
+        self.queue(&[user.to_owned()], None, C::from_control(Control::ProfileKey(key)))?;
         // Ahead of what waits for them: a key never waits behind a request's limit.
         if let Some(first) = self.state.outbox.iter().position(|item| item.user == user) {
             if let Some(item) = self.state.outbox.pop_back() {
@@ -2611,62 +2604,75 @@ impl Client {
 #[cfg(test)]
 mod handle_tests {
     use super::*;
+    type C = crate::demo::Demo;
+    #[allow(dead_code)]
+    type Client<X = C> = crate::Client<X>;
+    #[allow(dead_code)]
+    type State<X = C> = crate::state::State<X>;
+    #[allow(dead_code)]
+    type Event<X = C> = crate::Event<X>;
+    #[allow(dead_code)]
+    type Message<X = C> = crate::Message<X>;
+    #[allow(unused_imports)]
+    use crate::demo::Demo;
+    #[allow(unused_imports)]
+    use oyip::seal::control::Control;
 
     #[test]
     fn urgency_is_only_visible_content_and_never_sync_or_control() {
-        use yoip::protocol::content::{GroupTag, Media};
+        use oyip::seal::control::GroupTag;
+        use oyip::seal::media::Media;
         let tag = GroupTag { key: [1; 32], revision: 1 };
         let media = Media { id: [1; 16], key: [2; 32], sha256: [3; 32], size: 32, width: 1, height: 1 };
         let cases = vec![
-            (Content::Yo, true),
-            (Content::Photo(media.clone()), true),
-            (Content::Video { media, duration_ms: 100 }, true),
-            (Content::Receipt, false),
-            (Content::ProfileKey([4; 32]), false),
-            (Content::Profile { name: "TEST".into() }, false),
-            (Content::Group(tag), false),
-            (Content::Unknown(999), false),
+            (Demo::Ping, true),
+            (Demo::Media(media.clone()), true),
+            (Demo::Control(Control::Receipt), false),
+            (Demo::Control(Control::ProfileKey([4; 32])), false),
+            (Demo::Control(Control::Profile { name: "TEST".into() }), false),
+            (Demo::Control(Control::Group(tag)), false),
+            (Demo::Unknown(999), false),
         ];
         for (content, expected) in cases {
             for group in [None, Some(tag)] {
                 // Only Yo/media can carry a group tag on the wire.
-                if group.is_some() && !matches!(content, Content::Yo | Content::Photo(_) | Content::Video { .. }) {
+                if group.is_some() && !content.shown() {
                     continue;
                 }
-                let message = if let Content::Unknown(kind) = content {
-                    let mut bytes = Message { sent_at_ms: 1, group: None, content: Content::Yo }.encode().unwrap();
+                let message = if let Demo::Unknown(kind) = content {
+                    let mut bytes = Message { sent_at_ms: 1, group: None, content: Demo::Ping }.encode().unwrap();
                     bytes[10..12].copy_from_slice(&kind.to_be_bytes());
                     bytes
                 } else {
                     Message { sent_at_ms: 1, group, content: content.clone() }.encode().unwrap()
                 };
                 for to in [None, Some([5; 16])] {
-                    let plain = encode(&yoip::protocol::envelope::Plain { to, content: message.clone().into() });
-                    assert_eq!(urgent(&plain, false), expected && to.is_none(), "{content:?}, {to:?}");
-                    assert!(!urgent(&plain, true), "control reply or own-account copy, including group sync");
+                    let plain = encode(&oyip::seal::envelope::Plain { to, content: message.clone().into() });
+                    assert_eq!(urgent::<C>(&plain, false), expected && to.is_none(), "{content:?}, {to:?}");
+                    assert!(!urgent::<C>(&plain, true), "control reply or own-account copy, including group sync");
                 }
             }
         }
-        assert!(!urgent(&[255], false));
+        assert!(!urgent::<C>(&[255], false));
     }
 
     #[test]
     fn decryption_error_resends_remain_silent_after_reload() {
         let mut client =
-            Client::registering(Arc::new(Offline), "RESEND", None, None, None, Push::none(), None).unwrap();
-        let message = Message { sent_at_ms: 1, group: None, content: Content::Yo }.encode().unwrap();
-        let plain = encode(&yoip::protocol::envelope::Plain { to: None, content: message.into() });
+            Client::<C>::registering(Arc::new(Offline), "RESEND", None, None, None, Push::none(), None).unwrap();
+        let message = Message { sent_at_ms: 1, group: None, content: Demo::Ping }.encode().unwrap();
+        let plain = encode(&oyip::seal::envelope::Plain { to: None, content: message.into() });
         client.enqueue_with_urgency("other", plain, true);
         let item = client.state.outbox.back().unwrap();
         let value = serde_json::to_value(item).unwrap();
         let restored: Outgoing = serde_json::from_value(value.clone()).unwrap();
         assert!(restored.non_urgent);
-        assert!(!urgent(&restored.plain, restored.non_urgent));
+        assert!(!urgent::<C>(&restored.plain, restored.non_urgent));
         let mut old = value;
         old.as_object_mut().unwrap().remove("non_urgent");
         let restored: Outgoing = serde_json::from_value(old).unwrap();
         assert!(!restored.non_urgent, "older outboxes still deserialize");
-        assert!(urgent(&restored.plain, restored.non_urgent));
+        assert!(urgent::<C>(&restored.plain, restored.non_urgent));
     }
 
     #[test]
@@ -2687,7 +2693,7 @@ mod handle_tests {
             }
         }
         let transport = Arc::new(FailedLookup(AtomicUsize::new(0)));
-        let mut client = Client::registering(transport.clone(), "RETRY", None, None, None, Push::none(), None).unwrap();
+        let mut client = Client::<C>::registering(transport.clone(), "RETRY", None, None, None, Push::none(), None).unwrap();
         let user = hex(&[7; 16]);
         let key = [8; 32];
         client.state.contacts.insert(user.clone(), Contact { account_key: key, ..Contact::default() });
@@ -2712,10 +2718,10 @@ mod handle_tests {
             let time: u64 = headers.iter().find(|(n, _)| n == HEADER_TIME).unwrap().1.parse().unwrap();
             self.0.lock().unwrap().push(time);
             let now = wall_ms();
-            match now.abs_diff(time) > yoip::net::limits::MAX_SKEW_MS || self.1 != 0 {
+            match now.abs_diff(time) > oyip::net::limits::MAX_SKEW_MS || self.1 != 0 {
                 true => Ok(Response {
                     status: status::UNAUTHORIZED,
-                    body: yoip::net::request::clock_body(now.saturating_add_signed(self.1)),
+                    body: oyip::net::request::clock_body(now.saturating_add_signed(self.1)),
                 }),
                 false => Ok(Response { status: status::NO_CONTENT, body: Vec::new() }),
             }
@@ -2725,7 +2731,7 @@ mod handle_tests {
     #[test]
     fn a_clock_off_by_an_hour_is_corrected_by_the_hubs_time() {
         let transport = Arc::new(ClockHub(std::sync::Mutex::new(Vec::new()), 0));
-        let mut client = Client::registering(transport.clone(), "CLOCK", None, None, None, Push::none(), None).unwrap();
+        let mut client = Client::<C>::registering(transport.clone(), "CLOCK", None, None, None, Push::none(), None).unwrap();
         for skew in [3_600_000i64, -3_600_000, 0] {
             client.set_clock_skew(skew);
             let before = transport.0.lock().unwrap().len();
@@ -2742,7 +2748,7 @@ mod handle_tests {
         }
         // A hub whose time never fits: no silent `401`, the typed error the apps show, and "try again later".
         let lying = Arc::new(ClockHub(std::sync::Mutex::new(Vec::new()), 3_600_000));
-        let mut client = Client::registering(lying, "LIAR", None, None, None, Push::none(), None).unwrap();
+        let mut client = Client::<C>::registering(lying, "LIAR", None, None, None, Push::none(), None).unwrap();
         let error = client.set_push(Push::none()).unwrap_err();
         assert_eq!(error, Error::Clock);
         assert!(retryable(&error));
@@ -2750,10 +2756,10 @@ mod handle_tests {
 
     #[test]
     fn opening_an_old_outbox_discards_only_profiles() {
-        let mut state = State::default();
-        for content in [Content::Profile { name: "OLD".into() }, Content::Yo] {
+        let mut state = State::<C>::default();
+        for content in [Demo::Control(Control::Profile { name: "OLD".into() }), Demo::Ping] {
             let bytes = Message { sent_at_ms: 1, group: None, content }.encode().unwrap();
-            let plain = encode(&yoip::protocol::envelope::Plain { to: None, content: bytes.into() });
+            let plain = encode(&oyip::seal::envelope::Plain { to: None, content: bytes.into() });
             state.outbox.push_back(Outgoing { seq: state.outbox.len() as u64, plain, ..Default::default() });
         }
         assert!(state.discard_profiles());
@@ -2764,16 +2770,16 @@ mod handle_tests {
     #[test]
     fn unknown_content_is_dropped_and_legacy_profiles_still_name() {
         let transport = Arc::new(ClockHub(std::sync::Mutex::new(Vec::new()), 0));
-        let mut client = Client::registering(transport, "SILENT", None, None, None, Push::none(), None).unwrap();
+        let mut client = Client::<C>::registering(transport, "SILENT", None, None, None, Push::none(), None).unwrap();
         let user = hex(&[7; 16]);
         client.state.contacts.insert(user.clone(), Contact::default());
-        let message = Message { sent_at_ms: 1, group: None, content: Content::Unknown(999) };
+        let message = Message { sent_at_ms: 1, group: None, content: Demo::Unknown(999) };
         client.received(&user, &[8; 32], b"message", message).unwrap();
         assert!(!client.state.contacts[&user].chat);
         assert!(client.state.events.is_empty());
         assert_eq!(client.dropped(), 1);
         // An app from before sends its name as a Profile: still taken, no chat opened.
-        let message = Message { sent_at_ms: 1, group: None, content: Content::Profile { name: "OLD".into() } };
+        let message = Message { sent_at_ms: 1, group: None, content: Demo::Control(Control::Profile { name: "OLD".into() }) };
         client.received(&user, &[8; 32], b"message", message).unwrap();
         assert!(!client.state.contacts[&user].chat);
         assert_eq!(client.state.contacts[&user].name.as_deref(), Some("OLD"));
@@ -2782,7 +2788,7 @@ mod handle_tests {
     #[test]
     fn what_waits_in_memory_is_timed_by_the_monotonic_clock() {
         let transport = Arc::new(ClockHub(std::sync::Mutex::new(Vec::new()), 0));
-        let mut client = Client::registering(transport, "MONO", None, None, None, Push::none(), None).unwrap();
+        let mut client = Client::<C>::registering(transport, "MONO", None, None, None, Push::none(), None).unwrap();
         let user = hex(&[9; 16]);
         client.state.request_wait.insert(user.clone(), (client.monotonic() + 60_000, false));
         // The phone's clock set back an hour during the wait: it ends after the wait all the same.
@@ -2817,7 +2823,7 @@ mod handle_tests {
         }
         let transport = Arc::new(CutOff(std::sync::Mutex::new(Vec::new())));
         let mut client =
-            Client::registering(transport.clone(), "CUTOFF", None, None, None, Push::none(), None).unwrap();
+            Client::<C>::registering(transport.clone(), "CUTOFF", None, None, None, Push::none(), None).unwrap();
         client.state.storage_fetched = true;
         client.set_clock(Arc::new(|| 1_000));
         let error = client.sync(25).unwrap_err();
@@ -2852,7 +2858,7 @@ mod handle_tests {
                 Ok(Response { status, body: encode(&api::Inbox { items, prekeys_left: 10 }) })
             }
         }
-        let mut client = Client::registering(Arc::new(Split), "SPLIT", None, None, None, Push::none(), None).unwrap();
+        let mut client = Client::<C>::registering(Arc::new(Split), "SPLIT", None, None, None, Push::none(), None).unwrap();
         client.state.storage_fetched = true;
         client.sync(0).unwrap();
         assert_eq!(client.unacked, [1, 2]);
@@ -2870,7 +2876,7 @@ mod handle_tests {
     #[test]
     fn outbox_retention_survives_restore_and_keeps_recipients_separate() {
         let mut client =
-            Client::registering(Arc::new(Offline), "RETENTION", None, None, None, Push::none(), None).unwrap();
+            Client::<C>::registering(Arc::new(Offline), "RETENTION", None, None, None, Push::none(), None).unwrap();
         client.set_clock(Arc::new(|| 100));
         client.enqueue("other", vec![2]);
         for n in 0..OUTBOX_PER_RECIPIENT + 3 {
@@ -2879,7 +2885,7 @@ mod handle_tests {
         assert_eq!(client.state.outbox.len(), OUTBOX_PER_RECIPIENT + 1);
         assert_eq!(client.state.outbox[1].plain, 3usize.to_be_bytes());
         assert_eq!(client.dropped(), 3);
-        let mut client = Client::restore(Arc::new(Offline), &client.saved()).unwrap();
+        let mut client = Client::<C>::restore(Arc::new(Offline), &client.saved()).unwrap();
         client.set_clock(Arc::new(|| 100 + OUTBOX_KEPT_MS));
         assert!(!client.prune_outbox(), "exactly 30 days is kept");
         client.enqueue("fresh", vec![3]);
@@ -2892,7 +2898,7 @@ mod handle_tests {
     #[test]
     fn permanent_delivery_rejections_leave_the_outbox_but_transient_ones_wait() {
         let mut client =
-            Client::registering(Arc::new(Offline), "REFUSALS", None, None, None, Push::none(), None).unwrap();
+            Client::<C>::registering(Arc::new(Offline), "REFUSALS", None, None, None, Push::none(), None).unwrap();
         for status in [202, 400, 403, 404, 413, 429, 500, 503, 507] {
             client.state.outbox.clear();
             client.enqueue("recipient", vec![]);
@@ -2936,8 +2942,8 @@ mod handle_tests {
     }
 
     fn yo() -> Vec<u8> {
-        let message = Message { sent_at_ms: 1, group: None, content: Content::Yo }.encode().unwrap();
-        encode(&yoip::protocol::envelope::Plain { to: None, content: message.into() })
+        let message = Message { sent_at_ms: 1, group: None, content: Demo::Ping }.encode().unwrap();
+        encode(&oyip::seal::envelope::Plain { to: None, content: message.into() })
     }
 
     /// The banner stayed on though every Yo went: a bot's echo queues a receipt, on its way (or waiting) just as the
@@ -2945,9 +2951,9 @@ mod handle_tests {
     #[test]
     fn a_receipt_or_a_yo_on_its_way_is_no_waiting_banner() {
         let mut client =
-            Client::registering(Arc::new(Offline), "INFLIGHT", None, None, None, Push::none(), None).unwrap();
-        let receipt = Message { sent_at_ms: 1, group: None, content: Content::Receipt }.encode().unwrap();
-        client.enqueue("bot", encode(&yoip::protocol::envelope::Plain { to: None, content: receipt.into() }));
+            Client::<C>::registering(Arc::new(Offline), "INFLIGHT", None, None, None, Push::none(), None).unwrap();
+        let receipt = Message { sent_at_ms: 1, group: None, content: Demo::Control(Control::Receipt) }.encode().unwrap();
+        client.enqueue("bot", encode(&oyip::seal::envelope::Plain { to: None, content: receipt.into() }));
         assert_eq!((client.waiting(), client.waiting_unheld()), (1, 0), "a receipt is nothing the user sent");
         client.enqueue("friend", yo());
         client.delivering.insert("friend".into());
@@ -2959,7 +2965,7 @@ mod handle_tests {
     /// One friend's full inbox (`507`, a phone off for weeks) is said on their row, not with every send to others.
     #[test]
     fn a_full_inbox_waits_on_its_row() {
-        let mut client = Client::registering(Arc::new(Offline), "FULL", None, None, None, Push::none(), None).unwrap();
+        let mut client = Client::<C>::registering(Arc::new(Offline), "FULL", None, None, None, Push::none(), None).unwrap();
         client.enqueue("full", yo());
         for status in [507, 503] {
             let deliveries = one_delivery(&client, "full", None);
@@ -2992,7 +2998,7 @@ mod handle_tests {
         }
         let transport = Arc::new(Refusing(AtomicUsize::new(0)));
         let mut client =
-            Client::registering(transport.clone(), "SESSIONS", None, None, None, Push::none(), None).unwrap();
+            Client::<C>::registering(transport.clone(), "SESSIONS", None, None, None, Push::none(), None).unwrap();
         let user = hex(&[7; 16]);
         client.enqueue(&user, yo());
         client.prepare().unwrap();
@@ -3026,7 +3032,7 @@ mod handle_tests {
         }
         let transport = Arc::new(Limited(AtomicUsize::new(0)));
         let mut client =
-            Client::registering(transport.clone(), "LOOKUPS", None, None, None, Push::none(), None).unwrap();
+            Client::<C>::registering(transport.clone(), "LOOKUPS", None, None, None, Push::none(), None).unwrap();
         client.enqueue(&hex(&[7; 16]), vec![]);
         client.enqueue(&hex(&[8; 16]), vec![]);
         client.prepare().unwrap();
@@ -3042,7 +3048,7 @@ mod handle_tests {
     /// banner does not stay on for it while everyone else's Yos go.
     #[test]
     fn what_a_contact_holds_waits_without_the_banner() {
-        let mut client = Client::registering(Arc::new(Offline), "QUIET", None, None, None, Push::none(), None).unwrap();
+        let mut client = Client::<C>::registering(Arc::new(Offline), "QUIET", None, None, None, Push::none(), None).unwrap();
         client.state.contacts.insert("changed".into(), Contact { unconfirmed: true, ..Contact::default() });
         client.state.contacts.insert("old".into(), Contact { outdated_at: 5, ..Contact::default() });
         client.enqueue("changed", yo());
@@ -3057,7 +3063,7 @@ mod handle_tests {
     #[test]
     fn a_rate_limit_holds_for_its_time_and_never_at_once() {
         let mut client =
-            Client::registering(Arc::new(Offline), "LIMITED", None, None, None, Push::none(), None).unwrap();
+            Client::<C>::registering(Arc::new(Offline), "LIMITED", None, None, None, Push::none(), None).unwrap();
         let limited = |body: &str| Some(Ok(Response { status: 429, body: body.as_bytes().to_vec() }));
         client.enqueue("a", vec![]);
         let deliveries = one_delivery(&client, "a", None);

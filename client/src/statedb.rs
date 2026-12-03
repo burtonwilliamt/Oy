@@ -3,6 +3,7 @@
 pub(crate) mod cipher;
 mod tables;
 
+use crate::AppContent;
 use crate::error::{Error, Result};
 use crate::Store;
 pub use cipher::Report;
@@ -25,9 +26,9 @@ pub const TURN_ENDED: &str = "the turn on the state ended";
 pub const STALE: &str = "an older state";
 
 /// A database snapshot for a live client. Encrypted tables can be loaded without sealing them again.
-pub enum Loaded {
+pub enum Loaded<C> {
     Same,
-    Newer { word: String, state: Box<crate::state::State>, records: crate::signal::Entries },
+    Newer { word: String, state: Box<crate::state::State<C>>, records: crate::signal::Entries },
     Gone,
 }
 
@@ -151,7 +152,7 @@ impl StateDb {
         result
     }
 
-    pub fn load(&self, known: Option<&str>, key: &[u8; 32]) -> Result<Loaded> {
+    pub fn load<C: AppContent>(&self, known: Option<&str>, key: &[u8; 32]) -> Result<Loaded<C>> {
         self.on_cipher(|cipher, conn, _| {
             if key != &*cipher.key {
                 return Err(Error::State);
@@ -171,8 +172,8 @@ impl StateDb {
     }
 
     /// Whether the state here finished its registration: false for none, or one still waiting for the hub's answer.
-    pub fn registered(&self) -> Result<bool> {
-        Ok(match self.load(None, &self.cipher.key)? {
+    pub fn registered<C: AppContent>(&self) -> Result<bool> {
+        Ok(match self.load::<C>(None, &self.cipher.key)? {
             Loaded::Newer { state, .. } => state.registering.is_none(),
             Loaded::Same | Loaded::Gone => false,
         })
@@ -201,10 +202,10 @@ impl StateDb {
         kept.1 += 1;
     }
 
-    fn write_tables(
+    fn write_tables<C: AppContent>(
         &self,
         known: Option<&str>,
-        state: &crate::state::State,
+        state: &crate::state::State<C>,
         records: &crate::signal::Entries,
         held: Option<&dyn Fn() -> bool>,
     ) -> Result<String> {
@@ -254,10 +255,10 @@ impl StateDb {
 
 /// A state written to the tables of a database in memory and read back: what a restart would read (tests).
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) fn round_trip(
-    state: &crate::state::State,
+pub(crate) fn round_trip<C: AppContent>(
+    state: &crate::state::State<C>,
     records: &crate::signal::Entries,
-) -> Result<(crate::state::State, crate::signal::Entries)> {
+) -> Result<(crate::state::State<C>, crate::signal::Entries)> {
     let mut conn = Connection::open_in_memory().map_err(cipher::sqlite_error)?;
     conn.execute_batch(include_str!("statedb/schema.sql")).map_err(cipher::sqlite_error)?;
     let tx = conn.transaction().map_err(cipher::sqlite_error)?;
@@ -284,7 +285,7 @@ impl DbStore {
         &self.db
     }
 
-    pub fn load(&self, key: &[u8; 32]) -> Result<Loaded> {
+    pub fn load<C: AppContent>(&self, key: &[u8; 32]) -> Result<Loaded<C>> {
         let known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
         self.db.load(known.as_deref(), key)
     }
@@ -316,10 +317,10 @@ impl DbStore {
     }
 }
 
-impl Store for DbStore {
+impl<C: AppContent> Store<C> for DbStore {
     fn save_state(
         &self,
-        state: &crate::state::State,
+        state: &crate::state::State<C>,
         records: crate::signal::Entries,
     ) -> std::result::Result<(), String> {
         self.save_with(|known| {
@@ -332,6 +333,19 @@ impl Store for DbStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    type C = crate::demo::Demo;
+    #[allow(dead_code)]
+    type Client<X = C> = crate::Client<X>;
+    #[allow(dead_code)]
+    type State<X = C> = crate::state::State<X>;
+    #[allow(dead_code)]
+    type Event<X = C> = crate::Event<X>;
+    #[allow(dead_code)]
+    type Message<X = C> = crate::Message<X>;
+    #[allow(unused_imports)]
+    use crate::demo::Demo;
+    #[allow(unused_imports)]
+    use oyip::seal::control::Control;
 
     pub(super) struct Dir(pub(super) PathBuf);
     impl Dir {
@@ -366,17 +380,17 @@ mod tests {
         }
     }
 
-    fn initial() -> crate::state::State {
-        let push = yoip::net::api::Push::none();
+    fn initial() -> crate::state::State<C> {
+        let push = oyip::net::api::Push::none();
         crate::Client::registering(Arc::new(Offline), "JO", None, None, None, push, None).unwrap().saved().state
     }
 
-    fn write(db: &StateDb, known: Option<&str>, state: &crate::state::State) -> Result<String> {
+    fn write(db: &StateDb, known: Option<&str>, state: &crate::state::State<C>) -> Result<String> {
         db.write_tables(known, state, &Default::default(), None)
     }
 
-    fn read(db: &StateDb) -> (String, crate::state::State) {
-        let Loaded::Newer { word, state, .. } = db.load(None, &KEY).unwrap() else {
+    fn read(db: &StateDb) -> (String, crate::state::State<C>) {
+        let Loaded::Newer { word, state, .. } = db.load::<C>(None, &KEY).unwrap() else {
             panic!("expected a stored state");
         };
         (word, *state)
@@ -389,18 +403,18 @@ mod tests {
         let conn = db.cipher.connect(&db.path, false).unwrap();
         let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
         assert_eq!(mode, "wal");
-        assert!(matches!(db.load(None, &KEY).unwrap(), Loaded::Gone));
+        assert!(matches!(db.load::<C>(None, &KEY).unwrap(), Loaded::Gone));
         let mut state = initial();
         let first = write(&db, None, &state).unwrap();
         assert!(write(&db, None, &state).is_err());
-        assert!(matches!(db.load(Some(&first), &KEY).unwrap(), Loaded::Same));
+        assert!(matches!(db.load::<C>(Some(&first), &KEY).unwrap(), Loaded::Same));
         state.next_seq += 1;
         let second = write(&db, Some(&first), &state).unwrap();
         assert!(write(&db, Some(&first), &state).is_err());
         assert_eq!(read(&db).1.next_seq, state.next_seq);
         db.clear().unwrap();
         assert!(write(&db, Some(&second), &state).is_err());
-        assert!(matches!(db.load(None, &KEY).unwrap(), Loaded::Gone));
+        assert!(matches!(db.load::<C>(None, &KEY).unwrap(), Loaded::Gone));
     }
 
     #[test]
@@ -461,7 +475,7 @@ mod tests {
         held.store(false, Ordering::Relaxed);
         state.next_seq += 1;
         assert!(store.save_state(&state, Default::default()).is_err());
-        assert!(matches!(db.load(Some(&word), &KEY).unwrap(), Loaded::Same));
+        assert!(matches!(db.load::<C>(Some(&word), &KEY).unwrap(), Loaded::Same));
     }
 
     /// A turn taken back is no failure of the database (iOS ended the time; not counted), a stale save under a held
@@ -532,7 +546,7 @@ mod tests {
         let mut reader = db.cipher.connect(&db.path, false).unwrap();
         let tx = reader.transaction().unwrap();
         let word = cipher::Cipher::word(&tx).unwrap().unwrap();
-        let (_, _, rows) = tables::read(&tx, &db.cipher.key).unwrap();
+        let (_, _, rows) = tables::read::<C>(&tx, &db.cipher.key).unwrap();
         db.clear().unwrap();
         db.keep(clears, Snapshot { word, rows });
         drop(tx);
@@ -585,11 +599,11 @@ mod tests {
         let mut state = initial();
         let word = write(&db, None, &state).unwrap();
         free();
-        assert!(matches!(db.load(Some(&word), &KEY).unwrap(), Loaded::Same));
+        assert!(matches!(db.load::<C>(Some(&word), &KEY).unwrap(), Loaded::Same));
         free();
         let (word, _) = read(&db);
         free();
-        assert!(db.registered().is_ok());
+        assert!(db.registered::<C>().is_ok());
         free();
         state.next_seq += 1;
         assert!(write(&db, Some("an older one"), &state).is_err());

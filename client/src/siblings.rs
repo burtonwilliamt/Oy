@@ -3,21 +3,21 @@
 //! Signal, the app is told of every device added. One the roster dropped (removed or replaced, `siblings_retired`)
 //! gets nothing from here even if the hub lists it again. None of it is an app event.
 use super::*;
-use yoip::protocol::content::{Read, SyncMessage, MAX_READ};
+use oyip::seal::control::{Read, SyncMessage, MAX_READ};
 
 /// The most threads whose newest message is kept (`last_in`).
 const KEPT_THREADS: usize = 1000;
 /// The most own devices kept as dropped from the roster (`siblings_retired`).
 const KEPT_RETIRED: usize = 64;
 
-impl Client {
+impl<C: AppContent> Client<C> {
     /// A sync to this account's other devices; `false`: none to take it.
     pub(super) fn queue_sync(&mut self, sync: SyncMessage) -> Result<bool> {
-        self.queue_own(Content::Sync(sync))
+        self.queue_own(C::from_control(oyip::seal::control::Control::Sync(sync)))
     }
 
     /// Content for this account's other devices (a sync, or a receipt that starts a new session).
-    pub(super) fn queue_own(&mut self, content: Content) -> Result<bool> {
+    pub(super) fn queue_own(&mut self, content: C) -> Result<bool> {
         let audience = self.own_audience();
         if audience.is_empty() {
             return Ok(false);
@@ -140,7 +140,7 @@ impl Client {
     }
 
     /// A message from another device of this account, opened in its session.
-    pub(super) fn receive_sibling(&mut self, plain: Plain, message: Message) -> Result<()> {
+    pub(super) fn receive_sibling(&mut self, plain: Plain, message: Message<C>) -> Result<()> {
         // A copy of what it sent to someone (Signal's sent transcript): the thread shows it as sent from here, and
         // writing accepted the contact. Only a 1:1 message of a contact this device knows (a new chat is not made
         // from it: its keys come with the next lookup); a group's is not taken yet.
@@ -155,8 +155,8 @@ impl Client {
             }
             return Ok(());
         }
-        match message.content {
-            Content::Sync(SyncMessage::Read(reads)) => {
+        match message.content.control() {
+            Some(oyip::seal::control::Control::Sync(SyncMessage::Read(reads))) => {
                 for read in reads {
                     let Some(thread) = read.user.map(|u| hex(&u)).or_else(|| read.group.map(|g| hex(&g))) else {
                         continue;
@@ -170,7 +170,7 @@ impl Client {
                 }
             }
             // Read once the inbox is (`after_sync`), as Signal's job fetches the latest storage.
-            Content::Sync(SyncMessage::StorageChanged) => {
+            Some(oyip::seal::control::Control::Sync(SyncMessage::StorageChanged)) => {
                 self.state.storage_fetched = false;
                 self.after_due = true;
             }

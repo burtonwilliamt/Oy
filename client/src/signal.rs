@@ -349,15 +349,15 @@ impl Records {
     }
 
     /// A new one-time EC prekey, saved: its public part for the hub.
-    pub fn new_prekey(&mut self, id: u32) -> Result<yoip::net::api::Prekey> {
+    pub fn new_prekey(&mut self, id: u32) -> Result<oyip::net::api::Prekey> {
         let pair = KeyPair::generate(&mut rand::rng());
         let record = PreKeyRecord::new(PreKeyId::from(id), &pair);
         self.prekeys.0.insert(id.to_string(), record.serialize().map_err(signal)?);
-        Ok(yoip::net::api::Prekey { id, key: pair.public_key.serialize().to_vec().into() })
+        Ok(oyip::net::api::Prekey { id, key: pair.public_key.serialize().to_vec().into() })
     }
 
     /// A new signed EC prekey, saved, signed by the identity key.
-    pub fn new_signed(&mut self, id: u32, now_ms: u64) -> Result<yoip::net::api::SignedPrekey> {
+    pub fn new_signed(&mut self, id: u32, now_ms: u64) -> Result<oyip::net::api::SignedPrekey> {
         let pair = KeyPair::generate(&mut rand::rng());
         let public = pair.public_key.serialize();
         let signature = self
@@ -369,18 +369,18 @@ impl Records {
         let record =
             SignedPreKeyRecord::new(SignedPreKeyId::from(id), Timestamp::from_epoch_millis(now_ms), &pair, &signature);
         self.signed.0.insert(id.to_string(), record.serialize().map_err(signal)?);
-        Ok(yoip::net::api::SignedPrekey { id, key: public.to_vec().into(), signature: signature.to_vec().into() })
+        Ok(oyip::net::api::SignedPrekey { id, key: public.to_vec().into(), signature: signature.to_vec().into() })
     }
 
     /// A new Kyber prekey, saved, signed by the identity key: a one-time one or a last resort.
-    pub fn new_kyber(&mut self, id: u32, last_resort: bool) -> Result<yoip::net::api::SignedPrekey> {
+    pub fn new_kyber(&mut self, id: u32, last_resort: bool) -> Result<oyip::net::api::SignedPrekey> {
         let record = KyberPreKeyRecord::generate(KYBER, KyberPreKeyId::from(id), self.identities.pair.private_key())
             .map_err(signal)?;
         let public = record.public_key().map_err(signal)?.serialize();
         let signature = record.signature().map_err(signal)?;
         let prefix = if last_resort { "kl" } else { "k" };
         self.kyber.keys.insert(format!("{prefix}/{id}"), record.serialize().map_err(signal)?);
-        Ok(yoip::net::api::SignedPrekey { id, key: public.to_vec().into(), signature: signature.into() })
+        Ok(oyip::net::api::SignedPrekey { id, key: public.to_vec().into(), signature: signature.into() })
     }
 }
 
@@ -503,6 +503,19 @@ impl KyberPreKeyStore for Kyber {
 #[cfg(test)]
 mod tests {
     use super::*;
+    type C = crate::demo::Demo;
+    #[allow(dead_code)]
+    type Client<X = C> = crate::Client<X>;
+    #[allow(dead_code)]
+    type State<X = C> = crate::state::State<X>;
+    #[allow(dead_code)]
+    type Event<X = C> = crate::Event<X>;
+    #[allow(dead_code)]
+    type Message<X = C> = crate::Message<X>;
+    #[allow(unused_imports)]
+    use crate::demo::Demo;
+    #[allow(unused_imports)]
+    use oyip::seal::control::Control;
 
     #[test]
     fn a_last_resort_replay_is_refused_while_its_prekey_is_kept_and_its_markers_go_with_it() {

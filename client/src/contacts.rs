@@ -3,9 +3,9 @@ use super::*;
 /// One side of a safety number: a user id and its account key.
 type Side = (Vec<u8>, Key);
 
-impl Client {
+impl<C: AppContent> Client<C> {
     /// Says yes to a request (spec 3.3): a contact from now on, sent the profile key and a receipt.
-    pub fn accept(&mut self, who: &str) -> Result<Vec<Event>> {
+    pub fn accept(&mut self, who: &str) -> Result<Vec<Event<C>>> {
         let result = (|| {
             let user = self.user_named(&Handle::parse(who)?)?.0;
             let contact = self.state.contacts.entry(user.clone()).or_default();
@@ -27,7 +27,7 @@ impl Client {
             if let Some(contact) = c.state.contacts.get_mut(&user).filter(|c| !c.accepted) {
                 contact.chat = false;
             }
-            let theirs = |e: &Event| matches!(e, Event::Message { user: from, .. } if *from == user);
+            let theirs = |e: &Event<C>| matches!(e, Event::Message { user: from, .. } if *from == user);
             c.state.events.retain(|e| !theirs(e));
             c.persist()
         })
@@ -70,9 +70,9 @@ impl Client {
     }
 
     /// Sets the local profile name.
-    pub fn set_name(&mut self, name: &str) -> Result<Vec<Event>> {
+    pub fn set_name(&mut self, name: &str) -> Result<Vec<Event<C>>> {
         let result = (|| {
-            Message { sent_at_ms: 0, group: None, content: Content::Profile { name: name.to_owned() } }.encode()?;
+            Message { sent_at_ms: 0, group: None, content: C::from_control(oyip::seal::control::Control::Profile { name: name.to_owned() }) }.encode()?;
             self.state.name = Some(name.to_owned());
             self.deliver()
         })();
@@ -288,7 +288,7 @@ impl Client {
         contact.blocked = blocked;
         if blocked {
             // From waiting and from handed-out, unacknowledged events, which a restart hands out again.
-            let theirs = |e: &Event| {
+            let theirs = |e: &Event<C>| {
                 matches!(e, Event::Message { user: from, .. }
                     | Event::GroupMessage { user: from, .. } if from == user)
             };

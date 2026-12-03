@@ -1,6 +1,6 @@
 use super::*;
 
-impl Client {
+impl<C: AppContent> Client<C> {
     /// Makes `fresh` one-time prekeys of each kind and, with `rotate`, a new signed prekey and last resort (spec 3.1).
     pub(super) fn make_prekeys(&mut self, fresh: u32, rotate: bool) -> Result<api::Prekeys> {
         let now = (self.clock)();

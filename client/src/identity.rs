@@ -3,8 +3,8 @@
 use crate::error::{Error, Result};
 use crate::signal::identity_of;
 use libsignal_protocol::{Fingerprint, IdentityKey, IdentityKeyPair, PrivateKey};
-use yoip::net::cert::{self, DeviceCertificate};
-use yoip::KEY_LEN;
+use oyip::net::cert::{self, DeviceCertificate};
+use oyip::KEY_LEN;
 
 pub type Key = [u8; KEY_LEN];
 
@@ -34,7 +34,7 @@ pub fn account_key(pair: &IdentityKeyPair) -> Key {
 }
 
 /// The account key's XEdDSA signature over `message` (libsignal's `calculate_signature`).
-pub fn sign(pair: &IdentityKeyPair, message: &[u8]) -> [u8; yoip::SIGNATURE_LEN] {
+pub fn sign(pair: &IdentityKeyPair, message: &[u8]) -> [u8; oyip::SIGNATURE_LEN] {
     let signature = pair.private_key().calculate_signature(message, &mut rand::rng()).expect("a Curve25519 key signs");
     (*signature).try_into().expect("an XEdDSA signature is 64 bytes")
 }
@@ -45,7 +45,7 @@ pub fn certify(account: &IdentityKeyPair, device_key: &[u8]) -> DeviceCertificat
 }
 
 /// An XEdDSA signature by the Curve25519 private key `secret` (a device's auth key, spec 4.1).
-pub fn sign_with(secret: &Key, message: &[u8]) -> [u8; yoip::SIGNATURE_LEN] {
+pub fn sign_with(secret: &Key, message: &[u8]) -> [u8; oyip::SIGNATURE_LEN] {
     let private = PrivateKey::deserialize(secret).expect("32 bytes are a Curve25519 private key");
     let signature = private.calculate_signature(message, &mut rand::rng()).expect("a Curve25519 key signs");
     (*signature).try_into().expect("an XEdDSA signature is 64 bytes")
@@ -91,6 +91,19 @@ pub fn safety_code_matches(me: (&[u8], &Key), them: (&[u8], &Key), scanned: &[u8
 #[cfg(test)]
 mod tests {
     use super::*;
+    type C = crate::demo::Demo;
+    #[allow(dead_code)]
+    type Client<X = C> = crate::Client<X>;
+    #[allow(dead_code)]
+    type State<X = C> = crate::state::State<X>;
+    #[allow(dead_code)]
+    type Event<X = C> = crate::Event<X>;
+    #[allow(dead_code)]
+    type Message<X = C> = crate::Message<X>;
+    #[allow(unused_imports)]
+    use crate::demo::Demo;
+    #[allow(unused_imports)]
+    use oyip::seal::control::Control;
 
     #[test]
     fn a_certificate_verifies_and_a_legacy_secret_keeps_its_identity() {

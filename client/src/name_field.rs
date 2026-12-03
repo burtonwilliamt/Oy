@@ -12,8 +12,8 @@
 
 use crate::Attested;
 use unicode_segmentation::UnicodeSegmentation;
-use yoip::net::api::status;
-use yoip::net::handle;
+use oyip::net::api::status;
+use oyip::net::handle;
 
 /// How long the device check may take before the name is checked as not verifiable.
 pub const DEVICE_TIMEOUT_MS: u64 = 3000;
@@ -256,6 +256,19 @@ pub fn forbidden(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    type C = crate::demo::Demo;
+    #[allow(dead_code)]
+    type Client<X = C> = crate::Client<X>;
+    #[allow(dead_code)]
+    type State<X = C> = crate::state::State<X>;
+    #[allow(dead_code)]
+    type Event<X = C> = crate::Event<X>;
+    #[allow(dead_code)]
+    type Message<X = C> = crate::Message<X>;
+    #[allow(unused_imports)]
+    use crate::demo::Demo;
+    #[allow(unused_imports)]
+    use oyip::seal::control::Control;
 
     fn attested() -> Attested {
         Attested { platform: 1, payload: vec![1], challenge: vec![9; 32] }

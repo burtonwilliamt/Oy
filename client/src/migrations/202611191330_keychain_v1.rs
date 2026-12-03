@@ -1,5 +1,6 @@
 //! The keychain item v1/v2 and the old state files of an install from before the keys were libsignal's: signed in
 //! once, then gone. Remove once every keychain item is v3.
+use crate::AppContent;
 use crate::keychain::{Item, ITEM_VERSION};
 use crate::{signal::Entries, state::State, Error, Result};
 use rusqlite::{Connection, OpenFlags};
@@ -216,7 +217,7 @@ pub fn sign_in(
 
 /// A state file of the build before the database (YoGPT's `state`), in today's form: the same device, its sessions
 /// and what waits, so the bot goes on without registering again (README.md, CLI).
-pub fn read_state(blob: &[u8], key: &[u8; 32]) -> Result<(State, Entries)> {
+pub fn read_state<C: AppContent>(blob: &[u8], key: &[u8; 32]) -> Result<(State<C>, Entries)> {
     let (version, mut json, records) = crate::state::open_legacy(blob, key)?;
     if version == 1 {
         return Err(Error::State);
@@ -266,6 +267,19 @@ pub fn legacy_account_secret(seed: &[u8; 32]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    type C = crate::demo::Demo;
+    #[allow(dead_code)]
+    type Client<X = C> = crate::Client<X>;
+    #[allow(dead_code)]
+    type State<X = C> = crate::state::State<X>;
+    #[allow(dead_code)]
+    type Event<X = C> = crate::Event<X>;
+    #[allow(dead_code)]
+    type Message<X = C> = crate::Message<X>;
+    #[allow(unused_imports)]
+    use crate::demo::Demo;
+    #[allow(unused_imports)]
+    use oyip::seal::control::Control;
 
     fn shown() -> Shown {
         Shown { username: "Jo".into(), user_id: vec![1; 16], by_passkey: true, by_code: Some(true) }
@@ -277,7 +291,7 @@ mod tests {
 
     fn stored(secret: u8) -> Item {
         let mut item =
-            crate::keychain::decode(include_bytes!("../../../../tests/fixtures/keychain-v1/item-v3.json")).unwrap();
+            crate::keychain::decode(include_bytes!("../../tests/fixtures/keychain-v1/item-v3.json")).unwrap();
         item.user_id = vec![1; 16];
         item.account_key = vec![secret; 32];
         item

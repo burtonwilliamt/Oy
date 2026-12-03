@@ -1,5 +1,6 @@
 //! Settings › Encryption's live checks: facts from the state about keys at the hub, sessions and contacts.
 
+use crate::AppContent;
 use crate::Client;
 
 /// A device's security as it stands now.
@@ -38,7 +39,7 @@ impl SecurityStatus {
     }
 }
 
-impl Client {
+impl<C: AppContent> Client<C> {
     pub fn security_status(&self) -> SecurityStatus {
         let mut status = SecurityStatus {
             account_key: crate::hex(&self.my_account_key()),
@@ -65,6 +66,19 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    type C = crate::demo::Demo;
+    #[allow(dead_code)]
+    type Client<X = C> = crate::Client<X>;
+    #[allow(dead_code)]
+    type State<X = C> = crate::state::State<X>;
+    #[allow(dead_code)]
+    type Event<X = C> = crate::Event<X>;
+    #[allow(dead_code)]
+    type Message<X = C> = crate::Message<X>;
+    #[allow(unused_imports)]
+    use crate::demo::Demo;
+    #[allow(unused_imports)]
+    use oyip::seal::control::Control;
 
     #[test]
     fn days_since_a_replacement() {

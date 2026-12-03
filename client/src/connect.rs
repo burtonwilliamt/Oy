@@ -1,6 +1,21 @@
 use super::*;
 use crate::storage::Connection;
-use yoip::protocol::content::{CONNECT, CONNECTED, CONNECT_DECLINED, CONNECT_END, CONNECT_ENDED, CONNECT_REFUSED};
+
+/// What a connection message (`AppContent::connection`) carries, by kind. To the service: the code of a connect link
+/// the user allowed; and a connection to end, with a fresh code.
+pub const CONNECT: u8 = 0;
+pub const CONNECT_END: u8 = 1;
+/// From the service, with the code it answers: connected, refused, ended.
+pub const CONNECTED: u8 = 2;
+pub const CONNECT_REFUSED: u8 = 3;
+pub const CONNECT_ENDED: u8 = 4;
+/// To the service: the code of a connect link the user declined. No answer.
+pub const CONNECT_DECLINED: u8 = 5;
+
+/// The app's connection message, if it has them.
+fn connection_message<C: AppContent>(kind: u8, code: [u8; 32]) -> Result<C> {
+    C::connect(kind, code).ok_or(Error::Protocol("no service connections in this app"))
+}
 
 /// How long a connect link's code is good (the service's own time for it).
 const WAIT_MS: u64 = 10 * 60 * 1000;
@@ -23,7 +38,7 @@ pub struct ConnectionInfo {
 /// A connection as it came to a service: the user, `CONNECT`, `CONNECT_END` or `CONNECT_DECLINED`, the code.
 pub type ConnectRequest = (String, u8, [u8; 32]);
 
-impl Client {
+impl<C: AppContent> Client<C> {
     /// What users asked of this service's connections, in order; never app events or synced content.
     pub fn take_connect_requests(&mut self) -> Vec<ConnectRequest> {
         std::mem::take(&mut self.connect_requests)
@@ -55,7 +70,7 @@ impl Client {
     }
 
     /// Connects `service`, a bot, with another one: a contact from now on, told the code of its connect link.
-    pub fn connect_service(&mut self, service: &str, code: [u8; 32]) -> Result<Vec<Event>> {
+    pub fn connect_service(&mut self, service: &str, code: [u8; 32]) -> Result<Vec<Event<C>>> {
         let result = self.connect_inner(service, code);
         self.finish_sent(result)
     }
@@ -71,7 +86,7 @@ impl Client {
             c.keep_friend(&user);
             c.set_connection(&user, |connection| {
                 connection.name = name;
-                connection.waiting = Some(yoip::b64(&code));
+                connection.waiting = Some(oyip::b64(&code));
                 connection.refused = false;
                 connection.ending = None;
             });
@@ -106,7 +121,7 @@ impl Client {
 
     /// Declines to connect `service`: it is told the code of its connect link, so whoever waits for it is told. Who was
     /// no contact is none after it, and gets no key or name of this account.
-    pub fn decline_service(&mut self, service: &str, code: [u8; 32]) -> Result<Vec<Event>> {
+    pub fn decline_service(&mut self, service: &str, code: [u8; 32]) -> Result<Vec<Event<C>>> {
         let result = self.decline_inner(service, code);
         self.finish_sent(result)
     }
@@ -122,7 +137,7 @@ impl Client {
             if let Some(contact) = c.state.contacts.get_mut(&user).filter(|_| !accepted) {
                 (contact.accepted, contact.key_due) = (false, false);
             }
-            c.send_message(&user, Content::Connect { kind: CONNECT_DECLINED, code })?;
+            c.send_message(&user, connection_message(CONNECT_DECLINED, code)?)?;
             c.encrypt_waiting(&user);
             c.persist()
         })?;
@@ -130,7 +145,7 @@ impl Client {
     }
 
     /// Ends the connection of a service (user id): it forgets this user. Gone at once when the account is.
-    pub fn disconnect_service(&mut self, user: &str) -> Result<Vec<Event>> {
+    pub fn disconnect_service(&mut self, user: &str) -> Result<Vec<Event<C>>> {
         let result = self.disconnect_inner(user);
         self.finish_sent(result)
     }
@@ -160,14 +175,14 @@ impl Client {
             self.start_chat(&Handle::parse(user)?)?;
         }
         self.atomic(|c| {
-            c.set_connection(user, |connection| end(connection, Some(yoip::b64(&code))));
+            c.set_connection(user, |connection| end(connection, Some(oyip::b64(&code))));
             c.queue_connect(user, CONNECT_END, code)
         })?;
         self.deliver_now()
     }
 
     /// A service's answer to `user`: `CONNECTED`, `CONNECT_REFUSED` or `CONNECT_ENDED`, with the code it was asked by.
-    pub fn answer_connection(&mut self, user: &str, kind: u8, code: [u8; 32]) -> Result<Vec<Event>> {
+    pub fn answer_connection(&mut self, user: &str, kind: u8, code: [u8; 32]) -> Result<Vec<Event<C>>> {
         let result = self.atomic(|c| c.queue_connect(user, kind, code)).and_then(|()| self.deliver_now());
         self.finish_sent(result)
     }
@@ -175,7 +190,7 @@ impl Client {
     fn queue_connect(&mut self, user: &str, kind: u8, code: [u8; 32]) -> Result<()> {
         self.accept_writing(user);
         self.queue_key(user)?;
-        self.send_message(user, Content::Connect { kind, code })?;
+        self.send_message(user, connection_message(kind, code)?)?;
         self.encrypt_waiting(user);
         self.persist()
     }
@@ -189,7 +204,7 @@ impl Client {
             return;
         }
         let Some(connection) = self.state.storage.connections.get(user).map(|field| &field.value) else { return };
-        let code = Some(yoip::b64(&code));
+        let code = Some(oyip::b64(&code));
         let answers = match kind {
             CONNECTED | CONNECT_REFUSED => connection.waiting == code,
             CONNECT_ENDED => connection.ending == code,

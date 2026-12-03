@@ -3,13 +3,15 @@
 //! one revision on (of two at once, the loser is made again on the winner). A Yo goes to each member over the
 //! sessions, endorsed where the sender lacks a member's profile key, and names the revision so a member behind fetches.
 
+use crate::AppContent;
 use crate::state::{hex, unhex, Group};
-use crate::{expect, refused, retryable, shown, user_bytes, Client, Content, Error, Event, Result};
+use crate::{expect, refused, retryable, shown, user_bytes, Client, Error, Event, Message, Result};
+use oyip::seal::control::Control;
 use libsignal_protocol::{Aci, Pni};
-use yoip::net::api::{self, status, GroupAction, GroupAnswer, NewMember};
-use yoip::net::limits::MAX_BLOB_FETCHES;
-use yoip::protocol::content::{GroupKey, GroupTag, MAX_GROUP, MAX_NAME_LEN};
-use yoip::{decode, encode};
+use oyip::net::api::{self, status, GroupAction, GroupAnswer, NewMember};
+use oyip::net::limits::MAX_BLOB_FETCHES;
+use oyip::seal::control::{GroupKey, GroupTag, MAX_GROUP, MAX_NAME_LEN};
+use oyip::{decode, encode};
 use zkgroup::auth::{AuthCredentialWithPni, AuthCredentialWithPniZkc, AuthCredentialWithPniZkcResponse};
 use zkgroup::groups::{
     GroupMasterKey, GroupSecretParams, GroupSendEndorsement, GroupSendEndorsementsResponse, UuidCiphertext,
@@ -99,7 +101,7 @@ enum Intent {
     Purge,
 }
 
-impl Client {
+impl<C: AppContent> Client<C> {
     /// Pins the hub's zkgroup `ServerPublicParams` (spec 3.4); without them no group is made, changed or fetched.
     pub fn set_zk_params(&mut self, bytes: &[u8]) -> Result<()> {
         self.zk = Some(zkgroup::deserialize(bytes).map_err(|_| Error::Protocol("not ServerPublicParams"))?);
@@ -129,7 +131,7 @@ impl Client {
     }
 
     /// Makes a group of this account and `members` (user ids) at the hub and tells them; returns its id.
-    pub fn create_group(&mut self, name: &str, members: &[String]) -> Result<(String, Vec<Event>)> {
+    pub fn create_group(&mut self, name: &str, members: &[String]) -> Result<(String, Vec<Event<C>>)> {
         let result = self.create_group_inner(name, members);
         self.finish_with(result)
     }
@@ -178,32 +180,32 @@ impl Client {
         Ok(id)
     }
 
-    pub fn rename_group(&mut self, id: &str, name: &str) -> Result<Vec<Event>> {
+    pub fn rename_group(&mut self, id: &str, name: &str) -> Result<Vec<Event<C>>> {
         let result = self.change(id, Intent::Rename(name.to_owned()));
         self.finish(result)
     }
 
-    pub fn add_to_group(&mut self, id: &str, users: &[String]) -> Result<Vec<Event>> {
+    pub fn add_to_group(&mut self, id: &str, users: &[String]) -> Result<Vec<Event<C>>> {
         let users = users.iter().map(|u| u.to_ascii_lowercase()).collect();
         let result = self.change(id, Intent::Add(users));
         self.finish(result)
     }
 
-    pub fn remove_from_group(&mut self, id: &str, users: &[String]) -> Result<Vec<Event>> {
+    pub fn remove_from_group(&mut self, id: &str, users: &[String]) -> Result<Vec<Event<C>>> {
         let users = users.iter().map(|u| u.to_ascii_lowercase()).collect();
         let result = self.change(id, Intent::Remove(users));
         self.finish(result)
     }
 
     /// Leaves a group: the others are told, this account gets nothing of it any more.
-    pub fn leave_group(&mut self, id: &str) -> Result<Vec<Event>> {
+    pub fn leave_group(&mut self, id: &str) -> Result<Vec<Event<C>>> {
         let me = self.state.user_id.clone();
         let result = self.change(id, Intent::Remove(vec![me]));
         self.finish(result)
     }
 
     /// Says yes to a group a stranger added this account to: its profile key goes to the hub entry and the members.
-    pub fn accept_group(&mut self, id: &str) -> Result<Vec<Event>> {
+    pub fn accept_group(&mut self, id: &str) -> Result<Vec<Event<C>>> {
         let result = (|| {
             let group = self.state.groups.get_mut(id).ok_or(Error::Protocol("no such group"))?;
             group.accepted = true;
@@ -222,7 +224,7 @@ impl Client {
     }
 
     /// A Yo (with a photo or video or not) to a group this account is in.
-    pub fn send_group(&mut self, id: &str, content: Content) -> Result<Vec<Event>> {
+    pub fn send_group(&mut self, id: &str, content: C) -> Result<Vec<Event<C>>> {
         let result = self.send_group_inner(id, content);
         self.finish_sent(result)
     }
@@ -230,11 +232,11 @@ impl Client {
     /// `send_group` split around its network step, as `send_begin`: with the group's endorsements fresh and a session
     /// with every member, the Yo is queued and saved and the deliveries are handed out. `None`, with nothing changed:
     /// `send_group` instead.
-    pub fn send_group_begin(&mut self, id: &str, content: Content) -> Option<crate::Deliveries> {
+    pub fn send_group_begin(&mut self, id: &str, content: C) -> Option<crate::Deliveries> {
         if self.replaced.get() {
             return None;
         }
-        if !shown(&content) || !matches!(content, Content::Yo | Content::Photo(_) | Content::Video { .. }) {
+        if !shown(&content) {
             return None;
         }
         let group = self.group(id).ok()?;
@@ -278,7 +280,7 @@ impl Client {
     }
 
     /// Opens the sessions a group's photo or video needs and says for how many fetches to upload it.
-    pub fn open_group(&mut self, id: &str) -> Result<(u32, Vec<Event>)> {
+    pub fn open_group(&mut self, id: &str) -> Result<(u32, Vec<Event<C>>)> {
         let result = self.group(id).and_then(|g| {
             self.not_empty(&g)?;
             self.reach_all(&g.members)?;
@@ -303,11 +305,11 @@ impl Client {
             .ok_or(Error::Protocol("not in this group"))
     }
 
-    fn send_group_inner(&mut self, id: &str, content: Content) -> Result<()> {
+    fn send_group_inner(&mut self, id: &str, content: C) -> Result<()> {
         if self.replaced.get() {
             return Err(Error::Replaced);
         }
-        if !shown(&content) || !matches!(content, Content::Yo | Content::Photo(_) | Content::Video { .. }) {
+        if !shown(&content) {
             return Err(Error::Protocol("not content for a group"));
         }
         let mut group = self.group(id)?;
@@ -725,7 +727,7 @@ impl Client {
     }
 
     /// A Yo from `from` to a group: shown if they are a member; held while the group is fetched.
-    pub(crate) fn group_yo(&mut self, from: &str, tag: GroupTag, sent_at_ms: u64, content: Content) {
+    pub(crate) fn group_yo(&mut self, from: &str, tag: GroupTag, sent_at_ms: u64, content: C) {
         let Some(id) = self.group_named(tag, from) else { return };
         let group = self.state.groups[&id].clone();
         let current = group.revision > 0 && group.revision >= tag.revision;
@@ -742,7 +744,7 @@ impl Client {
         self.show_or_hold(&id, current, event);
     }
 
-    fn show_or_hold(&mut self, id: &str, current: bool, event: Event) {
+    fn show_or_hold(&mut self, id: &str, current: bool, event: Event<C>) {
         if current {
             self.push_event(event);
         } else if self.state.group_held.len() < MAX_HELD {
@@ -840,7 +842,7 @@ impl Client {
         let tag = GroupTag { key: key_of(&group)?, revision: group.revision };
         let reached = self.reach_all(users)?;
         self.atomic(|c| {
-            c.queue(&reached, None, Content::Group(tag))?;
+            c.queue(&reached, None, C::from_control(Control::Group(tag)))?;
             c.persist()
         })?;
         match self.deliver() {
@@ -862,7 +864,7 @@ impl Client {
         let endorsement: GroupSendEndorsement = zkgroup::deserialize(&compressed).ok()?;
         let token = endorsement.to_token(secret(&key_of(group).ok()?));
         let full = token.into_full_token(Timestamp::from_epoch_seconds(group.endorsed_until));
-        Some(yoip::b64(&zkgroup::serialize(&full)))
+        Some(oyip::b64(&zkgroup::serialize(&full)))
     }
 
     /// The hub refused a delivery's group send token: the endorsements for `user` are fetched anew before the next.
@@ -883,7 +885,7 @@ impl Client {
             }
             if !self.has_chat(member) {
                 let chat = self.state.contacts.get(member).is_some_and(|c| c.chat);
-                match self.start_chat(&yoip::net::handle::Handle::user(&user_bytes(member)?)) {
+                match self.start_chat(&oyip::net::handle::Handle::user(&user_bytes(member)?)) {
                     Ok(_) => {}
                     Err(error) if not_now(&error) => return Err(error),
                     // A verified member's new key, not confirmed yet: theirs waits in the outbox until it is.
@@ -904,10 +906,10 @@ impl Client {
     }
 
     /// Queues the same content for each recipient.
-    pub(crate) fn queue(&mut self, users: &[String], group: Option<GroupTag>, content: Content) -> Result<()> {
+    pub(crate) fn queue(&mut self, users: &[String], group: Option<GroupTag>, content: C) -> Result<()> {
         // Media already sent to some members (a lost answer, sent again) goes only to the rest (spec 3.2).
-        let users: Vec<String> = match &content {
-            Content::Photo(media) | Content::Video { media, .. } => {
+        let users: Vec<String> = match content.media() {
+            Some(media) => {
                 let in_group = group.as_ref().map(|g| &g.key);
                 users.iter().filter(|user| !self.sent_media(user, &media.id, in_group)).cloned().collect()
             }
@@ -924,19 +926,19 @@ impl Client {
         });
         let key = self.state.profile_key.filter(|_| accepted).map(|key| (key, self.state.profile_key_gen.max(1)));
         let transcript = group.is_none() && keep && users.len() == 1;
-        let message = yoip::protocol::content::Message { sent_at_ms, group, content }.encode_with_key(key)?;
+        let message = Message { sent_at_ms, group, content }.encode_with_key(key)?;
         if transcript {
             self.queue_transcript(&users[0], message.clone())?;
         }
         for user in &users {
-            self.enqueue(user, encode(&yoip::protocol::envelope::Plain { to: None, content: message.clone().into() }));
+            self.enqueue(user, encode(&oyip::seal::envelope::Plain { to: None, content: message.clone().into() }));
             if keep {
                 if let Some(contact) = self.state.contacts.get_mut(user) {
                     contact.sent.push_back(message.clone());
                     contact.sent_devices.insert(sent_at_ms, Vec::new());
                     while contact.sent.len() > crate::KEPT_FOR_RESEND {
                         if let Some(old) =
-                            contact.sent.pop_front().and_then(|m| yoip::protocol::content::Message::decode(&m).ok())
+                            contact.sent.pop_front().and_then(|m| Message::<C>::decode(&m).ok())
                         {
                             contact.sent_devices.remove(&old.sent_at_ms);
                         }
@@ -966,7 +968,7 @@ fn title(secret: &GroupSecretParams, name: &str) -> Result<Vec<u8>> {
     Ok(secret.encrypt_blob_with_padding(crate::identity::random(), name.as_bytes(), (MAX_NAME_LEN - name.len()) as u32))
 }
 
-impl Client {
+impl<C: AppContent> Client<C> {
     /// This account's profile key is to go to these users (all but itself), as members of a group it is in.
     pub(crate) fn profile_key_due(&mut self, users: &[String]) {
         for user in users.iter().filter(|u| **u != self.state.user_id) {

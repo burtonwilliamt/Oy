@@ -5,59 +5,65 @@ use std::sync::Mutex;
 
 /// A state as saved: a restart (`Client::restore`) reads it through the database tables.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub struct Saved {
-    pub state: State,
+#[serde(bound = "C: AppContent")]
+pub struct Saved<C> {
+    pub state: State<C>,
     pub records: signal::Entries,
 }
 
-impl Saved {
-    pub fn of(state: &State, records: &signal::Entries) -> Saved {
+impl<C: AppContent> Saved<C> {
+    pub fn of(state: &State<C>, records: &signal::Entries) -> Saved<C> {
         Saved { state: state.clone(), records: records.clone() }
     }
 
     /// Written to the tables and read back, as a restart reads it.
-    fn reread(&self) -> Result<(State, signal::Entries)> {
+    fn reread(&self) -> Result<(State<C>, signal::Entries)> {
         statedb::round_trip(&self.state, &self.records)
     }
 }
 
 /// A store keeping the last state saved, in memory.
-#[derive(Default)]
-pub struct Memory(Mutex<Option<Saved>>);
+pub struct Memory<C>(Mutex<Option<Saved<C>>>);
 
-impl Memory {
-    pub fn last(&self) -> Option<Saved> {
+impl<C> Default for Memory<C> {
+    fn default() -> Self {
+        Memory(Mutex::new(None))
+    }
+}
+
+impl<C: AppContent> Memory<C> {
+    pub fn last(&self) -> Option<Saved<C>> {
         self.0.lock().unwrap().clone()
     }
 }
 
-impl Store for Memory {
-    fn save_state(&self, state: &State, records: signal::Entries) -> std::result::Result<(), String> {
+impl<C: AppContent> Store<C> for Memory<C> {
+    fn save_state(&self, state: &State<C>, records: signal::Entries) -> std::result::Result<(), String> {
         *self.0.lock().unwrap() = Some(Saved::of(state, &records));
         Ok(())
     }
 }
 
-impl Client {
+impl<C: AppContent> Client<C> {
     /// The state as saved now.
-    pub fn saved(&self) -> Saved {
+    pub fn saved(&self) -> Saved<C> {
         Saved::of(&self.state, &self.records.export())
     }
 
     /// The client a restart opens from `saved`.
-    pub fn restore(transport: Arc<dyn Transport>, saved: &Saved) -> Result<Client> {
+    pub fn restore(transport: Arc<dyn Transport>, saved: &Saved<C>) -> Result<Client<C>> {
         let (state, records) = saved.reread()?;
         Ok(Client::from_snapshot(transport, state, records, false)?.0)
     }
 
     /// `restore` as another process of the device (an extension) opens it.
-    pub fn restore_guest(transport: Arc<dyn Transport>, saved: &Saved) -> Result<Client> {
+    pub fn restore_guest(transport: Arc<dyn Transport>, saved: &Saved<C>) -> Result<Client<C>> {
         let (state, records) = saved.reread()?;
         Ok(Client::from_snapshot(transport, state, records, true)?.0)
     }
 
     /// Takes in what another process saved meanwhile.
-    pub fn reload(&mut self, saved: &Saved) -> Result<()> {
+    pub fn reload(&mut self, saved: &Saved<C>) -> Result<()> {
         let (state, records) = saved.reread()?;
         self.reload_snapshot(state, records)
     }
@@ -105,7 +111,7 @@ impl Client {
 
     /// This account's access key as a delivery shows it (`Yo-Access`), once its profile key is made.
     pub fn access_key_for_tests(&self) -> Option<String> {
-        self.state.profile_key.map(|key| yoip::b64(&access_key(&key)))
+        self.state.profile_key.map(|key| oyip::b64(&access_key(&key)))
     }
 
     pub fn reset_recovery_limits_for_tests(&mut self) {
