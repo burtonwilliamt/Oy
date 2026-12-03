@@ -7,11 +7,11 @@ use crate::request::{path_id, query, Auth, Hubs, Peer};
 use axum::extract::Path;
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
+use oyip::net::{api, limits};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
-use oyip::net::{api, limits};
 
 /// The most links open at once: beyond, `503`.
 const MOST_OPEN: usize = 10_000;

@@ -12,9 +12,9 @@
 //! this hub is gone for good the photo still goes with its time. Every hub settles its own such notes.
 use super::{array, Db};
 use crate::murmur::statement;
-use rusqlite::params;
 use oyip::seal::content::BlobId;
 use oyip::{DeviceId, UserId};
+use rusqlite::params;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Owed {

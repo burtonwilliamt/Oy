@@ -16,9 +16,9 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::{header::CACHE_CONTROL, HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
+use oyip::{decode, encode, net::api, DeviceId};
 use std::collections::HashMap;
 use std::sync::PoisonError;
-use oyip::{decode, encode, net::api, DeviceId};
 
 type Challenge = [u8; api::ATTEST_CHALLENGE_LEN];
 #[derive(Default)]
@@ -240,8 +240,8 @@ mod tests {
     async fn signed_routes_bind_one_submission_and_report_failures() {
         use axum::body::{to_bytes, Body};
         use axum::http::Request;
-        use tower::ServiceExt;
         use oyip::{b64, net::request};
+        use tower::ServiceExt;
 
         let hub =
             Hub::new(Config { attest: true, ..Config::for_tests() }, Arc::new(push::Recorder::default())).unwrap();

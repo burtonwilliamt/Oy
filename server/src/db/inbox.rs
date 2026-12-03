@@ -3,10 +3,10 @@ use crate::{
     murmur::{sql_err, Store},
 };
 use murmur::Row;
+use oyip::DeviceId;
 use rusqlite::Connection;
 use serde::Deserialize;
 use std::time::{SystemTime, UNIX_EPOCH};
-use oyip::DeviceId;
 
 impl Store {
     pub(crate) fn node_tag(name: &str) -> rusqlite::Result<u64> {

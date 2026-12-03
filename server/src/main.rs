@@ -50,12 +50,12 @@
 //!                                                       YO_OHTTP_SPARE_FILE; prints its key config, base64url, to pin
 //!   oy ohttp public FILE KEY_ID                     prints it again
 
-use std::sync::Arc;
 use oy_hub::config::{
     parse_min_app, parse_ranges, read_hub_key, ApnsConfig, BlobConfig, Config, FcmConfig, Limits, ROBOT_RANGES,
 };
 use oy_hub::{push, Hub};
 use oyip::b64;
+use std::sync::Arc;
 
 fn var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())

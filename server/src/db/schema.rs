@@ -2,8 +2,8 @@
 //! A database of another schema is refused, never half migrated.
 
 use super::{diagnostic_signature, diagnostic_write, immediate, legacy_crash, newest_builds};
-use rusqlite::{params, Connection};
 use oyip::KEY_LEN;
+use rusqlite::{params, Connection};
 
 /// Brings the database to this schema: each step does nothing where it was done before.
 pub(super) fn upgrade(conn: &mut Connection) -> rusqlite::Result<()> {

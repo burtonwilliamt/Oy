@@ -3,6 +3,8 @@
 //! blob upload at A / download & delete at C, concurrent username race, and device limits.
 
 use libsignal_protocol::KeyPair;
+use oy_hub::now_ms;
+use oyip::net::{api, cert, devices, handle::Handle, request};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs;
@@ -12,8 +14,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
-use oy_hub::now_ms;
-use oyip::net::{api, cert, devices, handle::Handle, request};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 const REGIONS: [&str; 3] = ["eu", "us", "ap"];

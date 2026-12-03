@@ -14,11 +14,11 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
 use futures_core::Stream;
+use oyip::{net::limits, sha256, UserId};
 use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
-use oyip::{net::limits, sha256, UserId};
 
 pub(crate) fn routes(hub: &Arc<Hub>) -> Router<Arc<Hub>> {
     let mut routes = Router::new().route("/v1/admin/users/{user}", delete(delete_user));

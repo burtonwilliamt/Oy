@@ -12,6 +12,9 @@ use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::Response;
 use bytes::Bytes;
 use futures_core::Stream;
+use oyip::net::api::HEADER_BODY_HASH;
+use oyip::seal::content::{BlobId, BLOB_ID_LEN};
+use oyip::{net::limits, UserId};
 use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
@@ -20,9 +23,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
-use oyip::net::api::HEADER_BODY_HASH;
-use oyip::seal::content::{BlobId, BLOB_ID_LEN};
-use oyip::{net::limits, UserId};
 
 /// A file in `tmp/` older than this belongs to no upload under way.
 const TMP_KEPT: Duration = Duration::from_secs(3600);
