@@ -35,6 +35,9 @@ pub(crate) fn routes(hub: &Arc<Hub>) -> Router<Arc<Hub>> {
     routes
         .route("/v1/admin/reserved", get(get_reserved).post(post_reserved))
         .route("/v1/admin/reserved/{name}", delete(delete_reserved))
+        .route("/v1/admin/names/import", post(post_names_import))
+        .route("/v1/admin/names/test", post(post_names_test))
+        .route("/v1/admin/names/report", get(get_names_report))
         .route_layer(axum::middleware::from_fn_with_state(hub.clone(), admin_only))
 }
 
@@ -210,6 +213,7 @@ async fn put_diagnostics(State(hub): Hubs, body: Bytes) -> Res<Json<Value>> {
 async fn get_reserved(State(hub): Hubs, uri: axum::http::Uri) -> Res<Json<Value>> {
     let app = admin_app(&hub, &uri)?;
     let mut state = hub.db.reserved_state(app.name())?;
+    state["rules"] = hub.db.name_rules(app.name())?.iter().map(rule_json).collect();
     state["app"] = json!(app.name());
     state["name_min"] = json!(app.config.name_min);
     state["name_max"] = json!(oyip::net::handle::USERNAME_MAX);
@@ -220,17 +224,18 @@ async fn get_reserved(State(hub): Hubs, uri: axum::http::Uri) -> Res<Json<Value>
 }
 
 /// A list of names to reserve: `"Name"` adds it, `{"name": "Name", "note": "why"}` adds it or, if reserved
-/// already, replaces its note (empty or absent clears it).
+/// already, replaces its note (empty or absent clears it). `"kind"`: `exact` (the default, a name), or a rule
+/// (names.rs): `contains`, `word` or `allow` with its pattern as the name (a note given replaces the rule's).
 async fn post_reserved(State(hub): Hubs, uri: axum::http::Uri, body: Bytes) -> Res<Json<Value>> {
     let app = admin_app(&hub, &uri)?;
     let entries: Vec<Value> = serde_json::from_slice(&body).map_err(|_| bad())?;
     if entries.len() > 1000 {
         return Err(bad());
     }
-    let (mut plain, mut noted) = (Vec::new(), Vec::new());
+    let (mut plain, mut noted, mut rules) = (Vec::new(), Vec::new(), Vec::new());
     for entry in entries {
-        let (name, note, list) = match entry {
-            Value::String(name) => (name, None, &mut plain),
+        let (name, note, kind) = match entry {
+            Value::String(name) => (name, None, None),
             Value::Object(mut fields) => {
                 let name = fields.remove("name").and_then(|v| v.as_str().map(str::to_owned)).ok_or_else(bad)?;
                 let note = match fields.remove("note") {
@@ -238,30 +243,102 @@ async fn post_reserved(State(hub): Hubs, uri: axum::http::Uri, body: Bytes) -> R
                     Some(Value::String(note)) => Some(note.trim().to_owned()).filter(|note| !note.is_empty()),
                     Some(_) => return Err(bad()),
                 };
+                let kind = match fields.remove("kind") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(kind)) if kind == "exact" => None,
+                    Some(Value::String(kind)) => Some(crate::names::Kind::parse(&kind).ok_or_else(bad)?),
+                    Some(_) => return Err(bad()),
+                };
                 if !fields.is_empty() || note.as_ref().is_some_and(|note| note.chars().count() > RESERVED_NOTE_MAX) {
                     return Err(bad());
                 }
-                (name, note, &mut noted)
+                (name, note, Some(kind))
             }
             _ => return Err(bad()),
         };
         if name.trim().is_empty() || name.len() > 256 {
             return Err(bad());
         }
-        list.push(db::Reserved { spelling: name.trim().into(), note });
+        match kind {
+            None => plain.push(db::Reserved { spelling: name.trim().into(), note }),
+            Some(None) => noted.push(db::Reserved { spelling: name.trim().into(), note }),
+            Some(Some(kind)) => {
+                let line = format!("{}{}", kind.mark(), name.trim());
+                rules.push(crate::names::Rule::parse(&line, note).ok_or_else(bad)?);
+            }
+        }
     }
     hub.db.add_reserved(app.name(), &plain, now_ms()).await?;
     hub.db.set_reserved_notes(app.name(), &noted, now_ms()).await?;
+    hub.db.add_name_rules(app.name(), &rules, true, now_ms()).await?;
     get_reserved(State(hub), uri).await
 }
 
 /// The longest reason kept with a reserved name, in characters.
 const RESERVED_NOTE_MAX: usize = 200;
 
+/// A reserved name, or with `?kind=contains|word|allow` a rule by its pattern.
 async fn delete_reserved(State(hub): Hubs, uri: axum::http::Uri, Path(name): Path<String>) -> Res<StatusCode> {
     let app = admin_app(&hub, &uri)?;
-    hub.db.remove_reserved(app.name(), &name).await?;
+    let kind = match crate::request::query::<String>(&uri, "kind").as_deref() {
+        None | Some("exact") => None,
+        Some(kind) => Some(crate::names::Kind::parse(kind).ok_or_else(bad)?),
+    };
+    hub.db.remove_reserved(app.name(), &name, kind).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- name rules (names.rs): reserved names of kind contains, word or allow ----
+
+fn rule_json(rule: &crate::names::Rule) -> Value {
+    json!({"kind": rule.kind.name(), "pattern": rule.pattern, "note": rule.reason, "line": rule.line()})
+}
+
+/// A rules file (`server/names/rules.txt`) as the body: every line checked before any is added; `?app=NAME`, else
+/// `yo`. Rules there already keep their notes. Answers how many were new.
+async fn post_names_import(State(hub): Hubs, uri: axum::http::Uri, body: Bytes) -> Res<Json<Value>> {
+    let app = admin_app(&hub, &uri)?;
+    let text = std::str::from_utf8(&body).map_err(|_| bad())?;
+    let rules = crate::names::parse_file(text).map_err(|_| bad())?;
+    if rules.is_empty() || rules.len() > NAME_RULES_MAX {
+        return Err(bad());
+    }
+    let added = hub.db.add_name_rules(app.name(), &rules, false, now_ms()).await?;
+    Ok(Json(json!({"added": added, "given": rules.len()})))
+}
+
+/// The most rules one import adds.
+const NAME_RULES_MAX: usize = 10_000;
+
+/// `{"name": NAME}`: whether a new account could have it in the app (`?app=NAME`, else `yo`): taken or reserved, or
+/// the rule that refuses it, and the name as the rules read it (its words, folded).
+async fn post_names_test(State(hub): Hubs, uri: axum::http::Uri, body: Bytes) -> Res<Json<Value>> {
+    let app = admin_app(&hub, &uri)?;
+    let name = json_body(&body)?["name"].as_str().filter(|n| n.len() <= 256).ok_or_else(bad)?.to_owned();
+    let taken = hub.db.username_taken(app.name(), oyip::net::handle::skeleton(&name).as_bytes())?;
+    let rules = hub.name_rules(app.name())?;
+    let rule = rules.check(&name);
+    let folded: Vec<String> = crate::names::fold(&name).into_iter().map(|f| f.words).collect();
+    Ok(Json(json!({
+        "name": name,
+        "taken_or_reserved": taken,
+        "rule": rule.map(rule_json),
+        "refused": taken || rule.is_some(),
+        "folded": folded,
+    })))
+}
+
+/// The accounts of the app (`?app=NAME`, else `yo`) whose names a rule matches, with the rule: for the operator to
+/// decide; nothing is changed.
+async fn get_names_report(State(hub): Hubs, uri: axum::http::Uri) -> Res<Json<Value>> {
+    let app = admin_app(&hub, &uri)?;
+    let rules = hub.name_rules(app.name())?;
+    let names = hub.db.usernames(app.name())?;
+    let matching: Vec<Value> = names
+        .iter()
+        .filter_map(|name| rules.check(name).map(|rule| json!({"name": name, "rule": rule_json(rule)})))
+        .collect();
+    Ok(Json(json!({"app": app.name(), "accounts": names.len(), "rules": rules.len(), "matching": matching})))
 }
 
 /// The app an operator's request is about: `?app=NAME`, else `yo`; one this network serves (disabled or not).

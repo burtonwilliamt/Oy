@@ -24,6 +24,7 @@ mod link;
 mod mail;
 pub mod migration;
 mod murmur;
+pub mod names;
 pub mod ohttp;
 pub mod ops;
 pub mod push;
@@ -250,6 +251,8 @@ pub struct Hub {
     /// Inbox requests under way, by device (`INBOX_AT_ONCE`).
     fetching: Arc<Places>,
     challenges: Mutex<attest::Challenges>,
+    /// The name rules, compiled (names.rs).
+    name_rules: names::Cache,
     limiter: Limiter,
     replay: ReplayCache,
     /// The database disk's last answer (`db_room`): when (ms), and whether it was too full.
@@ -368,6 +371,7 @@ impl Hub {
             links: link::Links::default(),
             fetching: Arc::default(),
             challenges: Mutex::default(),
+            name_rules: names::Cache::default(),
             limiter: Limiter::default(),
             replay: ReplayCache::default(),
             disk_asked: AtomicU64::new(0),
@@ -1131,6 +1135,102 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Name rules through the reserved names' routes: added with a kind or imported as a rules file, listed apart from
+    /// the names, tested, removed by kind; a name one refuses is `409` to the name check as a reserved one, and the
+    /// report names the accounts that hold one from before (changing none of them).
+    #[tokio::test]
+    async fn name_rules_are_managed_with_the_reserved_names_and_refuse_new_names() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+        };
+        use tower::ServiceExt;
+        let config = Config { admin_token: Some("test-token".into()), ..Config::for_tests() };
+        let hub = Hub::new(config, Arc::new(push::Recorder::default())).unwrap();
+        // An account from before the rules.
+        let device = NewDevice {
+            device_id: [1; 16],
+            device_key: [1; 32],
+            auth_key: [1; 32],
+            registration_id: 1,
+            push_platform: api::PUSH_APNS,
+            push_token: b"t".to_vec(),
+            app: None,
+            version: None,
+        };
+        let prekeys = api::Prekeys { signed: None, last_resort: None, one_time: Vec::new(), kyber: Vec::new() };
+        let skeleton = oyip::net::handle::skeleton("PornStar");
+        hub.db
+            .register("yo", skeleton.as_bytes(), "PornStar", &[1; 16], &[1; 32], &device, &prekeys, 10, None, 0)
+            .wait()
+            .unwrap();
+        let call = |method: &str, path: &str, body: &str| {
+            let mut request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("yo-admin-token", "test-token")
+                .body(Body::from(body.to_owned()))
+                .unwrap();
+            request.extensions_mut().insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 9))));
+            let router = hub.router();
+            async move {
+                let response = router.oneshot(request).await.unwrap();
+                let status = response.status();
+                let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+                (status, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default())
+            }
+        };
+        assert_eq!(call("GET", "/v1/username/PornAnime", "").await.0, StatusCode::NO_CONTENT);
+        let bad = r#"[{"name":"porn","kind":"contains"},{"name":"x","kind":"regex"}]"#;
+        assert_eq!(call("POST", "/v1/admin/reserved", bad).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            call("POST", "/v1/admin/reserved", r#"[{"name":"_","kind":"word"}]"#).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let add = r#"["Admin",{"name":"P0rn","kind":"contains","note":"smut"},{"name":"ass","kind":"word"}]"#;
+        let (status, state) = call("POST", "/v1/admin/reserved", add).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(state["names"], serde_json::json!(["Admin"]));
+        let lines: Vec<&str> = state["rules"].as_array().unwrap().iter().map(|r| r["line"].as_str().unwrap()).collect();
+        assert_eq!(lines, ["=ass", "porn"]);
+        assert_eq!(state["rules"][1]["note"], "smut");
+        let (status, imported) = call("POST", "/v1/admin/names/import", "[en]\nporn\n+scunthorpe\ncunt\n").await;
+        assert_eq!((status, imported["added"].clone()), (StatusCode::OK, serde_json::json!(2)));
+        assert_eq!(call("POST", "/v1/admin/names/import", "porn\n=_\n").await.0, StatusCode::BAD_REQUEST);
+        for (name, expected) in [
+            ("PornAnime", StatusCode::CONFLICT),
+            ("p0rn_anime", StatusCode::CONFLICT),
+            ("KickAss", StatusCode::CONFLICT),
+            ("Admin", StatusCode::CONFLICT),
+            ("classic", StatusCode::NO_CONTENT),
+            ("Bassam", StatusCode::NO_CONTENT),
+            ("Scunthorpe", StatusCode::NO_CONTENT),
+        ] {
+            assert_eq!(call("GET", &format!("/v1/username/{name}"), "").await.0, expected, "{name}");
+        }
+        let (_, tested) = call("POST", "/v1/admin/names/test", r#"{"name":"P0rnAnime"}"#).await;
+        assert_eq!((tested["refused"].clone(), tested["rule"]["line"].clone()), (true.into(), "porn".into()));
+        assert_eq!(tested["folded"], serde_json::json!(["porn_anime"]));
+        let (_, tested) = call("POST", "/v1/admin/names/test", r#"{"name":"Scunthorpe"}"#).await;
+        assert_eq!(tested["refused"], false);
+        let (_, report) = call("GET", "/v1/admin/names/report", "").await;
+        assert_eq!(report["accounts"], 1);
+        assert_eq!(
+            report["matching"],
+            serde_json::json!([{"name": "PornStar", "rule": {"kind": "contains",
+            "pattern": "porn", "note": "smut", "line": "porn"}}])
+        );
+        assert!(hub
+            .db
+            .account_key(&hub.db.username_owner("yo", skeleton.as_bytes()).unwrap().unwrap())
+            .unwrap()
+            .is_some());
+        assert_eq!(call("DELETE", "/v1/admin/reserved/porn?kind=contains", "").await.0, StatusCode::NO_CONTENT);
+        assert_eq!(call("DELETE", "/v1/admin/reserved/porn?kind=regex", "").await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(call("GET", "/v1/username/PornAnime", "").await.0, StatusCode::NO_CONTENT);
+        assert_eq!(call("GET", "/v1/username/KickAss", "").await.0, StatusCode::CONFLICT);
     }
 
     /// Behind Cloudflare the admin routes answer only the server itself (the admin page, on loopback without

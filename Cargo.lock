@@ -2585,6 +2585,7 @@ dependencies = [
  "oyip",
  "rand 0.9.5",
  "rcgen",
+ "regex",
  "reqwest",
  "rusqlite",
  "rustix 1.1.6",
@@ -2600,6 +2601,7 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "tower",
  "tracing-subscriber",
+ "unicode-normalization",
  "x509-parser",
  "zkgroup",
 ]

@@ -682,6 +682,14 @@ fn blob_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(BlobId, u64)> {
 /// takes to send a removal again.
 pub(crate) const SLOT_KEPT_MS: u64 = 10 * 60 * 1000;
 
+/// The kind of a reserved name (names.rs): `exact` for every row from before, `contains`, `word` or `allow` for a
+/// rule. A column of its own, no schema step: added once by the first hub that knows it (through the leader on a
+/// mesh), and a hub from before keeps reading and writing the table as it did.
+const RESERVED_KIND: &str = "ALTER TABLE name_reserved ADD COLUMN kind TEXT NOT NULL DEFAULT 'exact'";
+
+/// Name rules written per transaction (`Db::add_name_rules`): an import of thousands is many small log entries.
+const RULES_PER_BATCH: usize = 200;
+
 /// The waiting envelopes' age bands, sampled hourly (`Db::sample_levels`): under an hour, 1-6 hours, 6-24 hours,
 /// 1-7 days, older.
 const QUEUE_AGES: [&str; 5] = ["queue-age-1h", "queue-age-6h", "queue-age-24h", "queue-age-7d", "queue-age-older"];
@@ -744,6 +752,28 @@ pub(crate) fn initialize(store: &crate::murmur::Store) -> rusqlite::Result<()> {
                     return Err(std::io::Error::other("waiting for synced schema"));
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // `name_reserved.kind`, once for the mesh: another node may add it first (the leader then refuses this
+            // one), so what counts is that it is here before the hub serves.
+            let has_kind = |db: &rusqlite::Connection| {
+                db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('name_reserved', 'synchronized') WHERE name='kind')",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(std::io::Error::other)
+            };
+            if !has_kind(&db)? {
+                if let Err(error) = node.execute_synced(RESERVED_KIND, &[]).await {
+                    eprintln!("oy: adding name_reserved.kind: {error} (another node may have added it)");
+                }
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                while !has_kind(&db)? {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(std::io::Error::other("waiting for name_reserved.kind"));
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
             }
             Ok(())
         })
@@ -864,10 +894,11 @@ impl Db {
 
     // ---- reserved names (spec 2.2) ----
 
-    /// An app's stored names and their notes for the admin API.
+    /// An app's stored names and their notes for the admin API; its rules (names.rs) apart.
     pub fn reserved_state(&self, app: &str) -> rusqlite::Result<serde_json::Value> {
         let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT spelling, note FROM name_reserved WHERE app = ?1 ORDER BY skeleton")?;
+        let mut stmt = conn
+            .prepare("SELECT spelling, note FROM name_reserved WHERE app = ?1 AND kind = 'exact' ORDER BY skeleton")?;
         let rows = stmt
             .query_map([app], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -877,8 +908,18 @@ impl Db {
         Ok(serde_json::json!({"names": names, "notes": notes}))
     }
 
-    pub async fn remove_reserved(&self, app: &str, name: &str) -> rusqlite::Result<()> {
-        let skeleton = oyip::net::handle::skeleton(name);
+    /// Removes a reserved name (`kind` `None`), or a rule of that kind by its pattern.
+    pub async fn remove_reserved(
+        &self,
+        app: &str,
+        name: &str,
+        kind: Option<crate::names::Kind>,
+    ) -> rusqlite::Result<()> {
+        let skeleton = match kind {
+            None => oyip::net::handle::skeleton(name),
+            Some(kind) => crate::names::Rule::parse(&format!("{}{name}", kind.mark()), None)
+                .map_or_else(String::new, |rule| rule.line()),
+        };
         if let Some(m) = &self.murm {
             let stmt = statement("DELETE FROM name_reserved WHERE app=? AND skeleton=?", params![app, skeleton])?;
             m.execute(stmt).await?;
@@ -942,6 +983,82 @@ impl Db {
             }
             Ok(added)
         })
+    }
+
+    // ---- name rules (names.rs): reserved names of kind contains, word or allow ----
+
+    /// `app`'s rules; kinds this hub does not know are left out.
+    pub fn name_rules(&self, app: &str) -> rusqlite::Result<Vec<crate::names::Rule>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT kind, spelling, note FROM name_reserved WHERE app = ?1 AND kind <> 'exact' ORDER BY skeleton",
+        )?;
+        let rows = stmt.query_map([app], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?)))?;
+        let mut rules = Vec::new();
+        for row in rows {
+            let (kind, pattern, reason) = row?;
+            if let Some(kind) = crate::names::Kind::parse(&kind) {
+                rules.push(crate::names::Rule { kind, pattern, reason });
+            }
+        }
+        Ok(rules)
+    }
+
+    /// What changes when one of `app`'s rules is added or removed: their number, summed times and key lengths
+    /// (`names::Cache`).
+    pub fn name_rules_fingerprint(&self, app: &str) -> rusqlite::Result<(i64, i64, i64)> {
+        self.conn().query_row(
+            "SELECT count(*), coalesce(sum(created_at), 0), coalesce(sum(length(skeleton)), 0) FROM name_reserved
+             WHERE app = ?1 AND kind <> 'exact'",
+            [app],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+    }
+
+    /// Adds rules to `app`'s (one there already keeps its time, and its note unless `notes`: then a note given
+    /// replaces it). Returns how many were new. Written in batches: an import of hundreds is no single log entry.
+    pub async fn add_name_rules(
+        &self,
+        app: &str,
+        rules: &[crate::names::Rule],
+        notes: bool,
+        now: u64,
+    ) -> rusqlite::Result<usize> {
+        const INSERT: &str = "INSERT OR IGNORE INTO name_reserved(app,skeleton,spelling,note,created_at,kind)
+                              VALUES(?1,?2,?3,?4,?5,?6)";
+        const NOTE: &str = "UPDATE name_reserved SET note=?3 WHERE app=?1 AND skeleton=?2 AND ?3 IS NOT NULL
+                            AND note IS NOT ?3 AND ?4";
+        if let Some(m) = &self.murm {
+            let mut added = 0;
+            for chunk in rules.chunks(RULES_PER_BATCH) {
+                let mut batch = Vec::new();
+                for r in chunk {
+                    let key = r.line();
+                    batch.push(statement(INSERT, params![app, key, r.pattern, r.reason, now, r.kind.name()])?);
+                    batch.push(statement(NOTE, params![app, key, r.reason, notes])?);
+                }
+                added += m.batch(batch).await?.iter().step_by(2).map(|r| r.changes as usize).sum::<usize>();
+            }
+            return Ok(added);
+        }
+        self.write(|tx| {
+            let mut added = 0;
+            for r in rules {
+                added += tx.execute(INSERT, params![app, r.line(), r.pattern, r.reason, now, r.kind.name()])?;
+                tx.execute(NOTE, params![app, r.line(), r.reason, notes])?;
+            }
+            Ok(added)
+        })
+    }
+
+    /// Every username of `app` as its owner spells it (the skeleton where no spelling is kept).
+    pub fn usernames(&self, app: &str) -> rusqlite::Result<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT coalesce(spelling, CAST(value AS TEXT)) FROM account_name WHERE app = ?1 AND kind = ?2 ORDER BY 1",
+        )?;
+        let rows = stmt.query_map(params![app, KIND_USERNAME], |r| r.get(0))?;
+        rows.collect()
     }
 
     // ---- users and devices ----
@@ -3459,9 +3576,53 @@ mod tests {
         reserve(&db, &["Admin", "Support"]);
         assert!(db.username_taken("yo", b"ADMIN").unwrap());
         assert!(matches!(register(&db, b"Admin", 2, 2, 0), Write::Refused(Conflict::UsernameTaken)));
-        db.remove_reserved("yo", "Adm1n").wait().unwrap();
+        db.remove_reserved("yo", "Adm1n", None).wait().unwrap();
         assert!(!db.username_taken("yo", b"ADMIN").unwrap());
         assert_eq!(db.reserved_state("yo").unwrap()["names"], serde_json::json!(["Support"]));
+    }
+
+    /// Name rules are reserved names of another kind: the names reserved before stay `exact` (the column added with
+    /// that default), a rule's key is never a name's skeleton (so a hub from before never takes it for one), and a
+    /// rule goes by its kind and pattern.
+    #[test]
+    fn name_rules_live_beside_the_reserved_names() {
+        use crate::names::{Kind, Rule};
+        let path = std::env::temp_dir().join(format!("oy-rules-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let db = Db::open(path.to_str().unwrap()).unwrap();
+            reserve(&db, &["Admin", "Porn"]);
+            // The table as a hub from before rules has it.
+            db.conn().execute_batch("ALTER TABLE name_reserved DROP COLUMN kind").unwrap();
+        }
+        let db = Db::open(path.to_str().unwrap()).unwrap();
+        let kinds: Vec<String> = db
+            .conn()
+            .prepare("SELECT kind FROM name_reserved")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(kinds, ["exact", "exact"]);
+        let rules: Vec<Rule> =
+            ["porn", "=ass", "+scunthorpe"].iter().map(|l| Rule::parse(l, Some("en".into())).unwrap()).collect();
+        assert_eq!(db.add_name_rules("yo", &rules, false, 1).wait().unwrap(), 3);
+        assert_eq!(db.add_name_rules("yo", &rules, false, 2).wait().unwrap(), 0, "there already");
+        // The exact name and the rule of the same word are two rows; neither is a skeleton the other takes.
+        assert_eq!(db.reserved_state("yo").unwrap()["names"], serde_json::json!(["Admin", "Porn"]));
+        assert_eq!(db.name_rules("yo").unwrap().len(), 3);
+        assert!(db.name_rules("other").unwrap().is_empty(), "an app's own");
+        assert!(!db.username_taken("yo", oyip::net::handle::skeleton("ass").as_bytes()).unwrap());
+        let before = db.name_rules_fingerprint("yo").unwrap();
+        db.remove_reserved("yo", "ASS", Some(Kind::Word)).wait().unwrap();
+        db.remove_reserved("yo", "porn", None).wait().unwrap();
+        assert_ne!(db.name_rules_fingerprint("yo").unwrap(), before);
+        let left: Vec<String> = db.name_rules("yo").unwrap().iter().map(Rule::line).collect();
+        assert_eq!(left, ["+scunthorpe", "porn"], "the exact name went, the rule stayed");
+        assert_eq!(db.reserved_state("yo").unwrap()["names"], serde_json::json!(["Admin"]));
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

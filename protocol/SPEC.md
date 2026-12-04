@@ -94,7 +94,7 @@ Not:        an unlisted ZWJ chain or a tag flag
 Start:      a letter, emoji or digit; at least one letter or emoji (1abc valid, 1234 not)
 Skeleton:   uppercase, NFKD, drop nonspacing marks, U+FE0E/F, skin tones, U+200D, U+E0020–E007F; 0→O 1→I VV→W
 ```
-New names below the minimum get `400`: 8 clusters, or 4 with a valid attestation in `Register` (§4.2); the hub may set both (`YO_NAME_MIN_UNATTESTED`, `YO_NAME_MIN_ATTESTED`). Until the hub turns this on, the minimum is `YO_NAME_MIN` (default 3) for everyone. Name checks answer with `Yo-Name-Min`, the minimum for this caller. Existing shorter names still work. Reserved skeletons count as taken (`409`).
+New names below the minimum get `400`: 8 clusters, or 4 with a valid attestation in `Register` (§4.2); the hub may set both (`YO_NAME_MIN_UNATTESTED`, `YO_NAME_MIN_ATTESTED`). Until the hub turns this on, the minimum is `YO_NAME_MIN` (default 3) for everyone. Name checks answer with `Yo-Name-Min`, the minimum for this caller. Existing shorter names still work. Reserved skeletons count as taken (`409`), and so does a new name a name rule of its app refuses (a word no name may hold, in any spelling: `p0rn`, `PornAnime`); the answer is the same, never naming the rule. Names held from before a rule stay their holders'.
 ### 2.3 Verification
 Users compare the safety number as 60 digits (`display_string`) or QR (`compare`). libsignal Fingerprint v2 covers both user ids and `🔐 account keys`, 5200 iterations. Verification survives a new device. A changed verified key warns; clients block sends until `confirm_identity`.
 ### 2.4 Recovery
@@ -447,7 +447,7 @@ Pinned clients MUST send `Yo-Nonce` and reject unverified answers (`Protocol`). 
 | `POST /register` | proof | `Register` | `Registered { user_id, optional<username>, uint8 device_id }` | §4.2 |
 | `GET /storage` | signed | – | `Storage { version, data }`; `404` before the first write | §4.3 |
 | `PUT /storage` | signed | `Storage` | `204`; `409` + current `Storage` | §4.3 |
-| `GET /username/{name}` | – | – | `204` free, `409` taken or reserved, `400` no username | §2.2 |
+| `GET /username/{name}` | – | – | `204` free, `409` taken, reserved or refused by a name rule, `400` no username | §2.2 |
 | `PUT /username` | signed | `SetUsername` | `204` | §2.2 |
 | `GET /.well-known/yo-hub-key` | – | – | hub public key, 32 bytes | §4.1 |
 | `GET /.well-known/yo-trust-root` | – | – | `🔐 trust root` public key, 32 bytes | §4.1 |

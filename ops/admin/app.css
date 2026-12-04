@@ -283,6 +283,11 @@ table.list { width: 100%; border-collapse: collapse; font-size: 13px; font-varia
 .data td input.note { width: 100%; min-width: 220px; background: transparent; border: 1px solid transparent; border-radius: 8px; padding: 4px 8px; font: inherit; font-size: 13px; color: var(--text); }
 .data td input.note:hover, .data td input.note:focus { outline: none; border-color: var(--line); background: var(--bg); }
 .data td input.note.failed { border-color: var(--bad); }
+.reserved-bar .add + .add { margin-left: 0; }
+.reserved-bar .add .state { align-self: center; }
+.reserved-bar details { flex-basis: 100%; font-size: 13px; }
+.reserved-bar details summary { cursor: pointer; font-weight: 700; }
+.reserved-bar details textarea { display: block; width: 100%; margin: 8px 0; font: 12px ui-monospace, monospace; }
 .reserved-bar .error { flex-basis: 100%; color: var(--bad); }
 .reserved-bar .error:empty { display: none; }
 .ghost-x { border: 1px solid var(--line); background: transparent; color: var(--muted); border-radius: 8px; padding: 2px 8px; font-size: 11px; cursor: pointer; }

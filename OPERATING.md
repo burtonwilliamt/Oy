@@ -172,6 +172,30 @@ tables; last seen per device as this node saw it; waiting envelopes, photos and 
 node's own (local tables, as Oy keeps them). Support, reserved names, diagnostics and the live strip go to Oy's
 `/v1/admin/*` routes as before.
 
+#### Name rules
+
+Words no new username may hold (smut, slurs), in any spelling, are reserved names of another kind
+([`server/src/names.rs`](server/src/names.rs)): `exact` (the names reserved by skeleton, as before), `contains`
+(anywhere in the name: `porn` refuses `PornAnime`, `p0rn_x`, `pooorn`), `word` (a whole word of the name or the whole
+name: `ass` refuses `kick_ass`, never `classic` or `Bassam`), `allow` (an exception: `scunthorpe` excuses `cunt` inside
+it). A refused name answers `409`, as a taken one; accounts that hold a matching name from before keep it.
+
+The seed list is [`server/names/rules.txt`](server/names/rules.txt) (curated after LDNOOBW, CC BY 4.0: EN, DE, JA in
+romaji, ES, FR, IT, PT, NL, PL, TR, RU, AR, slurs). Import it once per app, on any node (it reaches every node through
+the mesh; again later, it adds what is missing and keeps the rest and their notes):
+
+    oy names import rules.txt [--app yo]     # as the hub's user, the file copied to the node
+
+or paste it into the admin page (Database, `name_reserved`, Import rules). From then on keep the rules there: add a
+name or pattern with its kind, remove one, test a name, and open "Existing accounts matching the rules" (a report;
+nothing is renamed or deleted). `oy names check FILE [NAME ...]` checks names (or stdin's lines) against a rules file
+without a hub.
+
+The `kind` column is added to `name_reserved` by the first hub of this release that starts (once, through the
+leader; old rows are `exact`). Hubs of the release before keep working beside it during a rolling update: a rule's
+key is lower case, never a skeleton, so they neither enforce nor mistake one; enforcement is complete once every
+node runs this release.
+
 Back to the legacy hub's database (a rollback to yo-hub): `rm /etc/systemd/system/yo-admin*.service.d/oy.conf`,
 `systemctl daemon-reload`, `systemctl restart yo-admin`, `systemctl stop oy-admin-status`. The page's files work with
 either.

@@ -42,6 +42,46 @@ pub async fn request(command: &[&str], config: &Path) -> io::Result<String> {
     serde_json::from_slice::<Result<String, String>>(&reply)?.map_err(io::Error::other)
 }
 
+/// Adds the rules of a rules file (names.rs) to an app's reserved names; those there already stay. Answers how many
+/// were new.
+async fn import_name_rules(hub: &Hub, path: &str, app: &str) -> io::Result<String> {
+    if hub.apps().get(app).is_none() {
+        return Err(io::Error::new(ErrorKind::InvalidInput, format!("no app {app} on this hub")));
+    }
+    let text = fs::read_to_string(path)?;
+    let rules = crate::names::parse_file(&text).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+    let added = hub.db.add_name_rules(app, &rules, false, crate::now_ms()).await.map_err(io::Error::other)?;
+    Ok(format!("{added} new of {} rules in {path} for {app}", rules.len()))
+}
+
+/// `oy names check FILE [NAME ...]`, without a hub: each name (else each line of stdin) a rule of FILE matches,
+/// with the rule, a line each; the folded form too with one name.
+pub fn check_names(file: &str, names: &[&str]) -> io::Result<String> {
+    let rules = crate::names::parse_file(&fs::read_to_string(file)?)
+        .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("{file}: {e}")))?;
+    let set = crate::names::RuleSet::new(&rules);
+    let stdin;
+    let names: Vec<&str> = match names {
+        [] => {
+            stdin = io::read_to_string(io::stdin().lock())?;
+            stdin.lines().map(str::trim).filter(|l| !l.is_empty()).collect()
+        }
+        names => names.to_vec(),
+    };
+    let (mut out, mut matched) = (Vec::new(), 0);
+    for name in &names {
+        if let Some(rule) = set.check(name) {
+            matched += 1;
+            out.push(format!("{name}\t{}\t{}", rule.line(), rule.reason.as_deref().unwrap_or("")));
+        } else if names.len() == 1 {
+            let folded: Vec<String> = crate::names::fold(name).into_iter().map(|f| f.words).collect();
+            out.push(format!("{name}\tallowed\t{}", folded.join(" ")));
+        }
+    }
+    eprintln!("oy: {matched} of {} names match ({} rules)", names.len(), set.len());
+    Ok(out.join("\n"))
+}
+
 /// `oy node-key new`: makes this node's Murmur key (the ML-DSA-87 seed, mode 0600) in its data dir, never over one
 /// that is there; `oy node-key public`: its key id. Both print the key id (hex), what a join authorization names.
 /// Every node but a mesh's founder makes its key so, on its own machine, before it joins; the key never leaves it.
@@ -254,6 +294,8 @@ impl Admin {
                 ["status"] => self.status(hub, store).await.map(|v| v.to_string()),
                 // The apps of the configuration file again (`oy reload`): the digest of what it serves now.
                 ["reload"] => hub.reload_apps().map_err(io::Error::other),
+                // A rules file into an app's name rules (`oy names import FILE`), read by the hub: the same user.
+                ["names-import", path, app] => import_name_rules(hub, path, app).await,
                 _ => Err(io::Error::other("invalid admin command")),
             };
             let quit = cmd == ["leave"] && result.is_ok();

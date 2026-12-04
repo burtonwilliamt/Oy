@@ -685,6 +685,38 @@ async fn main() {
         println!("{}", or_exit(oy_hub::ops::node_key(args[0], &path).map_err(|e| e.to_string())));
         return;
     }
+    // Name rules (names.rs): a rules file checked here, without a hub, or imported into the running hub's mesh.
+    if let ["names", rest @ ..] = words.as_slice() {
+        const USAGE: &str = "usage: oy names check FILE [NAME ...] | oy names import FILE [--app NAME] [--config DIR]";
+        match rest {
+            ["check", file, names @ ..] => {
+                let out = or_exit(oy_hub::ops::check_names(file, names).map_err(|e| e.to_string()));
+                if !out.is_empty() {
+                    println!("{out}");
+                }
+            }
+            ["import", file, flags @ ..] => {
+                let (mut app, mut config_arg) = (oy_hub::config::DEFAULT_APP, None);
+                for pair in flags.chunks(2) {
+                    match pair {
+                        ["--app", name] => app = name,
+                        ["--config", path] => config_arg = Some(*path),
+                        _ => return or_exit(Err(USAGE.into())),
+                    }
+                }
+                let file = or_exit(std::fs::canonicalize(file).map_err(|e| format!("{file}: {e}")));
+                let file = or_exit(file.to_str().map(str::to_owned).ok_or_else(|| "a non-UTF-8 path".to_owned()));
+                let path = or_exit(
+                    node_config_path(hub_config_path(config_arg).as_deref())
+                        .ok_or_else(|| "missing Murmur config".to_owned()),
+                );
+                let command = ["names-import", file.as_str(), app];
+                println!("{}", or_exit(oy_hub::ops::request(&command, &path).await.map_err(|e| e.to_string())));
+            }
+            _ => or_exit(Err(USAGE.into())),
+        }
+        return;
+    }
     if let Some((command, args)) =
         args.split_first().filter(|(cmd, _)| matches!(cmd.as_str(), "leave" | "remove" | "status" | "reload"))
     {

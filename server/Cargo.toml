@@ -52,6 +52,9 @@ x509-parser = "=0.18.1"
 ciborium = "=0.2.2"
 base64.workspace = true
 subtle = "=2.6.1"
+# Name rules (names.rs): patterns over a name's folded form.
+regex = "=1.13.2"
+unicode-normalization = "=0.1.26"
 
 hyper-util = { version = "=0.1.21", features = ["tokio", "client-legacy", "http1"] }
 

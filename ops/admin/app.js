@@ -1563,7 +1563,7 @@ if (document.body.classList.contains("login")) {
     account_storage: "Each user's sealed storage, versioned writes",
     account_backup: "Each user's backup record; it secures the name",
     account_attestation: "Each user's last device attestation verdict",
-    name_reserved: "Usernames nobody may claim, by skeleton",
+    name_reserved: "Usernames nobody may claim: exact names by skeleton, and the name rules (contains, word, allow)",
     account_device_gone: "Replaced devices; their requests answer 410",
     message: "Encrypted envelopes waiting for their device",
     message_blob: "Photos and videos until their last fetch",
@@ -1599,26 +1599,73 @@ if (document.body.classList.contains("login")) {
   // A timestamp column (…_at, ms since 1970) as a readable date, the raw value on hover.
   const isTime = (col, v) => /_at$/.test(col) && typeof v === "number" && v > 1e11 && v < 1e14;
   let tableOpen = null, tablesDrawn = "";
-  const changeReserved = async (data) => {
+  const reservedCall = async (data) => {
     const r = await fetch("/reserved", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ hub: which, ...data }) });
-    if (!r.ok) throw new Error(`Could not save (${r.status}).`);
-    await refresh((last?.at || 0) + 1);
+    if (!r.ok) throw new Error(r.status === 400 ? "Not accepted: check the entries (a rule needs letters)." : `Could not save (${r.status}).`);
+    return r.json();
   };
+  const changeReserved = async (data) => {
+    const answer = await reservedCall(data);
+    await refresh((last?.at || 0) + 1);
+    return answer;
+  };
+  // Reserved names (exact, by skeleton) and the name rules beside them (server/src/names.rs): contains (anywhere in
+  // the name), word (a whole word of it, or the whole name), allow (excuses what the others find inside it).
+  const RESERVED_KINDS = [["exact", "Exact name"], ["contains", "Contains"], ["word", "Whole word"], ["allow", "Allow (exception)"]];
   const reservedBar = () => {
     const wrap = el("div", "reserved-bar"), err = el("small", "error");
     const form = el("form", "add");
-    const input = el("input"); input.placeholder = "Add names (comma separated)"; input.setAttribute("aria-label", "Names to reserve");
-    const reason = el("input"); reason.placeholder = "Reason"; reason.maxLength = 200; reason.setAttribute("aria-label", "Reason for reserving them");
+    const input = el("input"); input.placeholder = "Add names or patterns (comma separated)"; input.setAttribute("aria-label", "Names or patterns to add");
+    const kind = el("select"); kind.setAttribute("aria-label", "Kind");
+    for (const [value, label] of RESERVED_KINDS) { const o = el("option", null, label); o.value = value; kind.append(o); }
+    const reason = el("input"); reason.placeholder = "Reason"; reason.maxLength = 200; reason.setAttribute("aria-label", "Reason for adding them");
     const add = el("button", "pill", "Add"); add.type = "submit";
-    form.append(input, reason, add);
+    form.append(input, kind, reason, add);
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
-      const note = reason.value.trim();
-      const names = input.value.split(/[,\n]/).map((n) => n.trim()).filter(Boolean).map((name) => (note ? { name, note } : name));
+      const note = reason.value.trim(), k = kind.value;
+      const names = input.value.split(/[,\n]/).map((n) => n.trim()).filter(Boolean)
+        .map((name) => (k === "exact" && !note ? name : { name, ...(note ? { note } : {}), ...(k === "exact" ? {} : { kind: k }) }));
       if (!names.length) return;
-      try { await changeReserved({ action: "add", names }); input.value = ""; reason.value = ""; } catch (x) { err.textContent = x.message; }
+      try { await changeReserved({ action: "add", names }); input.value = ""; reason.value = ""; err.textContent = ""; } catch (x) { err.textContent = x.message; }
     });
-    wrap.append(form, err);
+    // Test a name: what a new account would get, and why.
+    const test = el("form", "add"), tname = el("input"), tgo = el("button", "pill", "Test"), tout = el("small", "state");
+    tname.placeholder = "Test a name"; tname.setAttribute("aria-label", "Name to test"); tgo.type = "submit";
+    test.append(tname, tgo, tout);
+    test.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!tname.value.trim()) return;
+      try {
+        const t = await reservedCall({ action: "test", name: tname.value.trim() });
+        tout.textContent = t.rule ? `Refused by rule ${t.rule.line} (${t.rule.kind}${t.rule.note ? `, ${t.rule.note}` : ""})`
+          : t.taken_or_reserved ? "Refused: taken or reserved" : "Allowed";
+        tout.title = `Read as: ${t.folded.join(" / ") || "–"}`;
+      } catch (x) { tout.textContent = x.message; }
+    });
+    // The accounts whose names a rule matches: for the owner to decide; nothing is changed.
+    const report = el("details"), rsum = el("summary", null, "Existing accounts matching the rules"), rout = el("div");
+    report.append(rsum, rout);
+    report.addEventListener("toggle", async () => {
+      if (!report.open) return;
+      rout.textContent = "…";
+      try {
+        const r = await reservedCall({ action: "report" });
+        rout.textContent = `${num(r.matching.length)} of ${num(r.accounts)} accounts (${num(r.rules)} rules)`;
+        const list = el("table", "list data"), body = list.createTBody();
+        for (const m of r.matching) { const tr = body.insertRow(); cell(tr, m.name, "mono"); cell(tr, m.rule.line, "mono"); cell(tr, m.rule.note || "–"); }
+        rout.append(list);
+      } catch (x) { rout.textContent = x.message; }
+    });
+    // A rules file pasted (server/names/rules.txt): what is missing is added, the rest stays.
+    const imp = el("details"), isum = el("summary", null, "Import rules"), text = el("textarea"), igo = el("button", "pill", "Import"), iout = el("small", "state");
+    text.rows = 6; text.placeholder = "One rule per line: porn (contains), =ass (whole word), +scunthorpe (allow); [en] sets the reason"; igo.type = "button";
+    imp.append(isum, text, igo, iout);
+    igo.addEventListener("click", async () => {
+      if (!text.value.trim()) return;
+      try { const r = await changeReserved({ action: "import", text: text.value }); iout.textContent = `${num(r.added)} new of ${num(r.given)}`; text.value = ""; } catch (x) { iout.textContent = x.message; }
+    });
+    wrap.append(form, test, report, imp, err);
     return wrap;
   };
   const diagnosticBuild = (d, payload) => {
@@ -1907,10 +1954,11 @@ if (document.body.classList.contains("login")) {
           // A reserved name's reason: edited in place, saved on Enter or leaving the field.
           if (t.name === "name_reserved" && t.columns[i] === "note") {
             const name = row[t.columns.indexOf("spelling")], note = el("input", "note");
+            const kind = row[t.columns.indexOf("kind")] || "exact";
             note.value = v ?? ""; note.maxLength = 200; note.placeholder = "Add a reason"; note.setAttribute("aria-label", `Reason for ${name}`);
             note.addEventListener("change", async () => {
               note.disabled = true;
-              try { await changeReserved({ action: "add", names: [{ name, note: note.value.trim() }] }); } catch { note.disabled = false; note.classList.add("failed"); }
+              try { await changeReserved({ action: "add", names: [{ name, note: note.value.trim(), ...(kind === "exact" ? {} : { kind }) }] }); } catch { note.disabled = false; note.classList.add("failed"); }
             });
             cell(tr, note);
             return;
@@ -1924,9 +1972,9 @@ if (document.body.classList.contains("login")) {
           tr.lastChild.dataset.col = t.columns[i];
         });
         if (t.name === "name_reserved") {
-          const name = row[t.columns.indexOf("spelling")] ?? row[0];
+          const name = row[t.columns.indexOf("spelling")] ?? row[0], kind = row[t.columns.indexOf("kind")] || "exact";
           const x = el("button", "ghost-x", "Remove"); x.type = "button";
-          x.addEventListener("click", async () => { x.disabled = true; try { await changeReserved({ action: "remove", name }); } catch { x.disabled = false; } });
+          x.addEventListener("click", async () => { x.disabled = true; try { await changeReserved({ action: "remove", name, ...(kind === "exact" ? {} : { kind }) }); } catch { x.disabled = false; } });
           cell(tr, x);
         }
       }

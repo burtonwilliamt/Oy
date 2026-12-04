@@ -35,6 +35,19 @@ impl Hub {
         }
     }
 
+    /// `app`'s name rules (names.rs), as the table has them now.
+    pub(crate) fn name_rules(&self, app: &str) -> rusqlite::Result<std::sync::Arc<crate::names::RuleSet>> {
+        self.name_rules.get(app, self.db.name_rules_fingerprint(app)?, || self.db.name_rules(app))
+    }
+
+    /// A new name one of `app`'s rules refuses: `409` as for a reserved one, never saying which rule (bots too).
+    fn allowed_name(&self, app: &str, name: &str) -> Res<()> {
+        match self.name_rules(app)?.check(name) {
+            Some(_) => Err(db::Conflict::UsernameTaken.into()),
+            None => Ok(()),
+        }
+    }
+
     /// A handle's value as the hub keeps it: a username by its skeleton (spec 2.2), so LE0 finds LEO.
     fn stored_handle(&self, handle: &Handle) -> Vec<u8> {
         match handle.kind {
@@ -147,6 +160,7 @@ async fn register(
     if hub.db.user_of_account_key(account_key)?.is_none() {
         hub.limit_account_creation(app, peer, headers)?;
         Hub::long_enough(request.username.as_slice(), Hub::name_min(app, attested))?;
+        hub.allowed_name(app.name(), std::str::from_utf8(request.username.as_slice()).map_err(|_| bad())?)?;
         // An app at its `totals.accounts`: no new account, whoever asks.
         // Asked early, so a full app spends nothing more; held where the account is written (`register_within`).
         if let Some(most) = app.config.total_accounts {
@@ -205,8 +219,8 @@ async fn register(
     Ok(encode(&api::Registered { user_id, username: username.map(|name| name.into_bytes().into()), device_id }))
 }
 
-/// `GET /v1/username/{name}` (spec 2.2): `204` free, `409` taken or reserved, `400` no username or too short; by
-/// skeleton. Every answer carries `Yo-Name-Min`, the minimum for this caller: with `YO_NAME_ATTEST` on, 4 while the
+/// `GET /v1/username/{name}` (spec 2.2): `204` free, `409` taken, reserved or refused by a name rule (names.rs),
+/// `400` no username or too short; by skeleton. Every answer carries `Yo-Name-Min`, the minimum for this caller: with `YO_NAME_ATTEST` on, 4 while the
 /// unsigned challenge it names in `Yo-Attest-Challenge` is open (the client attests over it and sends the result
 /// with `Register`, which decides), else 12.
 pub(crate) async fn get_username(
@@ -228,6 +242,7 @@ pub(crate) async fn get_username(
         if hub.db.username_taken(app.name(), oyip::net::handle::skeleton(&name).as_bytes())? {
             return Err(refuse(StatusCode::CONFLICT));
         }
+        hub.allowed_name(app.name(), &name)?;
         Hub::long_enough(name.as_bytes(), least)?;
         Ok(StatusCode::NO_CONTENT)
     })();

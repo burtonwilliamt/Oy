@@ -453,18 +453,35 @@ def unit(name: str) -> dict:
             "tasks": num("TasksCurrent")}
 
 
-def reserved_request(hub, method="GET", data=None, name=None):
+def reserved_request(hub, method="GET", data=None, name=None, kind=None):
     if not ADMIN_TOKEN:
         raise ValueError("YO_ADMIN_TOKEN is not configured")
     from urllib.parse import quote
     url = HUB_URLS[hub].rstrip("/") + "/v1/admin/reserved"
     if name is not None:
         url += "/" + quote(name, safe="")
+    if kind is not None:
+        url += "?kind=" + quote(kind, safe="")
     request = urllib.request.Request(url, method=method,
         data=None if data is None else json.dumps(data).encode(),
         headers={"Yo-Admin-Token": ADMIN_TOKEN, "Content-Type": "application/json"})
     payload = hub_call(request)
     return json.loads(payload) if method != "DELETE" else {}
+
+
+# The name rules beside the reserved names (server/src/names.rs): a rules file imported, a name tested, the accounts
+# whose names a rule matches (a report: nothing is changed).
+NAMES_ACTIONS = {"import": ("POST", "import"), "test": ("POST", "test"), "report": ("GET", "report")}
+
+
+def names_request(hub, action, body=None):
+    if not ADMIN_TOKEN:
+        raise ValueError("YO_ADMIN_TOKEN is not configured")
+    method, path = NAMES_ACTIONS[action]
+    request = urllib.request.Request(HUB_URLS[hub].rstrip("/") + "/v1/admin/names/" + path, method=method,
+        data=None if body is None else body.encode(),
+        headers={"Yo-Admin-Token": ADMIN_TOKEN, "Content-Type": "text/plain" if action == "import" else "application/json"})
+    return json.loads(hub_call(request))
 
 
 def diagnostics_request(hub, data):
@@ -928,11 +945,26 @@ class Admin(BaseHTTPRequestHandler):
             try:
                 data = json.loads(self.rfile.read(length))
                 hub, action = data["hub"], data["action"]
-                if hub not in ("live", "dev") or action not in ("add", "remove"):
+                if hub not in ("live", "dev") or action not in ("add", "remove", *NAMES_ACTIONS):
                     raise ValueError()
-                result = reserved_request(hub, {"add": "POST", "remove": "DELETE"}[action],
-                    data.get("names") if action == "add" else None,
-                    data["name"] if action == "remove" else None)
+                kind = data.get("kind")
+                if kind is not None and kind not in ("exact", "contains", "word", "allow"):
+                    raise ValueError()
+                if action == "import":
+                    if not isinstance(data["text"], str):
+                        raise ValueError()
+                    result = names_request(hub, "import", data["text"])
+                elif action == "test":
+                    if not isinstance(data["name"], str):
+                        raise ValueError()
+                    result = names_request(hub, "test", json.dumps({"name": data["name"]}))
+                elif action == "report":
+                    result = names_request(hub, "report")
+                else:
+                    result = reserved_request(hub, {"add": "POST", "remove": "DELETE"}[action],
+                        data.get("names") if action == "add" else None,
+                        data["name"] if action == "remove" else None,
+                        kind if action == "remove" else None)
             except (ValueError, KeyError, TypeError):
                 return self.send(400, b"Bad request", "text/plain")
             except OSError:

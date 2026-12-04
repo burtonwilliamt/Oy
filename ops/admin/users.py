@@ -842,8 +842,10 @@ def hub(name: str, path: str) -> dict:
             "secured": part("secured", lambda: one("SELECT count(*) FROM account_backup")),
             "devices": part("devices", lambda: one("SELECT count(*) FROM account_device")),
             "messages": part("messages", lambda: one("SELECT count(*) FROM message")),
-            # Stored reserved names: nobody may claim them.
-            "reserved": part("reserved", lambda: one("SELECT count(*) FROM name_reserved")),
+            # Stored reserved names: nobody may claim them (the name rules, kind contains/word/allow, apart).
+            "reserved": part("reserved", lambda: one("SELECT count(*) FROM name_reserved" + (
+                " WHERE kind = 'exact'" if db.execute("SELECT count(*) FROM pragma_table_info('name_reserved')"
+                                                      " WHERE name = 'kind'").fetchone()[0] else ""))),
             # Statistics without anyone's friends: with Signal's protocol the hub keeps no chats or groups at all.
             "attestation": part("attestation", lambda: attestation(db, now)),
             "active_users": part("active_users", lambda: one(

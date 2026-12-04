@@ -20,6 +20,9 @@ pub(super) fn upgrade(conn: &mut Connection) -> rusqlite::Result<()> {
     if !has_column(conn, "account_device", "ohttp_at")? {
         conn.execute_batch("ALTER TABLE account_device ADD COLUMN ohttp_at INTEGER")?;
     }
+    if !has_column(conn, "name_reserved", "kind")? {
+        conn.execute_batch(super::RESERVED_KIND)?;
+    }
     skeletons_of_today(conn)
 }
 

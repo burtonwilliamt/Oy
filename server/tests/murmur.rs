@@ -605,6 +605,54 @@ impl Phone {
     }
 }
 
+/// Name rules on a mesh: `name_reserved.kind` is added once and reaches every node; `oy names import` on one node
+/// makes its rules every node's, which then refuse a matching new name (check and register) as a reserved one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn name_rules_reach_every_hub_of_the_mesh() {
+    let cluster = MurmCluster::start(false).await;
+    for i in 0..3 {
+        let kinds: i64 = cluster
+            .db(i, "app")
+            .query_row("SELECT count(*) FROM pragma_table_info('name_reserved') WHERE name='kind'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kinds, 1, "hub-{i} has name_reserved.kind");
+    }
+    let file = cluster.root.join("rules.txt");
+    fs::write(&file, "[en]\nporn\n=ass\n+scunthorpe\ncunt\n").unwrap();
+    let answer = cluster.command(0, &["names", "import", file.to_str().unwrap()]);
+    assert!(answer.starts_with("4 new of 4 rules"), "{answer}");
+    // Again: nothing new.
+    assert!(cluster.command(1, &["names", "import", file.to_str().unwrap()]).starts_with("0 new of 4"));
+    wait_for("the rules reach every hub", Duration::from_secs(10), || {
+        (0..3).all(|i| {
+            cluster
+                .db(i, "app")
+                .query_row("SELECT count(*) FROM name_reserved WHERE kind <> 'exact'", [], |r| r.get::<_, i64>(0))
+                .unwrap_or(0)
+                == 4
+        })
+    })
+    .await;
+    let client = reqwest::Client::new();
+    for (name, expected) in [("PornAnime", 409), ("kick_ass", 409), ("Scunthorpe", 204), ("classic", 204)] {
+        let status = client.get(format!("{}/v1/username/{name}", cluster.urls[2])).send().await.unwrap().status();
+        assert_eq!(status, expected, "{name}");
+    }
+    let account = KeyPair::generate(&mut rand::rng());
+    let auth = KeyPair::generate(&mut rand::rng());
+    let device_key = public(&KeyPair::generate(&mut rand::rng()));
+    let prekeys = api::Prekeys {
+        signed: Some(signed_prekey(1)),
+        last_resort: Some(signed_prekey(2)),
+        one_time: vec![],
+        kyber: vec![],
+    };
+    let body = build_register_body(&account, &auth, [7; 16], device_key, "p0rn_anime", prekeys);
+    let status = client.post(format!("{}{}", cluster.urls[1], api::REGISTER)).body(body).send().await.unwrap().status();
+    assert_eq!(status, 409, "a name a rule refuses is never registered");
+    Phone::register_with_prekeys(&cluster.urls[1], "Scunthorpe", [8; 16], 1).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn three_hubs_register_prekeys_mail_blobs_and_username_race() {
     let mut cluster = MurmCluster::start(false).await;
