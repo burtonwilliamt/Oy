@@ -267,12 +267,15 @@ async fn unwrapped(
     if path.starts_with("/v1/peer/") {
         return Err(StatusCode::NOT_FOUND);
     }
-    // Replay (spec 4.1): its `Date` within 5 minutes, its `enc` once in that window.
+    // Replay (spec 4.1): its `Date` within 5 minutes, its `enc` once in that window. Outside it one of the clocks is
+    // off (the phone's, or this hub's): "later" with the hub's time (as a signed request's `401` tells it), not `400`,
+    // which a client takes as refused for good and drops a Yo by (Oy#2). Nothing was processed.
     let date = message.header().get(b"date").and_then(|d| std::str::from_utf8(d).ok());
     let date = date.and_then(|d| httpdate::parse_http_date(d).ok()).ok_or(StatusCode::BAD_REQUEST)?;
     let date_ms = date.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
     if date_ms.abs_diff(now) > limits::OHTTP_SKEW_MS {
-        return Err(StatusCode::BAD_REQUEST);
+        let no_store = vec![("cache-control".into(), b"no-store".to_vec())];
+        return Ok(Some((StatusCode::SERVICE_UNAVAILABLE, no_store, oyip::net::request::clock_body(now))));
     }
     let enc: [u8; 32] = wrapped[ENC].try_into().map_err(|_| StatusCode::BAD_REQUEST)?;
     if !gateway.first_time(enc, now, date_ms + limits::OHTTP_SKEW_MS + 1)? {
@@ -510,9 +513,15 @@ mod tests {
         let now = std::time::SystemTime::now();
         let (wrapped, opener) = wrap("GET", "/v1/username/Somebody", &[], now);
         assert_ne!(open(post(&hub, wrapped, [192, 0, 2, 1]).await, opener).await.0, 400);
-        let old = now - std::time::Duration::from_secs(6 * 60);
-        let (wrapped, opener) = wrap("GET", "/v1/username/Somebody", &[], old);
-        assert_eq!(open(post(&hub, wrapped, [192, 0, 2, 1]).await, opener).await.0, 400);
+        // A date outside the window, either way: "later" with the hub's time (a clock off, Oy#2), not for good.
+        let six_minutes = std::time::Duration::from_secs(6 * 60);
+        for (off, date) in [("behind", now - six_minutes), ("ahead", now + six_minutes)] {
+            let (wrapped, opener) = wrap("GET", "/v1/username/Somebody", &[], date);
+            let (status, body) = open(post(&hub, wrapped, [192, 0, 2, 1]).await, opener).await;
+            let told = oyip::net::request::clock_of(&body).unwrap();
+            assert_eq!(status, 503, "{off}");
+            assert!(told.abs_diff(crate::now_ms()) < 5_000, "{off}: the hub's time, {told}");
+        }
         for path in ["/v1/admin/users", "/v1/help/messages", "/.well-known/yo-hub-key", "/v1/ohttp", "/v1/blobs/t/x"] {
             let (wrapped, opener) = wrap("GET", path, &[], now);
             assert_eq!(open(post(&hub, wrapped, [192, 0, 2, 1]).await, opener).await.0, 404, "{path}");

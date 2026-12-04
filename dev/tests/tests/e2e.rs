@@ -13,6 +13,12 @@ type Client = oy_client::Client<Demo>;
 
 /// A hub serving the apps `demo` and `alpha` on a free port of localhost, in a thread of its own.
 fn hub() -> (String, Vec<u8>) {
+    let (url, zk, _) = hub_handle();
+    (url, zk)
+}
+
+/// `hub`, and the hub itself (its clock moved by tests).
+fn hub_handle() -> (String, Vec<u8>, Arc<Hub>) {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -23,13 +29,13 @@ fn hub() -> (String, Vec<u8>) {
             config.apps = vec![demo, AppConfig::for_tests("alpha")];
             let hub = Hub::new(config, Arc::new(push::Recorder::default())).unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            tx.send((format!("http://{}", listener.local_addr().unwrap()), zk)).unwrap();
+            tx.send((format!("http://{}", listener.local_addr().unwrap()), zk, hub.clone())).unwrap();
             hub.serve(listener, std::future::pending::<()>()).await
         })
     });
-    let (url, zk) = rx.recv().unwrap();
+    let (url, zk, hub) = rx.recv().unwrap();
     let secret: zkgroup::ServerSecretParams = zkgroup::deserialize(&zk).expect("the app's zk params");
-    (url, zkgroup::serialize(&secret.get_public_params()))
+    (url, zkgroup::serialize(&secret.get_public_params()), hub)
 }
 
 /// HTTP to the hub, every request naming its app (`Yo-App: APP/cli/1`).
@@ -56,11 +62,25 @@ impl Transport for Http {
 }
 
 fn client(url: &str, app: &'static str, name: &str, zk: &[u8]) -> Client {
-    let transport = Arc::new(Http {
+    client_over(http(url, app), name, zk)
+}
+
+fn http(url: &str, app: &'static str) -> Arc<Http> {
+    Arc::new(Http {
         base: url.to_owned(),
         app,
         client: reqwest::blocking::Client::builder().timeout(Duration::from_secs(30)).build().unwrap(),
-    });
+    })
+}
+
+/// `client`, every request wrapped in OHTTP to the hub's test key, as the apps send them (spec 4.1).
+fn ohttp_client(url: &str, name: &str, zk: &[u8]) -> Client {
+    let config = oy_hub::ohttp::key_config(oy_hub::config::TEST_OHTTP_KEY_ID, &oy_hub::config::TEST_OHTTP_KEY);
+    let ohttp = oy_client::ohttp::Ohttp::new(http(url, "demo"), http(url, "demo"), vec![config.unwrap()]);
+    client_over(Arc::new(ohttp), name, zk)
+}
+
+fn client_over(transport: Arc<dyn Transport>, name: &str, zk: &[u8]) -> Client {
     let mut client = Client::register_username(transport, name, None, None, Push::none()).unwrap();
     client.set_hub_keys(vec![oy_hub::config::hub_public_key(&oy_hub::config::TEST_HUB_KEY)]);
     client.set_zk_params(zk).unwrap();
@@ -102,6 +122,30 @@ fn two_demo_clients_talk_both_ways_and_in_a_group() {
     let group = a.create_group("demo group", std::slice::from_ref(&b_id)).unwrap();
     a.send_group(&group.0, Demo::Text("to the group".into())).unwrap();
     until(&mut b, |e| matches!(e, Event::GroupMessage { content: Demo::Text(t), .. } if t == "to the group"));
+}
+
+/// A hub whose clock is more than the OHTTP window off from the phone's (Oy#2: a hub's or a phone's clock set wrong):
+/// a Yo wrapped then is refused as "later", never for good. It waits in the sender's outbox, nothing dropped, and
+/// arrives once the clocks agree again.
+#[test]
+fn a_yo_through_ohttp_while_the_hub_clock_is_minutes_off_waits_and_arrives() {
+    let (url, zk, hub) = hub_handle();
+    let mut a = ohttp_client(&url, "ALICEALICE", &zk);
+    let mut b = ohttp_client(&url, "BOBBYBOBBY", &zk);
+    a.send("BOBBYBOBBY", Demo::Text("before".into())).unwrap();
+    until(&mut b, |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "before"));
+    let off = oyip::net::limits::OHTTP_SKEW_MS as i64 + 60_000;
+    for shift in [off, -off] {
+        hub.shift_clock(shift);
+        let text = format!("while {shift} ms off");
+        let _ = a.send("BOBBYBOBBY", Demo::Text(text.clone()));
+        assert_eq!((a.dropped(), a.drop_reasons()), (0, &[][..]), "{shift}: dropped by the sender");
+        assert_eq!(a.waiting(), 1, "{shift}: kept for later");
+        hub.shift_clock(0);
+        a.sync(0).unwrap();
+        assert_eq!(a.waiting(), 0, "{shift}: sent once the clocks agree");
+        until(&mut b, |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if *t == text));
+    }
 }
 
 #[test]
