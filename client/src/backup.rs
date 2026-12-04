@@ -128,6 +128,7 @@ mod tests {
             signed_out: None,
             version: Some(3),
             legacy_seed: Some(vec![0xEF; 32]),
+            door: Some(vec![0xAB; 32]),
         };
         let shown = format!("{item:?}");
         assert!(!shown.contains("secretrecoverykey") && !shown.contains("205") && !shown.contains("239"), "{shown}");

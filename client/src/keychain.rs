@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 
 /// The item's format today: the libsignal account key and the recovery key.
 pub const ITEM_VERSION: i64 = 3;
+/// The item of an account with a vault (spec 2.6): the keychain door's secret, never the account key or the recovery
+/// key. Apps from before take it for no item (`upgraded`: none).
+pub const DOOR_ITEM_VERSION: i64 = 4;
 
 /// Its `Debug` leaves out the secrets (the account key, the recovery key, an old seed).
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -19,8 +22,8 @@ pub struct Item {
     pub username: String,
     #[serde(rename = "userID", with = "b64")]
     pub user_id: Vec<u8>,
-    /// The account key's secret (v1: an Ed25519 seed).
-    #[serde(with = "b64")]
+    /// The account key's secret (v1: an Ed25519 seed); empty in a door item.
+    #[serde(default, with = "b64")]
     pub account_key: Vec<u8>,
     pub by_passkey: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -39,6 +42,9 @@ pub struct Item {
     /// The seed a v1 item had: the hub's storage may still be sealed under its key (spec 4.3).
     #[serde(default, skip_serializing_if = "Option::is_none", with = "b64_option")]
     pub legacy_seed: Option<Vec<u8>>,
+    /// v4: the keychain door's secret (32 bytes), what opens the vault on a new phone (spec 2.6).
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "b64_option")]
+    pub door: Option<Vec<u8>>,
 }
 
 impl std::fmt::Debug for Item {
@@ -78,6 +84,28 @@ pub fn upgraded(item: &Item) -> Option<Item> {
             ..item.clone()
         }),
         Some(_) => None,
+    }
+}
+
+/// The keychain door's secret of a door item (v4), none for any other.
+pub fn door_secret(item: &Item) -> Option<[u8; 32]> {
+    match item.version {
+        Some(DOOR_ITEM_VERSION) => item.door.as_deref()?.try_into().ok(),
+        _ => None,
+    }
+}
+
+/// The account's item once it has a vault (spec 2.6): the keychain door's secret in place of the account key and the
+/// recovery key, which now live only in the vault. The app writes it over the item before, only after the migration
+/// checked the vault at the hub (`Client::migrate_to_vault`).
+pub fn with_door(item: &Item, secret: &[u8; 32]) -> Item {
+    Item {
+        account_key: Vec::new(),
+        recovery_key: None,
+        legacy_seed: None,
+        version: Some(DOOR_ITEM_VERSION),
+        door: Some(secret.to_vec()),
+        ..item.clone()
     }
 }
 
@@ -140,6 +168,21 @@ mod tests {
         assert_eq!(up.legacy_seed.as_deref(), Some(v1.account_key.as_slice()));
         assert_eq!(up.account_key, v3.account_key, "the same account key as the converted item");
         assert_eq!((up.signed_out, up.recovery_key, up.by_code), (Some(false), None, Some(false)));
+    }
+
+    #[test]
+    fn a_door_item_holds_the_door_alone_and_older_apps_take_it_for_none() {
+        let v3 = decode(include_bytes!("../tests/fixtures/keychain-v1/item-v3.json")).unwrap();
+        let door = with_door(&v3, &[4; 32]);
+        let json = encode(&door);
+        let text = String::from_utf8(json.clone()).unwrap();
+        assert!(text.contains(r#""accountKey":"""#), "the account key empty: {text}");
+        assert!(!text.contains("recoveryKey"));
+        let read = decode(&json).unwrap();
+        assert_eq!(door_secret(&read), Some([4; 32]));
+        assert_eq!((read.username.as_str(), read.user_id.as_slice()), (v3.username.as_str(), v3.user_id.as_slice()));
+        assert_eq!(upgraded(&read), None, "an app from before finds no account item");
+        assert_eq!(door_secret(&v3), None);
     }
 
     #[test]

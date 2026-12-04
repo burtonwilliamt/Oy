@@ -161,8 +161,10 @@ pub struct Shown {
     pub by_code: Option<bool>,
 }
 
-/// What the one-time sign-in does.
+/// What the one-time sign-in does. Made once per start: the item's size is no matter (and a box would change what the
+/// apps' bindings take apart).
 #[derive(Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Found {
     /// Sign in with the item; `storage_key`: what the hub's storage is still sealed under.
     SignIn { item: Item, storage_key: Option<[u8; 32]> },
@@ -196,6 +198,7 @@ pub fn sign_in(
             signed_out: Some(false),
             version: if ed { None } else { Some(ITEM_VERSION) },
             legacy_seed: None,
+            door: None,
         })
     });
     let Some(mut item) = stored.or_else(|| from_local.clone()) else {
