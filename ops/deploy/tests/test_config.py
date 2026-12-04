@@ -97,6 +97,47 @@ def test_config_lookup(tmp_path, monkeypatch):
         config.load("missing.toml")
 
 
+def test_a_networks_directory_and_paths_relative_to_its_config(tmp_path, monkeypatch):
+    net = tmp_path / "hub" / "networks" / "yo"
+    (net / "apps").mkdir(parents=True)
+    (net / "network.toml").write_text('tables = "murmur-tables.toml"\n[[node]]\nid = "hub-1"\nzone = "eu"\n'
+                                      'ssh = "local"\n[[app]]\nname = "yo"\n'
+                                      'section = ["../../../yo/oy-app.yo.toml", "apps/yo.toml"]\nkeys = "keys/yo"\n'
+                                      '[[app]]\nname = "todo"\nsection = "/abs/todo.toml"\nkeys = "~/k"\n')
+    monkeypatch.chdir(tmp_path)  # anywhere but the network's directory
+    monkeypatch.setenv("HOME", str(tmp_path))
+    s = config.load(str(net))
+    assert s.nodes[0].id == "hub-1"
+    assert s.tables == str(net / "murmur-tables.toml")
+    assert s.apps[0].sections() == [str(net / "../../../yo/oy-app.yo.toml"), str(net / "apps/yo.toml")]
+    assert s.apps[0].keys == str(net / "keys/yo")
+    assert s.apps[1].section == "/abs/todo.toml" and s.apps[1].keys == str(tmp_path / "k")
+    with pytest.raises(SystemExit):
+        config.load(str(tmp_path))  # a directory without network.toml
+
+
+def test_an_apps_sections_merge_in_order(tmp_path):
+    (tmp_path / "app.toml").write_text('min_build = []\nlink = false\n[names]\nmin = 3\nattest = false\n'
+                                       '[push]\nenabled = true\napns_topic = "app.example"\nalert = "Hi"\n')
+    (tmp_path / "net.toml").write_text('min_build = ["ios/1"]\n[names]\nattest = true\n'
+                                       '[push]\napns_key_id = "KEYID"\n[attestation]\nenabled = true\n')
+    app = config.App(name="yo", section=[str(tmp_path / "app.toml"), str(tmp_path / "net.toml")], keys="k")
+    assert app.table() == {"min_build": ["ios/1"], "link": False, "names": {"min": 3, "attest": True},
+                           "push": {"enabled": True, "apns_topic": "app.example", "alert": "Hi",
+                                    "apns_key_id": "KEYID"},
+                           "attestation": {"enabled": True}}
+
+
+def test_an_apps_section_may_be_the_table_itself(tmp_path):
+    (tmp_path / "app.toml").write_text('[apps.yo]\nlink = false\n[apps.yo.push]\nenabled = true\nalert = "Hi"\n')
+    (tmp_path / "net.toml").write_text('[apps.yo]\nlink = true\n[apps.yo.push]\napns_topic = "t"\n')
+    app = config.App(name="yo", section=[str(tmp_path / "app.toml"), str(tmp_path / "net.toml")], keys="k")
+    assert app.table() == {"link": True, "push": {"enabled": True, "alert": "Hi", "apns_topic": "t"}}
+    other = config.App(name="todo", section=str(tmp_path / "app.toml"), keys="k")
+    with pytest.raises(SystemExit):
+        other.table()  # another app's table
+
+
 def test_mesh_and_operator_keys_are_checked():
     with pytest.raises(SystemExit, match="64 hex"):
         config.parse({"operator_keys": ["not-a-pin"]})

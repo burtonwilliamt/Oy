@@ -63,11 +63,27 @@ class App:
     """An app the network serves: its section (the body of `[apps.NAME]`, from the app's repo: no secrets) and the
     local directory with its key files (never in a repo; sent to the nodes over SSH stdin)."""
     name: str
-    section: str  # path to the app's section file, e.g. ../yo/server/oy-app.yo.toml
+    # The app's section file, e.g. ../yo/oy-app.yo.toml; or a list of them, merged in order (a later file's values
+    # win, sub-tables key by key): the app repo's defaults, then the network's own values.
+    section: str | list
     keys: str  # local directory: server.cert, zk.params and the files the section names
 
+    def sections(self) -> list[str]:
+        return [self.section] if isinstance(self.section, str) else list(self.section)
+
     def table(self) -> dict:
-        return tomllib.loads(Path(self.section).expanduser().read_text())
+        """The section: each file the body of `[apps.NAME]`, or the table itself (`[apps.NAME]`, as an app repo keeps
+        it to append to an oy.toml), merged in order."""
+        merged: dict = {}
+        for path in self.sections():
+            table = tomllib.loads(Path(path).expanduser().read_text())
+            if list(table) == ["apps"]:
+                if list(table["apps"]) != [self.name]:
+                    raise SystemExit(f"oy-deploy: app {self.name}: {path} holds {', '.join(table['apps'])}, "
+                                     f"not [apps.{self.name}] alone")
+                table = table["apps"][self.name]
+            merge(merged, table)
+        return merged
 
     def files(self) -> list[str]:
         """The key files this app's nodes need, relative to its key directory."""
@@ -84,6 +100,16 @@ class App:
                     names.append((str(Path(value).relative_to(self.name)) if value.startswith(self.name + "/")
                                    else value, key))
         return names
+
+
+def merge(into: dict, table: dict) -> dict:
+    """`table` over `into`: values replace, sub-tables merge key by key."""
+    for k, v in table.items():
+        if isinstance(v, dict) and isinstance(into.get(k), dict):
+            merge(into[k], v)
+        else:
+            into[k] = v
+    return into
 
 
 @dataclass
@@ -255,20 +281,51 @@ VALID = re.compile(r"^[1-9][0-9]*[smhd]$")
 HHMM = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
 
 
+# A network's directory (e.g. networks/yo in an operator's private repo) holds its config under this name.
+NETWORK_FILE = "network.toml"
+
+
 def config_path(arg: str | None) -> Path | None:
-    if arg:
-        return Path(arg).expanduser() if Path(arg).expanduser().is_file() else None
-    for p in (os.environ.get("OY_DEPLOY_CONFIG"), "oy-deploy.toml", "~/.config/oy-deploy/config.toml"):
-        if p and Path(p).expanduser().is_file():
-            return Path(p).expanduser()
+    """The config file: --config (a file, or a network's directory with network.toml), else the lookup order."""
+    for p in ([arg] if arg else [os.environ.get("OY_DEPLOY_CONFIG"), "oy-deploy.toml",
+                                 "~/.config/oy-deploy/config.toml"]):
+        if not p:
+            continue
+        path = Path(p).expanduser()
+        if path.is_dir():
+            path = path / NETWORK_FILE
+        if path.is_file():
+            return path
     return None
+
+
+def relative(raw: dict, base: Path) -> dict:
+    """Local paths in the config that are relative (after ~) are relative to the config file's directory, wherever
+    oy-deploy runs: `tables`, and each [[app]]'s `section` (one or a list) and `keys`."""
+    def at(p: str) -> str:
+        path = Path(p).expanduser()
+        return str(path if path.is_absolute() else base / path)
+    raw = dict(raw)
+    if "tables" in raw:
+        raw["tables"] = at(raw["tables"])
+    apps = []
+    for a in raw.get("app", []):
+        a = dict(a)
+        if "section" in a:
+            a["section"] = at(a["section"]) if isinstance(a["section"], str) else [at(p) for p in a["section"]]
+        if "keys" in a:
+            a["keys"] = at(a["keys"])
+        apps.append(a)
+    if apps:
+        raw["app"] = apps
+    return raw
 
 
 def load(arg: str | None = None) -> Settings:
     path = config_path(arg)
     if arg and not path:
-        raise SystemExit(f"oy-deploy: {arg}: not found")
-    return parse(tomllib.loads(path.read_text()) if path else {})
+        raise SystemExit(f"oy-deploy: {arg}: not found (a config file, or a directory with {NETWORK_FILE})")
+    return parse(relative(tomllib.loads(path.read_text()), path.resolve().parent) if path else {})
 
 
 def parse(raw: dict) -> Settings:

@@ -46,7 +46,9 @@ ssh = "admin@192.0.2.20"         # not root: steps run with sudo -n
 
 # The apps the network serves: each one's section (the body of [apps.NAME], kept in the app's repo, no secrets) and a
 # local directory with its keys (server.cert, zk.params, and the files the section names). `oy-deploy apps push`.
+# Relative paths are relative to this file. `section` may be a list, merged in order: the app repo's defaults, then
+# this network's values (a later file wins, sub-tables key by key).
 # [[app]]
 # name = "yo"
-# section = "../yo/server/oy-app.yo.toml"
+# section = ["../yo/oy-app.yo.toml", "apps/yo.toml"]
 # keys = "~/oy-keys/yo"
