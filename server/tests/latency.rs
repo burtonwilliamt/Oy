@@ -51,6 +51,11 @@ fn one_way(a: usize, b: usize) -> u64 {
     }
 }
 
+/// The hub binary: this build's, or `OY_BIN` (another release's, to compare with).
+fn oy() -> String {
+    std::env::var("OY_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_oy").to_owned())
+}
+
 fn sh(args: &[&str]) {
     let status = Command::new(args[0]).args(&args[1..]).status().unwrap();
     assert!(status.success(), "{args:?}");
@@ -166,7 +171,7 @@ impl Mesh {
         let root = std::env::temp_dir().join(format!("oy-latency-{}-{voters}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        let bin = env!("CARGO_BIN_EXE_oy");
+        let bin = oy();
         assert!(Command::new(bin).env_clear().arg("test-keys").arg(root.join("keys")).status().unwrap().success());
         let mut mesh = Self { root, hubs: vec![], urls: vec![], mesh: format!("latency-{}", std::process::id()) };
         let pin = mesh.run(None, &["operator-key", "new", mesh.root.join("operator.key").to_str().unwrap()]);
@@ -209,7 +214,7 @@ impl Mesh {
 
     /// `oy ARGS` (with node `i`'s config): its stdout.
     fn run(&self, i: Option<usize>, args: &[&str]) -> String {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_oy"));
+        let mut cmd = Command::new(oy());
         cmd.env_clear().env("TOKIO_WORKER_THREADS", "1").args(args);
         if let Some(i) = i {
             cmd.arg("--config").arg(self.root.join(format!("config-{}", NODES[i].0)));
@@ -260,7 +265,7 @@ impl Mesh {
             addr(i)
         );
         let mut cmd = Command::new("unshare");
-        cmd.args(["--net", "sh", "-c", &setup, env!("CARGO_BIN_EXE_oy")]);
+        cmd.args(["--net", "sh", "-c", &setup, &oy()]);
         cmd.env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .current_dir(&self.root)
@@ -458,6 +463,31 @@ impl Phone {
         }
         let inbox: api::Inbox = oyip::decode(&body).unwrap();
         Ok(inbox.items.iter().map(|item| (item.id, marker_of(item.envelope.as_slice()))).collect())
+    }
+
+    /// A short fetch as the client makes it: `split=1`, and `split=2` at once when that is `206` (a hub before
+    /// release-4 answers the first with all, `200`). The time to the first answer, to the last, and both parts.
+    async fn fetch_split(&self, url: &str) -> Result<(Duration, Duration, Vec<(u64, u64)>, Vec<(u64, u64)>), u16> {
+        let started = Instant::now();
+        let get = async |split: u8| {
+            let path = format!("{}&split={split}", api::inbox_path(0));
+            let (status, _, body) = timed(self.signed(url, reqwest::Method::GET, &path, vec![])).await;
+            match status {
+                200 | 206 => {
+                    let inbox: api::Inbox = oyip::decode(&body).unwrap();
+                    let items = inbox.items.iter().map(|i| (i.id, marker_of(i.envelope.as_slice()))).collect();
+                    Ok((status, items))
+                }
+                status => Err(status),
+            }
+        };
+        let (status, first) = get(1).await?;
+        let at_first = started.elapsed();
+        if status == 200 {
+            return Ok((at_first, at_first, first, vec![]));
+        }
+        let (_, rest) = get(2).await?;
+        Ok((at_first, started.elapsed(), first, rest))
     }
 
     async fn ack(&self, url: &str, ids: Vec<u64>) -> u16 {
@@ -687,8 +717,18 @@ impl Load {
             let (received, stop) = (load.received.clone(), load.stop.clone());
             tasks.push(tokio::spawn(async move {
                 let mut quiet = 0;
+                let mut round = 0u64;
                 while quiet < 3 {
-                    match phone.inbox(&url, 2).await {
+                    round += 1;
+                    // A long poll, and every other time a short fetch as the client makes it (both parts).
+                    let fetched = match round % 2 {
+                        0 => phone.inbox(&url, 2).await,
+                        _ => phone.fetch_split(&url).await.map(|(_, _, mut first, rest)| {
+                            first.extend(rest);
+                            first
+                        }),
+                    };
+                    match fetched {
                         Ok(items) if !items.is_empty() => {
                             quiet = 0;
                             // By envelope id: one fetched again (its ACK not through yet) is not a second copy.
@@ -886,4 +926,122 @@ async fn switch_from_one_voter_to_three() {
     eprintln!("switch under load: {taken} Yos taken, {lost} lost, {twice} twice, {refused} refused");
     assert_eq!((lost, twice), (0, 0));
     measure(&mesh, "after the switch (voters = 3)").await;
+}
+
+/// Where a device fetches (release-4): the node it reaches answers at once with what it holds; a device's envelopes
+/// get a copy there. Tokyo users, one signed up in Tokyo and one from before Tokyo (home hub-1), fetching at Tokyo a
+/// Yo sent through each hub; an empty inbox at each hub; Tokyo cut off from hub-1 meanwhile, nothing lost or twice.
+/// `OY_BIN` = release-3's binary measures before.
+async fn fetching(voters: u64) {
+    let mesh = Mesh::start(voters).await;
+    let urls = &mesh.urls;
+    mesh.wait_roles("roles", 60, |r| {
+        r.iter().filter(|r| *r == "leader").count() == 1 && !r.iter().any(|r| r.is_empty())
+    })
+    .await;
+    let pid = std::process::id() % 10000;
+    let (tok, _) = Phone::register(&urls[1], &format!("ft{pid}")).await;
+    let (legacy, _) = Phone::register(&urls[0], &format!("fl{pid}")).await;
+    let users = [("Tokyo user (signed up in Tokyo)", Arc::new(tok)), ("Tokyo user (home hub-1)", Arc::new(legacy))];
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for (_, phone) in &users {
+        // Its first fetch at Tokyo: from now on its envelopes get a copy there.
+        drain(phone, &urls[1]).await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    eprintln!(
+        "\n== fetching at hub-4 (Tokyo), voters = {voters}; a Yo sent through each hub, then a short fetch (split)"
+    );
+    eprintln!("{:<52} | {}", "first answer / Yo fetched / in the first answer", names());
+    for (who, phone) in &users {
+        for pause in [0u64, 1000] {
+            let mut cells = vec![];
+            for i in 0..NODES.len() {
+                let (mut first, mut total, mut local) = (vec![], vec![], 0);
+                for _ in 0..5 {
+                    let marker = MARKER.fetch_add(1, Ordering::Relaxed);
+                    assert_eq!(send(&urls[i], phone, marker).await.0, 202);
+                    tokio::time::sleep(Duration::from_millis(pause)).await;
+                    // Fetched again (as after the next push) until it is there: the time until it was fetched.
+                    let started = Instant::now();
+                    let mut at_first = None;
+                    loop {
+                        let (first_answer, _, part, rest) = phone.fetch_split(&urls[1]).await.unwrap();
+                        let found = part.iter().any(|(_, m)| *m == marker);
+                        let found_rest = rest.iter().any(|(_, m)| *m == marker);
+                        if at_first.is_none() {
+                            at_first = Some(first_answer);
+                            local += found as u32;
+                        }
+                        let ids: Vec<u64> = part.iter().chain(&rest).map(|(id, _)| *id).collect();
+                        if !ids.is_empty() {
+                            assert_eq!(phone.ack(&urls[1], ids).await, 204);
+                        }
+                        if found || found_rest {
+                            break;
+                        }
+                        assert!(started.elapsed() < Duration::from_secs(10), "{who}: the Yo through {}", NODES[i].0);
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    first.push(at_first.unwrap());
+                    total.push(started.elapsed());
+                }
+                cells.push(format!("{:>4} /{:>4} ms {local}/5", ms(median(first)), ms(median(total))));
+            }
+            eprintln!("{:<52} | {}", format!("{who}, fetched {pause} ms after"), cells.join(" | "));
+        }
+        let mut cells = vec![];
+        for i in 0..NODES.len() {
+            cells.push(format!("{:>9} ms", ms(delivery(&urls[i], &urls[1], phone).await)));
+        }
+        eprintln!("{:<52} | {}", format!("{who}: send to its long poll"), cells.join(" | "));
+    }
+    // An empty inbox at each hub, by a device that fetches there.
+    let mut split = vec![];
+    let mut whole = vec![];
+    for i in 0..NODES.len() {
+        let (phone, _) = Phone::register(&urls[i], &format!("fe{i}x{pid}")).await;
+        drain(&phone, &urls[i]).await;
+        let (mut first, mut total, mut plain) = (vec![], vec![], vec![]);
+        for _ in 0..9 {
+            let (at_first, at_total, _, _) = phone.fetch_split(&urls[i]).await.unwrap();
+            first.push(at_first);
+            total.push(at_total);
+            let (status, took, _) =
+                timed(phone.signed(&urls[i], reqwest::Method::GET, &api::inbox_path(0), vec![])).await;
+            assert_eq!(status, 200);
+            plain.push(took);
+        }
+        split.push(format!("{:>4} /{:>4} ms", ms(median(first)), ms(median(total))));
+        whole.push(format!("{:>9} ms", ms(median(plain))));
+    }
+    eprintln!("{:<52} | {}", "empty inbox, split: first answer / both", split.join(" | "));
+    eprintln!("{:<52} | {}", "empty inbox, one answer (no split)", whole.join(" | "));
+
+    // Tokyo cut off from hub-1 for 20 s; Yos through every hub to the Tokyo users, who fetch at Tokyo throughout.
+    let to: Vec<_> = users.iter().map(|(_, p)| (p.clone(), 1)).collect();
+    let load = Load::start(urls.clone(), vec![0, 1, 2], to);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    cut(Some((0, 1)));
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    cut(None);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let (taken, lost, twice, refused) = load.finish().await;
+    eprintln!("hub-4 cut off from hub-1 20 s, fetching at hub-4: {taken} Yos taken, {lost} lost, {twice} twice, {refused} refused");
+    assert!(taken > 50);
+    assert_eq!((lost, twice), (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn fetch_where_the_device_is_one_voter() {
+    if netem() {
+        fetching(1).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn fetch_where_the_device_is_three_voters() {
+    if netem() {
+        fetching(3).await;
+    }
 }
