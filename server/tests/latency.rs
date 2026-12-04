@@ -1,0 +1,889 @@
+//! Three hubs with the live mesh's round trips between them: hub-1 Falkenstein, hub-4 Tokyo, hub-5 Chicago (fsn–nrt
+//! 245 ms, fsn–ord 100 ms, nrt–ord 150 ms). Each hub runs in a network namespace of its own (10.9.0.1, .4, .5) on a
+//! bridge, each link delayed by `tc netem`, all in a user namespace that `dev/tests/latency-mesh.sh` makes (no root
+//! needed) before it runs these: without it they are skipped. The test client sits on the bridge, next to every hub (no
+//! delay): what a hub adds to a request is what is measured.
+//!
+//! - a Yo sent through a learner or a follower is taken at that hub's own pace, not one round trip to the leader;
+//! - delivered at every hub, measured from the send to the recipient's long poll;
+//! - synced writes (sign-up, prekeys, push token) and the device list, as they cost;
+//! - a learner cut off from the leader: nothing lost, nothing twice;
+//! - three voters: a node killed or cut off, writes go on, nothing lost or twice;
+//! - the switch of a running mesh from one voter to three.
+
+// Nodes are numbered by NODES' order throughout (urls, hubs, ports): a loop over the index reads best.
+#![allow(clippy::needless_range_loop)]
+
+use libsignal_protocol::KeyPair;
+use oyip::net::{api, cert, devices, handle::Handle, request};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// The live nodes: name, zone, the address on the bridge (`10.9.0.N`).
+const NODES: [(&str, &str, u8); 3] = [("hub-1", "fsn", 1), ("hub-4", "nrt", 4), ("hub-5", "ord", 5)];
+
+fn addr(i: usize) -> String {
+    format!("10.9.0.{}", NODES[i].2)
+}
+
+/// Whether the namespace with the bridge is there (`latency-mesh.sh` says so); else the test is skipped.
+fn netem() -> bool {
+    let on = std::env::var_os("OY_NETEM").is_some();
+    if !on {
+        eprintln!("skipped: needs the injected latency, run dev/tests/latency-mesh.sh");
+    }
+    on
+}
+
+/// One direction's delay between two nodes, ms (half the round trip).
+fn one_way(a: usize, b: usize) -> u64 {
+    match (a.min(b), a.max(b)) {
+        (0, 1) => 122,
+        (0, 2) => 50,
+        (1, 2) => 75,
+        _ => 0,
+    }
+}
+
+fn sh(args: &[&str]) {
+    let status = Command::new(args[0]).args(&args[1..]).status().unwrap();
+    assert!(status.success(), "{args:?}");
+}
+
+/// Node `i`'s port on the bridge (its veth's other end): what reaches node `i` leaves the bridge there.
+fn port(i: usize) -> String {
+    format!("h{}", NODES[i].2)
+}
+
+/// Links node `i` (its process `pid`, in a network namespace of its own) to the bridge: a veth, and on the bridge's
+/// end the delays of what comes from each other node (a prio band each, netem in it).
+fn link(i: usize, pid: u32) {
+    let port = port(i);
+    let _ = Command::new("ip").args(["link", "del", &port]).status();
+    sh(&["ip", "link", "add", &port, "type", "veth", "peer", "name", "eth0", "netns", &pid.to_string()]);
+    sh(&["ip", "link", "set", &port, "master", "br0", "up"]);
+    sh(&[
+        "tc", "qdisc", "add", "dev", &port, "root", "handle", "1:", "prio", "bands", "4", "priomap", "0", "0", "0",
+        "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0",
+    ]);
+    let mut band = 1;
+    for other in (0..NODES.len()).filter(|&o| o != i) {
+        band += 1;
+        let (class, handle) = (format!("1:{band}"), format!("{band}0:"));
+        let delay = format!("{}ms", one_way(i, other));
+        sh(&[
+            "tc", "qdisc", "add", "dev", &port, "parent", &class, "handle", &handle, "netem", "delay", &delay, "limit",
+            "100000",
+        ]);
+        sh(&[
+            "tc",
+            "filter",
+            "add",
+            "dev",
+            &port,
+            "parent",
+            "1:",
+            "protocol",
+            "ip",
+            "prio",
+            "2",
+            "u32",
+            "match",
+            "ip",
+            "src",
+            &format!("{}/32", addr(other)),
+            "flowid",
+            &class,
+        ]);
+    }
+}
+
+/// Cuts the links between nodes `a` and `b` (both ways), or mends every cut (`None`).
+fn cut(pair: Option<(usize, usize)>) {
+    match pair {
+        Some((a, b)) => {
+            for (from, to) in [(a, b), (b, a)] {
+                sh(&[
+                    "tc",
+                    "filter",
+                    "add",
+                    "dev",
+                    &port(to),
+                    "parent",
+                    "1:",
+                    "protocol",
+                    "ip",
+                    "prio",
+                    "1",
+                    "u32",
+                    "match",
+                    "ip",
+                    "src",
+                    &format!("{}/32", addr(from)),
+                    "action",
+                    "drop",
+                ]);
+            }
+        }
+        None => {
+            for i in 0..NODES.len() {
+                let _ =
+                    Command::new("tc").args(["filter", "del", "dev", &port(i), "parent", "1:", "prio", "1"]).status();
+            }
+        }
+    }
+}
+
+struct Mesh {
+    root: PathBuf,
+    hubs: Vec<Option<Child>>,
+    urls: Vec<String>,
+    mesh: String,
+}
+
+impl Drop for Mesh {
+    fn drop(&mut self) {
+        cut(None);
+        for hub in self.hubs.iter_mut().flatten() {
+            let _ = hub.kill();
+            let _ = hub.wait();
+        }
+        if std::env::var_os("OY_KEEP").is_none() {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+}
+
+impl Mesh {
+    /// hub-1 founds the mesh with `voters`, hub-4 and hub-5 join through it.
+    async fn start(voters: u64) -> Self {
+        let root = std::env::temp_dir().join(format!("oy-latency-{}-{voters}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let bin = env!("CARGO_BIN_EXE_oy");
+        assert!(Command::new(bin).env_clear().arg("test-keys").arg(root.join("keys")).status().unwrap().success());
+        let mut mesh = Self { root, hubs: vec![], urls: vec![], mesh: format!("latency-{}", std::process::id()) };
+        let pin = mesh.run(None, &["operator-key", "new", mesh.root.join("operator.key").to_str().unwrap()]);
+        for i in 0..NODES.len() {
+            mesh.configure(i, pin.trim(), voters);
+            let join = (i > 0).then(|| mesh.authorize(i));
+            mesh.hubs.push(None);
+            mesh.urls.push(format!("http://{}:8080", addr(i)));
+            mesh.launch(i, join.as_deref());
+            mesh.wait_serving(i).await;
+        }
+        mesh
+    }
+
+    fn configure(&self, i: usize, pin: &str, voters: u64) {
+        let mut config: toml::Table = toml::from_str(include_str!("../murmur.toml")).unwrap();
+        let (name, zone, _) = NODES[i];
+        let node = config["node"].as_table_mut().unwrap();
+        node.insert("id".into(), name.into());
+        node.insert("zone".into(), zone.into());
+        node.insert("listen".into(), format!("{}:7400", addr(i)).into());
+        node.insert("data_dir".into(), format!("../{name}").into());
+        let cluster = config["cluster"].as_table_mut().unwrap();
+        cluster.insert("mesh".into(), self.mesh.clone().into());
+        cluster.insert("operator_keys".into(), toml::Value::Array(vec![pin.into()]));
+        cluster.insert("voters".into(), toml::Value::Integer(voters as i64));
+        let dir = self.root.join(format!("config-{name}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("murmur.toml"), toml::to_string(&config).unwrap()).unwrap();
+        fs::write(dir.join("hub.toml"), format!("listen = \"{}:8080\"\n[mail]\nenabled = true\n", addr(i))).unwrap();
+    }
+
+    /// Changes `voters` in node `i`'s murmur.toml (takes a restart).
+    fn set_voters(&self, i: usize, voters: u64) {
+        let path = self.root.join(format!("config-{}/murmur.toml", NODES[i].0));
+        let mut config: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        config["cluster"].as_table_mut().unwrap().insert("voters".into(), toml::Value::Integer(voters as i64));
+        fs::write(path, toml::to_string(&config).unwrap()).unwrap();
+    }
+
+    /// `oy ARGS` (with node `i`'s config): its stdout.
+    fn run(&self, i: Option<usize>, args: &[&str]) -> String {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_oy"));
+        cmd.env_clear().env("TOKIO_WORKER_THREADS", "1").args(args);
+        if let Some(i) = i {
+            cmd.arg("--config").arg(self.root.join(format!("config-{}", NODES[i].0)));
+        }
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn authorize(&self, i: usize) -> String {
+        let key = self.run(Some(i), &["node-key", "new"]);
+        let member = self.status(0);
+        let via = format!("{}={}", member["addr"].as_str().unwrap(), member["key_id"].as_str().unwrap());
+        let operator = self.root.join("operator.key");
+        let args = [
+            "authorize",
+            "--operator-key",
+            operator.to_str().unwrap(),
+            "--node-pub",
+            key.trim(),
+            "--name",
+            NODES[i].0,
+            "--mesh",
+            &self.mesh,
+            "--via",
+            &via,
+        ];
+        self.run(None, &args).trim().to_owned()
+    }
+
+    fn status(&self, i: usize) -> serde_json::Value {
+        serde_json::from_str(&self.run(Some(i), &["status", "--json"])).unwrap()
+    }
+
+    fn role(&self, i: usize) -> String {
+        self.status(i)["role"].as_str().unwrap_or_default().to_owned()
+    }
+
+    /// Starts node `i` (founding the mesh, joining with `join`, or again on its data dir), in a network namespace of
+    /// its own, linked to the bridge once it is there.
+    fn launch(&mut self, i: usize, join: Option<&str>) {
+        let (name, _, _) = NODES[i];
+        let dir = self.root.join(format!("config-{name}"));
+        let keys = self.root.join("keys");
+        let setup = format!(
+            "while ! ip link show eth0 >/dev/null 2>&1; do sleep 0.02; done; ip addr add {}/24 dev eth0; \
+             ip link set eth0 up; ip link set lo up; exec \"$0\"",
+            addr(i)
+        );
+        let mut cmd = Command::new("unshare");
+        cmd.args(["--net", "sh", "-c", &setup, env!("CARGO_BIN_EXE_oy")]);
+        cmd.env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .current_dir(&self.root)
+            .env("TOKIO_WORKER_THREADS", "2")
+            .env("YO_CONFIG", dir.join("hub.toml"))
+            .env("YO_DB", ":memory:")
+            .env("YO_LIMITS", "unlimited")
+            .env("YO_BLOB_DIR", self.root.join(format!("blobs-{name}")))
+            .env("YO_BLOB_MIN_FREE_MB", "0")
+            .env("YO_HUB_KEY_FILE", keys.join("hub.key"))
+            .env("YO_SERVER_CERT_FILE", keys.join("server.cert"))
+            .env("YO_ZK_PARAMS_FILE", keys.join("zk.params"))
+            .stderr(
+                fs::OpenOptions::new().create(true).append(true).open(self.root.join(format!("{name}.log"))).unwrap(),
+            );
+        if i == 0 && !self.root.join(name).join("synchronized.db").exists() {
+            cmd.env("YO_MURMUR_NEW_MESH", "1");
+        }
+        if let Some(join) = join {
+            cmd.env("YO_MURMUR_JOIN", join);
+        }
+        let child = cmd.spawn().unwrap();
+        // `unshare` makes the namespace and then runs sh in the same process: wait for it to be another one's.
+        let ours = fs::read_link("/proc/self/ns/net").unwrap();
+        while fs::read_link(format!("/proc/{}/ns/net", child.id())).is_ok_and(|ns| ns == ours) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        link(i, child.id());
+        self.hubs[i] = Some(child);
+    }
+
+    async fn wait_serving(&mut self, i: usize) {
+        let url = self.urls[i].clone();
+        let started = Instant::now();
+        loop {
+            let hub = self.hubs[i].as_mut().unwrap();
+            assert!(hub.try_wait().unwrap().is_none(), "{} exited; see its log in {:?}", NODES[i].0, self.root);
+            if reqwest::get(&url).await.is_ok_and(|r| r.status().is_success()) {
+                return;
+            }
+            assert!(started.elapsed() < Duration::from_secs(60), "{} does not serve", NODES[i].0);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    fn kill(&mut self, i: usize) {
+        if let Some(mut hub) = self.hubs[i].take() {
+            let _ = hub.kill();
+            let _ = hub.wait();
+        }
+    }
+
+    /// Stops node `i` as systemd does (SIGTERM, then waits).
+    fn stop(&mut self, i: usize) {
+        if let Some(mut hub) = self.hubs[i].take() {
+            let _ = Command::new("kill").arg(hub.id().to_string()).status();
+            let _ = hub.wait();
+        }
+    }
+
+    async fn restart(&mut self, i: usize) {
+        self.stop(i);
+        self.launch(i, None);
+        self.wait_serving(i).await;
+    }
+
+    /// Waits until the roles are `roles` (by node), up to `secs`.
+    async fn wait_roles(&self, what: &str, secs: u64, ok: impl Fn(&[String]) -> bool) -> Vec<String> {
+        let started = Instant::now();
+        loop {
+            let roles: Vec<String> =
+                (0..NODES.len()).map(|i| if self.hubs[i].is_some() { self.role(i) } else { "down".into() }).collect();
+            if ok(&roles) {
+                return roles;
+            }
+            assert!(started.elapsed() < Duration::from_secs(secs), "{what}: roles {roles:?}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    fn leader(&self) -> Option<usize> {
+        (0..NODES.len()).find(|&i| self.hubs[i].is_some() && self.role(i) == "leader")
+    }
+}
+
+fn public(pair: &KeyPair) -> [u8; 32] {
+    pair.public_key.public_key_bytes().try_into().unwrap()
+}
+
+fn signed_prekey(id: u32) -> api::SignedPrekey {
+    api::SignedPrekey { id, key: vec![(id & 0xff) as u8; 32].into(), signature: vec![0x5a; 64].into() }
+}
+
+/// A registered device: what the tests sign with and send to.
+struct Phone {
+    user: oyip::UserId,
+    device: oyip::DeviceId,
+    hash: [u8; 32],
+    auth: KeyPair,
+    last_time: AtomicU64,
+}
+
+static NEXT_DEVICE: AtomicU64 = AtomicU64::new(1);
+
+/// `request`, answered: its status and the time it took.
+async fn timed(request: reqwest::RequestBuilder) -> (u16, Duration, bytes::Bytes) {
+    let started = Instant::now();
+    // A hub restarting refuses the connection: an answer like "later" (599), sent again by the caller.
+    let Ok(response) = request.send().await else { return (599, started.elapsed(), bytes::Bytes::new()) };
+    let status = response.status().as_u16();
+    let body = response.bytes().await.unwrap_or_default();
+    (status, started.elapsed(), body)
+}
+
+impl Phone {
+    /// Signs up at `url` (a synced write): the phone and the time it took.
+    async fn register(url: &str, name: &str) -> (Self, Duration) {
+        let account = KeyPair::generate(&mut rand::rng());
+        let auth = KeyPair::generate(&mut rand::rng());
+        let device_key = public(&KeyPair::generate(&mut rand::rng()));
+        let mut device_id = [0u8; 16];
+        device_id[..8].copy_from_slice(&NEXT_DEVICE.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+        device_id[8..12].copy_from_slice(&std::process::id().to_be_bytes());
+        let handle = Handle::username(name);
+        let sign = |msg: &[u8]| -> [u8; 64] {
+            (*account.private_key.calculate_signature(msg, &mut rand::rng()).unwrap()).try_into().unwrap()
+        };
+        let certificate = cert::DeviceCertificate {
+            account_key: public(&account),
+            signature: sign(&cert::to_be_signed(&device_key)),
+        };
+        let body = oyip::encode(&api::Register {
+            username: handle.value.clone(),
+            attest: None,
+            device: api::NewDevice {
+                device_id,
+                device_key,
+                auth_key: public(&auth),
+                certificate: certificate.to_bytes().into(),
+                push: api::Push::none(),
+                registration_id: 1,
+                proof: sign(&api::registration_to_be_signed(&handle, &device_id, &device_key, &public(&auth))),
+                prekeys: api::Prekeys {
+                    signed: Some(signed_prekey(1)),
+                    last_resort: Some(signed_prekey(2)),
+                    one_time: vec![],
+                    kyber: vec![],
+                },
+            },
+        });
+        let (status, took, bytes) = loop {
+            let answer = timed(reqwest::Client::new().post(format!("{url}{}", api::REGISTER)).body(body.clone())).await;
+            if !matches!(answer.0, 503 | 599) {
+                break answer;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        assert_eq!(status, 200, "sign-up at {url}: {}", String::from_utf8_lossy(&bytes));
+        let user = oyip::decode::<api::Registered>(&bytes).unwrap().user_id;
+        let hash = devices::hash(&public(&account), &[device_key]);
+        (Self { user, device: device_id, hash, auth, last_time: AtomicU64::new(0) }, took)
+    }
+
+    fn headers(&self, method: &str, path: &str, body: &[u8]) -> [(&'static str, String); 3] {
+        let now = oy_hub::now_ms();
+        let time = now.max(self.last_time.fetch_add(1, Ordering::Relaxed) + 1);
+        self.last_time.fetch_max(time, Ordering::Relaxed);
+        let hash: [u8; 32] = Sha256::digest(body).into();
+        let data = request::to_be_signed_hash(method, path, time, &hash);
+        let signature = self.auth.private_key.calculate_signature(&data, &mut rand::rng()).unwrap();
+        [
+            (request::HEADER_TIME, time.to_string()),
+            (request::HEADER_SIGNATURE, oyip::b64(&signature)),
+            (request::HEADER_DEVICE, oyip::b64(&self.device)),
+        ]
+    }
+
+    fn signed(&self, url: &str, method: reqwest::Method, path: &str, body: Vec<u8>) -> reqwest::RequestBuilder {
+        let mut request = reqwest::Client::new().request(method.clone(), format!("{url}{path}"));
+        for (name, value) in self.headers(method.as_str(), path, &body) {
+            request = request.header(name, value);
+        }
+        request.body(body)
+    }
+
+    /// The device's envelopes at `url`, waiting up to `wait` s: (id, marker).
+    async fn inbox(&self, url: &str, wait: u64) -> Result<Vec<(u64, u64)>, u16> {
+        let (status, _, body) = timed(
+            self.signed(url, reqwest::Method::GET, &api::inbox_path(wait), vec![])
+                .timeout(Duration::from_secs(wait + 20)),
+        )
+        .await;
+        if status != 200 {
+            return Err(status);
+        }
+        let inbox: api::Inbox = oyip::decode(&body).unwrap();
+        Ok(inbox.items.iter().map(|item| (item.id, marker_of(item.envelope.as_slice()))).collect())
+    }
+
+    async fn ack(&self, url: &str, ids: Vec<u64>) -> u16 {
+        let body = oyip::encode(&api::Ack { ids });
+        timed(self.signed(url, reqwest::Method::POST, api::INBOX_ACK, body)).await.0
+    }
+}
+
+/// A sealed envelope that carries `marker`.
+fn envelope(marker: u64) -> Vec<u8> {
+    let mut body = vec![oyip::seal::envelope::SEALED; 1024];
+    body[1..9].copy_from_slice(&marker.to_be_bytes());
+    body
+}
+
+fn marker_of(envelope: &[u8]) -> u64 {
+    u64::from_be_bytes(envelope[1..9].try_into().unwrap())
+}
+
+/// A Yo to `to` through `url` (sealed, a contact's): its status and the time it took.
+async fn send(url: &str, to: &Phone, marker: u64) -> (u16, Duration) {
+    let request = reqwest::Client::new()
+        .post(format!("{url}{}/{}", api::INBOX, oyip::b64(&to.user)))
+        .header(api::HEADER_DEVICES, oyip::b64(&to.hash))
+        .timeout(Duration::from_secs(20))
+        .body(envelope(marker));
+    let started = Instant::now();
+    let status = request.send().await.map_or(599, |r| r.status().as_u16());
+    (status, started.elapsed())
+}
+
+/// The same, signed by `from` (a request, or a sync: Murmur's first copy at `from`'s home before).
+async fn send_signed(url: &str, from: &Phone, to: &Phone, marker: u64) -> (u16, Duration) {
+    let path = format!("{}/{}", api::INBOX, oyip::b64(&to.user));
+    let request = from
+        .signed(url, reqwest::Method::POST, &path, envelope(marker))
+        .header(api::HEADER_DEVICES, oyip::b64(&to.hash))
+        .timeout(Duration::from_secs(20));
+    let started = Instant::now();
+    let status = request.send().await.map_or(599, |r| r.status().as_u16());
+    (status, started.elapsed())
+}
+
+fn median(mut times: Vec<Duration>) -> Duration {
+    times.sort();
+    times[times.len() / 2]
+}
+
+fn ms(d: Duration) -> u128 {
+    d.as_millis()
+}
+
+/// What a quiet read costs at each hub: an empty inbox (`GET /v1/inbox`), median of 9.
+async fn reads(phone: &Phone, urls: &[String]) -> Vec<Duration> {
+    let mut out = vec![];
+    for url in urls {
+        let mut times = vec![];
+        for _ in 0..9 {
+            let (status, took, _) = timed(phone.signed(url, reqwest::Method::GET, &api::inbox_path(0), vec![])).await;
+            assert_eq!(status, 200);
+            times.push(took);
+        }
+        out.push(median(times));
+    }
+    out
+}
+
+/// A Yo through each hub to `to`, 9 times each, after a pause (as a quiet hub sees it): the median at each hub.
+async fn sends(urls: &[String], from: &Phone, to: &Phone, signed: bool) -> Vec<Duration> {
+    let mut out = vec![];
+    for url in urls {
+        let mut times = vec![];
+        for n in 0..9u64 {
+            // Spread out: the first Yo after a quiet spell counts as much as one in a burst.
+            tokio::time::sleep(Duration::from_millis(if n % 3 == 0 { 3500 } else { 150 })).await;
+            let marker = MARKER.fetch_add(1, Ordering::Relaxed);
+            let (status, took) =
+                if signed { send_signed(url, from, to, marker).await } else { send(url, to, marker).await };
+            assert_eq!(status, 202, "send through {url}");
+            times.push(took);
+        }
+        out.push(median(times));
+    }
+    // Leave the recipient's inbox empty for the next measurement.
+    drain(to, &urls[0]).await;
+    out
+}
+
+static MARKER: AtomicU64 = AtomicU64::new(1 << 40);
+
+async fn drain(phone: &Phone, url: &str) {
+    loop {
+        let items = phone.inbox(url, 0).await.unwrap();
+        if items.is_empty() {
+            return;
+        }
+        assert_eq!(phone.ack(url, items.iter().map(|(id, _)| *id).collect()).await, 204);
+    }
+}
+
+/// From a send through `send_url` until the recipient's long poll at `poll_url` has it, median of 5.
+async fn delivery(send_url: &str, poll_url: &str, to: &Arc<Phone>) -> Duration {
+    let mut times = vec![];
+    for _ in 0..5 {
+        drain(to, poll_url).await;
+        let poll = tokio::spawn({
+            let (to, url) = (to.clone(), poll_url.to_owned());
+            async move { to.inbox(&url, 10).await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let marker = MARKER.fetch_add(1, Ordering::Relaxed);
+        let started = Instant::now();
+        assert_eq!(send(send_url, to, marker).await.0, 202);
+        let items = poll.await.unwrap().unwrap();
+        let mut took = started.elapsed();
+        if !items.iter().any(|(_, m)| *m == marker) {
+            // The poll answered before this one arrived (an older one): ask again.
+            loop {
+                let items = to.inbox(poll_url, 10).await.unwrap();
+                if items.iter().any(|(_, m)| *m == marker) {
+                    took = started.elapsed();
+                    break;
+                }
+            }
+        }
+        times.push(took);
+        drain(to, poll_url).await;
+    }
+    median(times)
+}
+
+fn names() -> String {
+    NODES.iter().map(|(n, z, _)| format!("{n} {z:>3}")).collect::<Vec<_>>().join(" | ")
+}
+
+fn row(times: &[Duration]) -> String {
+    times.iter().map(|t| format!("{:>9} ms", ms(*t))).collect::<Vec<_>>().join(" | ")
+}
+
+/// The table of one mesh: reads, sends (sealed and signed, recipient homed at hub-1 and next to the sender), deliveries.
+async fn measure(mesh: &Mesh, label: &str) -> BTreeMap<&'static str, Vec<Duration>> {
+    let urls = &mesh.urls;
+    // Homed at hub-1 (a legacy account) and at Tokyo.
+    let (eu, _) = Phone::register(&urls[0], &format!("eu{}", std::process::id() % 10000)).await;
+    let (tok, _) = Phone::register(&urls[1], &format!("tok{}", std::process::id() % 10000)).await;
+    let (eu, tok) = (Arc::new(eu), Arc::new(tok));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let mut table = BTreeMap::new();
+    table.insert("read (empty inbox)", reads(&tok, urls).await);
+    table.insert("Yo to an EU-homed user", sends(urls, &tok, &eu, false).await);
+    table.insert("Yo to a Tokyo-homed user", sends(urls, &eu, &tok, false).await);
+    table.insert("signed Yo, EU-homed sender", sends(urls, &eu, &tok, true).await);
+    let mut deliveries = vec![];
+    for i in 0..NODES.len() {
+        deliveries.push(delivery(&urls[i], &urls[i], &tok).await);
+    }
+    table.insert("Yo sent and polled at the same hub", deliveries);
+    let mut deliveries = vec![];
+    for i in 0..NODES.len() {
+        deliveries.push(delivery(&urls[i], &urls[i], &eu).await);
+    }
+    table.insert("the same, EU-homed recipient", deliveries);
+    eprintln!("\n== {label}\n{:<40} | {}", "", names());
+    for (what, times) in &table {
+        eprintln!("{what:<40} | {}", row(times));
+    }
+    table
+}
+
+/// The synced writes and the device list, at each hub.
+async fn writes(mesh: &Mesh, label: &str) {
+    let urls = &mesh.urls;
+    let mut signups = vec![];
+    let mut prekeys = vec![];
+    let mut push = vec![];
+    let mut devices = vec![];
+    for (i, url) in urls.iter().enumerate() {
+        let (phone, took) = Phone::register(url, &format!("w{i}x{}", std::process::id() % 10000)).await;
+        signups.push(took);
+        let body = oyip::encode(&api::Prekeys {
+            signed: Some(signed_prekey(3)),
+            last_resort: None,
+            one_time: vec![api::Prekey { id: 50, key: vec![1; 32].into() }],
+            kyber: vec![],
+        });
+        let (status, took, _) = timed(phone.signed(url, reqwest::Method::PUT, api::PREKEYS, body)).await;
+        assert_eq!(status, 204);
+        prekeys.push(took);
+        let body = oyip::encode(&api::Push { platform: api::PUSH_NONE, token: vec![].into() });
+        let (status, took, _) = timed(phone.signed(url, reqwest::Method::PUT, api::PUSH, body)).await;
+        assert_eq!(status, 204);
+        push.push(took);
+        let (status, took, _) = timed(phone.signed(url, reqwest::Method::GET, api::DEVICES, vec![])).await;
+        assert_eq!(status, 200);
+        devices.push(took);
+    }
+    eprintln!("\n== {label}\n{:<40} | {}", "", names());
+    eprintln!("{:<40} | {}", "sign-up (synced)", row(&signups));
+    eprintln!("{:<40} | {}", "prekeys upload (synced)", row(&prekeys));
+    eprintln!("{:<40} | {}", "push token (synced)", row(&push));
+    eprintln!("{:<40} | {}", "device list (read barrier)", row(&devices));
+}
+
+/// Yos through `through` while `during` runs, each sent until a hub takes it (as the app does: "later" is sent
+/// again); every one taken must arrive exactly once. Recipients poll and ACK at their own hubs.
+struct Load {
+    sent: Arc<std::sync::Mutex<BTreeMap<u64, u32>>>,
+    received: Arc<std::sync::Mutex<BTreeMap<u64, std::collections::BTreeSet<u64>>>>,
+    refused: Arc<AtomicU64>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Load {
+    /// Senders through each of `through` (node indexes, by the URL of the moment in `urls`) to `to`, `to` polling.
+    fn start(urls: Vec<String>, through: Vec<usize>, to: Vec<(Arc<Phone>, usize)>) -> Self {
+        let load = Load {
+            sent: Arc::default(),
+            received: Arc::default(),
+            refused: Arc::default(),
+            stop: Arc::default(),
+            tasks: vec![],
+        };
+        let mut tasks = vec![];
+        for (recipient, home) in &to {
+            let (phone, url) = (recipient.clone(), urls[*home].clone());
+            let (received, stop) = (load.received.clone(), load.stop.clone());
+            tasks.push(tokio::spawn(async move {
+                let mut quiet = 0;
+                while quiet < 3 {
+                    match phone.inbox(&url, 2).await {
+                        Ok(items) if !items.is_empty() => {
+                            quiet = 0;
+                            // By envelope id: one fetched again (its ACK not through yet) is not a second copy.
+                            {
+                                let mut got = received.lock().unwrap();
+                                for (id, marker) in &items {
+                                    got.entry(*marker).or_default().insert(*id);
+                                }
+                            }
+                            let ids: Vec<u64> = items.iter().map(|(id, _)| *id).collect();
+                            while phone.ack(&url, ids.clone()).await != 204 {
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                            }
+                        }
+                        Ok(_) if stop.load(Ordering::Relaxed) => quiet += 1,
+                        Ok(_) => {}
+                        Err(_) => tokio::time::sleep(Duration::from_millis(300)).await,
+                    }
+                }
+            }));
+        }
+        for &i in &through {
+            for (recipient, _) in &to {
+                let (url, to) = (urls[i].clone(), recipient.clone());
+                let (sent, refused, stop) = (load.sent.clone(), load.refused.clone(), load.stop.clone());
+                tasks.push(tokio::spawn(async move {
+                    while !stop.load(Ordering::Relaxed) {
+                        let marker = MARKER.fetch_add(1, Ordering::Relaxed);
+                        loop {
+                            let (status, _) = send(&url, &to, marker).await;
+                            if status == 202 {
+                                *sent.lock().unwrap().entry(marker).or_default() += 1;
+                                break;
+                            }
+                            refused.fetch_add(1, Ordering::Relaxed);
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }));
+            }
+        }
+        Load { tasks, ..load }
+    }
+
+    /// Stops sending, waits until the recipients are quiet: (taken, lost, twice, refused attempts).
+    async fn finish(self) -> (usize, usize, usize, u64) {
+        self.stop.store(true, Ordering::Relaxed);
+        for task in self.tasks {
+            tokio::time::timeout(Duration::from_secs(120), task).await.expect("load did not end").unwrap();
+        }
+        let (sent, received) = (self.sent.lock().unwrap(), self.received.lock().unwrap());
+        let lost = sent.keys().filter(|m| !received.contains_key(m)).count();
+        let twice = received.values().filter(|ids| ids.len() > 1).count() + sent.values().filter(|n| **n > 1).count();
+        (sent.len(), lost, twice, self.refused.load(Ordering::Relaxed))
+    }
+}
+
+/// Today's mesh (voters = 1: hub-1 leads, Tokyo and Chicago learn): the send path's cost at each hub, and a learner
+/// cut off from the leader under load.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn one_voter_two_learners() {
+    if !netem() {
+        return;
+    }
+    let mesh = Mesh::start(1).await;
+    mesh.wait_roles("hub-1 leads", 30, |r| r[0] == "leader" && r[1] == "learner" && r[2] == "learner").await;
+    let table = measure(&mesh, "voters = 1 (hub-1 leader, hub-4 and hub-5 learners)").await;
+    writes(&mesh, "voters = 1: synced writes").await;
+    let (read, sent) = (&table["read (empty inbox)"], &table["Yo to a Tokyo-homed user"]);
+    // A Yo through Tokyo costs about what a read there costs: no round trip to Falkenstein (245 ms).
+    assert!(sent[1] < read[1] + Duration::from_millis(100), "a Yo through hub-4 took {sent:?}, reads {read:?}");
+    for what in ["Yo to an EU-homed user", "signed Yo, EU-homed sender"] {
+        let sent = &table[what];
+        assert!(sent[1] < read[1] + Duration::from_millis(100), "{what} through hub-4: {sent:?}, reads {read:?}");
+    }
+
+    // Tokyo cut off from Falkenstein for 20 s under load through Tokyo, recipients at hub-1 and hub-4.
+    let (a, _) = Phone::register(&mesh.urls[0], &format!("pa{}", std::process::id() % 10000)).await;
+    let (b, _) = Phone::register(&mesh.urls[1], &format!("pb{}", std::process::id() % 10000)).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let load = Load::start(mesh.urls.clone(), vec![1], vec![(Arc::new(a), 0), (Arc::new(b), 1)]);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    cut(Some((0, 1)));
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    cut(None);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let (taken, lost, twice, refused) = load.finish().await;
+    eprintln!("\nhub-4 cut off from hub-1 20 s: {taken} Yos taken, {lost} lost, {twice} twice, {refused} refused");
+    assert!(taken > 50);
+    assert_eq!((lost, twice), (0, 0));
+}
+
+/// The mesh the owner switches to (voters = 3: Falkenstein, Tokyo and Chicago vote): the costs at each hub; a node
+/// killed or cut off in turn under load: writes go on, nothing lost or twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn three_voters() {
+    if !netem() {
+        return;
+    }
+    let mut mesh = Mesh::start(3).await;
+    let roles = mesh.wait_roles("three voters", 60, |r| r.iter().filter(|r| *r == "follower").count() == 2).await;
+    eprintln!("roles {roles:?}");
+    let table = measure(&mesh, "voters = 3").await;
+    writes(&mesh, "voters = 3: synced writes").await;
+    let (read, sent) = (&table["read (empty inbox)"], &table["Yo to a Tokyo-homed user"]);
+    for i in 0..NODES.len() {
+        assert!(sent[i] < read[i] + Duration::from_millis(100), "Yo through {}: {sent:?}, reads {read:?}", NODES[i].0);
+    }
+
+    // Each node in turn: killed (then back), and cut off from both others (then mended), under load through all.
+    let mut phones = vec![];
+    for i in 0..NODES.len() {
+        let (phone, _) = Phone::register(&mesh.urls[i], &format!("v{i}x{}", std::process::id() % 10000)).await;
+        phones.push((Arc::new(phone), i));
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for victim in 0..NODES.len() {
+        for kill in [true, false] {
+            let others: Vec<usize> = (0..NODES.len()).filter(|&i| i != victim).collect();
+            // Recipients and senders on the hubs that stay.
+            let to: Vec<_> = phones.iter().filter(|(_, home)| *home != victim).cloned().collect();
+            let to: Vec<_> = to.into_iter().map(|(p, _)| (p, others[0])).collect();
+            let load = Load::start(mesh.urls.clone(), others.clone(), to);
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let leader_before = mesh.leader();
+            let started = Instant::now();
+            if kill {
+                mesh.kill(victim);
+            } else {
+                for &o in &others {
+                    cut(Some((victim, o)));
+                }
+            }
+            // A synced write (a sign-up) through a hub that stays, while the victim is gone.
+            let (_, signup) =
+                Phone::register(&mesh.urls[others[1]], &format!("s{victim}{kill}x{}", std::process::id() % 1000)).await;
+            let roles =
+                mesh.wait_roles("a leader among the others", 30, |r| others.iter().any(|&o| r[o] == "leader")).await;
+            let elected = started.elapsed();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            if kill {
+                mesh.launch(victim, None);
+                mesh.wait_serving(victim).await;
+            } else {
+                cut(None);
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let (taken, lost, twice, refused) = load.finish().await;
+            eprintln!(
+                "{} {} (leader before: {:?}): roles {roles:?} after {} ms, sign-up meanwhile {} ms; {taken} Yos taken, \
+                 {lost} lost, {twice} twice, {refused} refused",
+                NODES[victim].0,
+                if kill { "killed" } else { "cut off" },
+                leader_before.map(|l| NODES[l].0),
+                ms(elected),
+                ms(signup),
+            );
+            assert_eq!((lost, twice), (0, 0));
+            mesh.wait_roles("three voters again", 60, |r| r.iter().filter(|r| *r == "follower").count() == 2).await;
+        }
+    }
+}
+
+/// The switch of a running mesh from voters = 1 to voters = 3, under load: `voters = 3` in every node's murmur.toml,
+/// the learners restarted first, the leader last; the learners become voters, nothing lost or twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn switch_from_one_voter_to_three() {
+    if !netem() {
+        return;
+    }
+    let mut mesh = Mesh::start(1).await;
+    mesh.wait_roles("hub-1 leads", 30, |r| r[0] == "leader" && r[1] == "learner" && r[2] == "learner").await;
+    let mut phones = vec![];
+    for i in 0..NODES.len() {
+        let (phone, _) = Phone::register(&mesh.urls[i], &format!("sw{i}x{}", std::process::id() % 10000)).await;
+        phones.push((Arc::new(phone), i));
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let load = Load::start(mesh.urls.clone(), vec![0, 1, 2], phones.clone());
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    for i in 0..NODES.len() {
+        mesh.set_voters(i, 3);
+    }
+    let started = Instant::now();
+    for i in [1, 2] {
+        mesh.restart(i).await;
+        eprintln!("{} restarted (voters = 3): roles {:?}", NODES[i].0, mesh.wait_roles("", 30, |_| true).await);
+    }
+    mesh.restart(0).await;
+    let roles = mesh.wait_roles("three voters", 60, |r| r.iter().filter(|r| *r == "follower").count() == 2).await;
+    eprintln!("hub-1 restarted (voters = 3): roles {roles:?} {} ms after the first restart", ms(started.elapsed()));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let (taken, lost, twice, refused) = load.finish().await;
+    eprintln!("switch under load: {taken} Yos taken, {lost} lost, {twice} twice, {refused} refused");
+    assert_eq!((lost, twice), (0, 0));
+    measure(&mesh, "after the switch (voters = 3)").await;
+}
