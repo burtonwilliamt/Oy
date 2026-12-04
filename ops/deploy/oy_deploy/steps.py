@@ -552,6 +552,10 @@ ADMIN_SECRETS = "/etc/yo/admin.env"
 STATUS_DIR = "/run/oy-admin-status"
 
 
+# The dev hub beside the admin's node (the legacy yo-hub-dev, Oy since 3 Dec: oy-dev, inplace.sh).
+DEV_SERVICE, DEV_ETC, DEV_DATA, DEV_LISTEN = "oy-dev", "/etc/oy-dev", "/var/lib/oy-dev", "127.0.0.1:8090"
+
+
 def admin_env(n: Node, others: list[Node] = ()) -> str:
     """The admin's settings for an Oy node (no secrets): read after ADMIN_SECRETS, so these win. `others`: the
     members whose oy-node-stats the Mesh card fetches over the mesh's network."""
@@ -562,8 +566,11 @@ NODE_STATS_PEERS="{peers}"
 YO_HUB_DB={n.data}/murmur
 YO_HUB_ENV_FILE={n.etc}/{ENV_FILE}
 YO_HUB_UNIT={n.service}.service
-# The dev hub beside it stays a legacy Yo hub (its database: YO_HUB_DEV_DB in {ADMIN_SECRETS}, as before).
-YO_HUB_DEV_UNIT=yo-hub-dev.service
+# The dev hub beside it: Oy's dev node in place of the legacy dev hub (inplace.sh), if there is one on this server.
+YO_HUB_DEV_UNIT={DEV_SERVICE}.service
+YO_HUB_DEV_URL=http://{DEV_LISTEN}
+YO_HUB_DEV_DB={DEV_DATA}/murmur
+YO_HUB_DEV_ENV_FILE={DEV_ETC}/{ENV_FILE}
 YO_HUB_VERSION_FILE={STATUS_DIR}/version
 MESH_STATUS_FILE={STATUS_DIR}/status.json
 MESH_HISTORY_FILE={STATUS_DIR}/history.json
@@ -572,14 +579,14 @@ MESH_HISTORY_FILE={STATUS_DIR}/history.json
 
 def admin_dropins(n: Node) -> dict[str, str]:
     """Drop-ins over the admin's units as they are in the repo: the page reads admin-oy.env; the collector reads the
-    Murmur files as the hub's user (a -shm it may create stays the hub's), with read access to the legacy dev hub's
-    database and the update checks' files as before."""
+    Murmur files as the hub's user (a -shm it may create stays the hub's), the dev node's too where there is one,
+    with read access to the update checks' files as before."""
     env = f"[Service]\nEnvironmentFile={n.etc}/admin-oy.env\n"
     return {
         "yo-admin.service": env,
         "yo-admin-users.service": env + f"""User={n.run_as or "root"}
 AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE
-ReadWritePaths={n.data}/murmur
+ReadWritePaths={n.data}/murmur -{DEV_DATA}/murmur
 """,
     }
 
@@ -609,13 +616,13 @@ WantedBy=multi-user.target
 """
 
 
-def admin_plan(n: Node, others: list[Node] = ()) -> list[Step]:
+def admin_plan(n: Node, others: list[Node] = (), ingress_unit: str = "") -> list[Step]:
     """The admin page on `n`, reading its Oy (Murmur data dir, `oy status`, the oy unit): the page's files into
     /opt/yo/admin (the previous kept as admin.old), its units as in the repo with oy-deploy's drop-ins, the status
     writer, and the Mesh card's node stats from `n` and `others` (oy-node-stats: on `n`, then on each of `others`, after the page's files).
     Needs the operator's /etc/yo/admin.env on the node (refused without)."""
     nodes = [n, *others]
-    stats = node_stats_plan(n, n, nodes) + [st for m in others for st in node_stats_plan(m, n, nodes)]
+    stats = node_stats_plan(n, n, nodes, ingress_unit) + [st for m in others for st in node_stats_plan(m, n, nodes, ingress_unit)]
     return admin_files_plan(n, others) + stats
 
 
@@ -685,7 +692,12 @@ def mesh_host(n: Node) -> str:
     return n.mesh.rsplit(":", 1)[0]
 
 
-def node_stats_unit(n: Node, nodes: list[Node]) -> str:
+def node_units(n: Node, ingress_unit: str = "") -> str:
+    """The services the admin's Status lists for `n`: its oy, and its tunnel connector on an ingress node."""
+    return f"{n.service}.service" + (f" {ingress_unit}.service" if n.ingress and ingress_unit else "")
+
+
+def node_stats_unit(n: Node, nodes: list[Node], ingress_unit: str = "") -> str:
     peers = " ".join(f"{m.id}={m.mesh}" for m in nodes if m.mesh)
     return f"""[Unit]
 Description=Oy node stats for the admin's Mesh card: local counts, probes to Cloudflare and the mesh (oy-deploy admin)
@@ -696,7 +708,7 @@ Wants=network-online.target
 User={n.run_as or "root"}
 ExecStart=/usr/bin/python3 -I {NODE_STATS_BIN} {NODE_STATS_DIR}
 Environment=OY_BIN={n.bin} OY_HUB_CONFIG={n.etc}/hub.toml OY_DATA={n.data}/murmur
-Environment="OY_NODE_PEERS={peers}"
+Environment="OY_NODE_PEERS={peers}" "OY_NODE_UNITS={node_units(n, ingress_unit)}"
 RuntimeDirectory={NODE_STATS_DIR.rsplit('/', 1)[1]}
 RuntimeDirectoryMode=0755
 StateDirectory=oy-node-stats
@@ -731,13 +743,13 @@ WantedBy=sockets.target
 """
 
 
-def node_stats_plan(n: Node, admin: Node, nodes: list[Node]) -> list[Step]:
+def node_stats_plan(n: Node, admin: Node, nodes: list[Node], ingress_unit: str = "") -> list[Step]:
     """oy-node-stats on `n`: the script, its unit and (not on the admin's own node, which reads the file) the socket
     the admin fetches from. Read only on the hub's data; restarts nothing but itself."""
     out = [Step("node stats", "oy_node_stats.py", n, f"install -D -m 0644 /dev/stdin {NODE_STATS_BIN}\n",
                 stdin=("file", str(NODE_STATS_SRC))),
            Step("node stats", "unit oy-node-stats.service", n, put("/etc/systemd/system/oy-node-stats.service", "0644", "root"),
-                stdin=("text", node_stats_unit(n, nodes)))]
+                stdin=("text", node_stats_unit(n, nodes, ingress_unit)))]
     if n is not admin:
         out.append(Step("node stats", f"socket {mesh_host(n)}:{NODE_STATS_PORT} for {admin.id}", n,
                         put("/etc/systemd/system/oy-node-stats.socket", "0644", "root"), stdin=("text", node_stats_socket(n, admin))))

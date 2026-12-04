@@ -568,6 +568,8 @@ class FakeServer:
         def one(id, zone, role, reports, edge, mesh, colo):
             return {"id": id, "zone": zone, "role": role, "lag": 0, "leader_heard_ms": None if role == "leader" else r.randrange(900),
                     "at_ms": now - 20_000, "hour": hour, "errors": {}, "counts": counts(reports),
+                    "units": {u: {"state": "active", "sub": "running", "since": now // 1000 - 9 * 3600, "restarts": 0}
+                              for u in ["oy.service"] + ([] if role == "leader" else ["cloudflared-oy.service"])},
                     "probe": {"step": 10, "start_min": start, "edge": series(edge, edge / 4), "cold": series(edge * 3, edge),
                               "mesh": {k: series(v, 4, 0.01) for k, v in mesh.items()},
                               "last": {"warm": edge, "cold": edge * 3, "colo": colo, "mesh": mesh}}}

@@ -5,7 +5,8 @@ Unit: oy-node-stats.service (oy-deploy admin installs it on every node of the co
 Each minute, as the hub's user:
 - its counts from its own local.db (read only), the last 24 hours per UTC hour: the round trips the apps report
   (rtt-<continent>-<bucket>, spec 4.1), requests served, server errors (5xx) and app error reports;
-- its role, lag and when it last heard its leader (`oy status --json`);
+- its role, lag and when it last heard its leader (`oy status --json`), and its services' states (OY_NODE_UNITS:
+  oy, and a learner's tunnel connector);
 - two probes: a request to the hub's public name through Cloudflare from here (OY_PROBE_URL, what a user near this
   node waits: Cloudflare hands it to a connector near its data centre; "warm" on a kept connection, "cold" with TCP
   and TLS; one request a minute, counted in "http" like any) and a TCP connect to each other member's mesh address
@@ -80,6 +81,26 @@ def status() -> dict:
 
 
 _edge = {"conn": None}
+
+
+def units(names: str) -> dict:
+    """OY_NODE_UNITS "oy.service cloudflared-oy.service" -> {unit: {state, sub, since, restarts}} (systemctl show,
+    no privileges needed): the admin's Status lists the mesh's services from these."""
+    out = {}
+    for name in names.split():
+        try:
+            text = subprocess.run(["systemctl", "show", name, "--timestamp=unix", "-p",
+                                   "ActiveState,SubState,ActiveEnterTimestamp,NRestarts,LoadState"],
+                                  capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError) as e:
+            out[name] = {"state": None, "error": str(e)[:120]}
+            continue
+        d = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+        since = d.get("ActiveEnterTimestamp", "")
+        out[name] = {"state": d.get("ActiveState") if d.get("LoadState") != "not-found" else "not-found",
+                     "sub": d.get("SubState"), "since": int(since[1:]) if since.startswith("@") else None,
+                     "restarts": int(d["NRestarts"]) if d.get("NRestarts", "").isdigit() else None}
+    return out
 
 
 def probe_edge(url: str = PROBE_URL) -> dict:
@@ -190,6 +211,7 @@ def round_once(out_dir: str, history: History, members: dict) -> dict:
         out["counts"] = counts(now)
     except sqlite3.Error as e:
         out["errors"]["counts"] = str(e)[:200]
+    out["units"] = units(os.environ.get("OY_NODE_UNITS", ""))
     edge = probe_edge()
     mesh = {name: probe_tcp(host, port) for name, (host, port) in members.items() if name != out.get("id")}
     history.add(minute, {"edge": edge.get("warm"), "cold": edge.get("cold"), "mesh": mesh})

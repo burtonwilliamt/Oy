@@ -205,7 +205,7 @@ def cmd_admin(s: config.Settings, a) -> int:
     runner = run.Runner(dry_run=a.dry_run, timeout=a.timeout)
     for n in (s.node(x) for x in a.nodes):
         others = [m for m in s.nodes if m is not n and m.mesh and not m.planned and "<" not in m.ssh]
-        runner.run(steps.admin_plan(n, others))
+        runner.run(steps.admin_plan(n, others, s.ingress.unit if s.ingress else ""))
     return 0
 
 

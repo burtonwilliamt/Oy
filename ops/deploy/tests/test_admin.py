@@ -57,8 +57,20 @@ role = "learner"
     assert "User=yo\n" in unit and "OY_DATA=/var/lib/yo/murmur" in unit
     assert 'OY_NODE_PEERS=hub-1=100.76.56.87:7400 hub-4=100.70.185.21:7400' in unit
     assert 'NODE_STATS_PEERS="hub-4=100.70.185.21:8081"' in steps.admin_env(hub1, [hub4])
+    # The services the Status lists: oy, and the connector on an ingress node.
+    assert "OY_NODE_UNITS=oy.service\"" in steps.node_stats_unit(hub4, [hub1, hub4], "cloudflared-oy")
+    hub4.ingress = True
+    assert "OY_NODE_UNITS=oy.service cloudflared-oy.service\"" in steps.node_stats_unit(hub4, [hub1, hub4], "cloudflared-oy")
     # Nothing of Oy itself is restarted on the learner: only oy-node-stats.
     assert not any("restart" in st.script or "oy.service " in st.script for st in on4)
+
+
+def test_the_dev_hub_is_oys_dev_node_not_the_legacy_one():
+    env = steps.admin_env(node())
+    assert "YO_HUB_DEV_UNIT=oy-dev.service\n" in env and "yo-hub-dev" not in env
+    assert "YO_HUB_DEV_URL=http://127.0.0.1:8090\n" in env
+    assert "YO_HUB_DEV_DB=/var/lib/oy-dev/murmur\n" in env and "YO_HUB_DEV_ENV_FILE=/etc/oy-dev/oy.env\n" in env
+    assert "ReadWritePaths=/var/lib/oy/murmur -/var/lib/oy-dev/murmur\n" in steps.admin_dropins(node())["yo-admin-users.service"]
 
 
 def test_every_file_it_sends_is_in_the_repo():
@@ -78,7 +90,7 @@ def test_the_admin_reads_this_nodes_oy_and_keeps_the_secrets_where_they_are():
     dropins = steps.admin_dropins(n)
     # The collector reads Murmur's files as the hub's user: a -shm it creates stays the hub's.
     assert "User=yo\n" in dropins["yo-admin-users.service"]
-    assert "ReadWritePaths=/var/lib/oy/murmur\n" in dropins["yo-admin-users.service"]
+    assert "ReadWritePaths=/var/lib/oy/murmur -/var/lib/oy-dev/murmur\n" in dropins["yo-admin-users.service"]
     assert "EnvironmentFile=/etc/oy/admin-oy.env\n" in dropins["yo-admin.service"]
     unit = steps.admin_status_unit(n)
     assert "User=yo\n" in unit and "OY_BIN=/opt/yo/oy OY_HUB_CONFIG=/etc/oy/hub.toml" in unit

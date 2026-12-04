@@ -36,6 +36,16 @@ class CountsTests(unittest.TestCase):
         self.assertEqual((c["rtt-as-3"][0], c["rtt-as-3"][23], sum(c["rtt-as-3"])), (1, 2, 3))
         self.assertEqual(c["http"][23], 100)
 
+    def test_units_states_and_a_unit_that_is_not_there(self):
+        shows = {"oy.service": "LoadState=loaded\nActiveState=active\nSubState=running\nActiveEnterTimestamp=@1700000000\nNRestarts=2\n",
+                 "gone.service": "LoadState=not-found\nActiveState=inactive\nSubState=dead\nActiveEnterTimestamp=\nNRestarts=0\n"}
+        run = lambda args, **kw: type("R", (), {"stdout": shows[args[2]]})  # noqa: E731
+        with patch.object(ns.subprocess, "run", run):
+            u = ns.units("oy.service gone.service")
+        self.assertEqual(u["oy.service"], {"state": "active", "sub": "running", "since": 1700000000, "restarts": 2})
+        self.assertEqual(u["gone.service"]["state"], "not-found")
+        self.assertEqual(ns.units(""), {})
+
     def test_peers_from_the_environment(self):
         self.assertEqual(ns.peers("hub-1=100.76.56.87:7400 bad hub-4=100.70.185.21:7400"),
                          {"hub-1": ("100.76.56.87", 7400), "hub-4": ("100.70.185.21", 7400)})
@@ -94,6 +104,24 @@ class AdminFetchTests(unittest.TestCase):
         nodes = self.admin._nodes(2)
         self.assertEqual([(n["name"], n.get("role")) for n in nodes], [("hub-1", "leader"), ("hub-9", None)])
         self.assertIn("unreachable", nodes[1])
+
+    def test_the_mesh_lines_get_every_nodes_own_round_trips_learner_to_learner_too(self):
+        now = 10_000_000
+        status = {"node": "fsn1", "id": "hub-1", "at_ms": now, "peers": {
+            "nrt": {"online": True, "rtt_ms": None, "id": "hub-4"}, "ord": {"online": True, "rtt_ms": None, "id": "hub-5"}}}
+        probe = lambda mesh: {"last": {"mesh": mesh}}  # noqa: E731
+        nodes = [{"id": "hub-1", "at_ms": now, "probe": probe({"hub-4": 252.0, "hub-5": 109.0})},
+                 {"id": "hub-4", "at_ms": now, "probe": probe({"hub-1": 251.0, "hub-5": 145.0})},
+                 {"id": "hub-5", "at_ms": now - 600_000, "probe": probe({"hub-1": 108.0, "hub-4": None})}]  # stale
+        m = self.admin.mesh_with_probes(status, nodes, now)
+        self.assertEqual((m["peers"]["nrt"]["rtt_ms"], m["peers"]["ord"]["rtt_ms"]), (252.0, 109.0))
+        self.assertEqual(m["peers"]["nrt"]["view"]["ord"], {"online": True, "rtt_ms": 145.0, "last_ok_ms": now, "error": None})
+        self.assertEqual(m["peers"]["nrt"]["view"]["fsn1"]["rtt_ms"], 251.0)
+        self.assertNotIn("view", m["peers"]["ord"])
+        nodes[2]["at_ms"] = now
+        self.assertFalse(self.admin.mesh_with_probes(status, nodes, now)["peers"]["ord"]["view"]["nrt"]["online"])
+        self.assertIs(self.admin.mesh_with_probes(status, [], now), status)
+        self.assertIsNone(self.admin.mesh_with_probes(None, nodes, now))
 
     def test_nothing_without_node_stats_anywhere(self):
         os.environ["NODE_STATS_PEERS"] = ""

@@ -679,6 +679,35 @@ def nodes() -> list[dict]:
     return _nodes(int(time.time() // 30))
 
 
+def mesh_with_probes(status: dict | None, nodes: list[dict], now_ms: int) -> dict | None:
+    """The mesh status (oy_status.py: who is reachable from here, no round trips) with the round trips each node
+    measured itself (oy-node-stats' TCP connect to each member's mesh port, once a minute): this node's own on its
+    peers' lines, and each peer's as its view of the others, so the card draws every line, learner to learner too.
+    A probe older than 3 minutes is left out; a member a fresh probe did not reach is down on that line."""
+    if not status or not nodes:
+        return status
+    label = {status.get("id"): status.get("node")}
+    for name, p in (status.get("peers") or {}).items():
+        label[p.get("id")] = name
+    fresh = {n.get("id"): n for n in nodes if not n.get("unreachable") and now_ms - (n.get("at_ms") or 0) < 180_000}
+
+    def view(n):
+        at = n.get("at_ms")
+        return {label.get(i, i): {"online": ms is not None, "rtt_ms": ms, "last_ok_ms": at if ms is not None else None,
+                                  "error": None if ms is not None else "no TCP connect to its mesh port"}
+                for i, ms in ((n.get("probe") or {}).get("last") or {}).get("mesh", {}).items()}
+    own = view(fresh[status.get("id")]) if status.get("id") in fresh else {}
+    peers = {}
+    for name, p in (status.get("peers") or {}).items():
+        p = dict(p)
+        if name in own and own[name]["rtt_ms"] is not None:
+            p["rtt_ms"] = own[name]["rtt_ms"]
+        if p.get("id") in fresh:
+            p["view"] = view(fresh[p["id"]])
+        peers[name] = p
+    return {**status, "peers": peers}
+
+
 # The server's figures once a minute, the last hour: the Server rows' bars. All three series are kept in a small file
 # (HISTORY_FILE) so a restart does not empty them.
 # Each [ms, cpu %, memory %, disk %, rx B/s, tx B/s].
@@ -794,6 +823,7 @@ def failed_unit_count() -> int:
 def stats_now() -> dict:
     cpu, net = section("cpu/network", cpu_net) or (None, None)
     uname = os.uname()
+    every = section("nodes", nodes)
     return {
         "host": uname.nodename,
         "kernel": uname.release,
@@ -808,9 +838,9 @@ def stats_now() -> dict:
         "tunnel": section("tunnel", lambda: unit(os.environ.get("ADMIN_TUNNEL_UNIT", "cloudflared.service"))),
         "yogpt": section("yogpt", lambda: unit(os.environ.get("YOGPT_UNIT", "yo-yogpt.service"))),
         "failed_units": section("failed_units", failed_unit_count),
-        "mesh": section("mesh", mesh),
+        "mesh": section("mesh", lambda: mesh_with_probes(mesh(), every, int(time.time() * 1000))),
         "mesh_history": section("mesh_history", mesh_history),
-        "nodes": section("nodes", nodes),
+        "nodes": every,
     }
 
 

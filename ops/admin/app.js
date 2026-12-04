@@ -209,10 +209,13 @@ if (document.body.classList.contains("login")) {
   const state = (id, cls) => { $(id).classList.remove("ok", "bad", "warn"); if (cls) $(id).classList.add(cls); };
   // Summarize the four service indicators in the header.
   const SVCS = [["t-hub", "Hub"], ["t-dev", "Dev"], ["t-tunnel", "Tunnel"], ["t-cli", "CLI"]];
+  // The mesh's services (each node's oy, a learner's tunnel connector), from every node's stats: [svcInfo id, name].
+  let MESH_SVCS = [];
   const svcSum = () => {
     const n = $("svc-n");
     if (!n) return;
-    const down = SVCS.filter(([id]) => $(id)?.classList.contains("bad")).map(([, name]) => name);
+    const down = SVCS.filter(([id]) => $(id)?.classList.contains("bad")).map(([, name]) => name)
+      .concat(MESH_SVCS.filter(([id]) => svcInfo[id]?.ok === false).map(([, name]) => name));
     const known = SVCS.every(([id]) => $(id)?.classList.contains("ok"));
     const failed = srvNow?.failed_units;
     const reboot = srvNow?.reboot?.needed ?? (!updData?.stale && updData?.reboot);
@@ -363,6 +366,27 @@ if (document.body.classList.contains("login")) {
     ] };
 
   };
+  // Each node's oy and tunnel connector as services (oy-node-stats: their states once a minute); a node that does not
+  // answer, or whose numbers are older than 3 minutes, is down as a whole.
+  const meshServices = (list) => {
+    MESH_SVCS = [];
+    const now = Date.now();
+    for (const n of list || []) {
+      const label = nodeLabel(n);
+      if (n.unreachable || now - (n.at_ms || 0) > 180000) {
+        const id = `m-${n.id || n.name}`;
+        service(id, { state: n.unreachable ? "unreachable" : "stale" });
+        MESH_SVCS.push([id, `${label} node`]);
+        continue;
+      }
+      for (const [unit, u] of Object.entries(n.units || {})) {
+        const id = `m-${n.id}-${unit}`;
+        service(id, u);
+        MESH_SVCS.push([id, `${label} ${unit.replace(/\.service$/, "")}`]);
+      }
+    }
+    svcSum();
+  };
   // CLI: YoGPT.
   function drawCli() {
     const y = svcInfo.yogpt;
@@ -459,6 +483,7 @@ if (document.body.classList.contains("login")) {
     part(() => drawMesh(s.mesh));
     part(() => drawMeshHistory(s.mesh_history));
     part(() => drawNodeStats(s.nodes));
+    part(() => meshServices(s.nodes));
     if (hub === which) part(() => drawHubCounts(s.hubs));
     else tick();
     redrawDetail(["server", "svc"]);
@@ -895,7 +920,7 @@ if (document.body.classList.contains("login")) {
         { label: "Reboot needed", value: yn(srvNow?.reboot?.needed ?? u.reboot) }, u.reboot_packages?.length ? { label: "Packages", value: u.reboot_packages.join(", ") } : null, { label: "Kernel update", value: yn(kernel) }, { label: "New Ubuntu LTS", value: yn(lts) }] };
     };
     hint($("c-svc"), () => {
-      const rows = [["hub", "Hub"], ["dev", "Dev"], ["tunnel", "Tunnel"], ["yogpt", "YoGPT"]].map(([id, name]) => {
+      const svcRow = ([id, name]) => {
         const i = svcInfo[id], r = (k) => i?.rows?.find(([n]) => n === k)?.[1], up = r("Up"), row = el("div", "tr"), mark = el("span", "tm");
         mark.append(el("span", `dot ${i?.ok == null ? "" : i.ok ? "ok" : "bad"}`));
         row.append(mark, el("span", "tl", name), el("b", "tv", i?.ok == null ? "unknown" : i.ok ? (up && up !== "–" ? up : "running") : r("State") || "off"));
@@ -904,14 +929,16 @@ if (document.body.classList.contains("login")) {
         summary.append(row);
         detail.append(summary, ...i.rows.map(([label, value, cls]) => tipRow({ label, value, cls })));
         return detail;
-      });
+      };
+      const rows = [["hub", "Hub"], ["dev", "Dev"], ["tunnel", "Tunnel"], ["yogpt", "YoGPT"]].map(svcRow);
+      const meshRows = MESH_SVCS.length ? [tipRow({ section: "Mesh services" }), ...MESH_SVCS.map(svcRow)] : [];
       const u = updateDetails(), extra = el("details", "tip-details");
       extra.append(el("summary", null, "Package and release details"));
       extra.addEventListener("toggle", () => {
         if (extra.open && extra.childElementCount === 1) extra.append(...DETAIL.upd());
       });
       return { head: "Status", nodes: [tipRow({ section: "Updates" }), ...u.rows.filter(Boolean).map(tipRow),
-        ...(u.note ? [el("span", "tn", u.note)] : []), extra, tipRow({ section: "Services" }), ...rows, tipRow({ label: "Failed units", value: num(srvNow?.failed_units) })] };
+        ...(u.note ? [el("span", "tn", u.note)] : []), extra, tipRow({ section: "Services" }), ...rows, tipRow({ label: "Failed units", value: num(srvNow?.failed_units) }), ...meshRows] };
     });
   };
   document.addEventListener("pointerdown", (e) => { if (e.pointerType !== "mouse" && !pinned) cancelPreview(); }, true);
