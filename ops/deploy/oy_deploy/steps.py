@@ -1206,20 +1206,64 @@ printf '%s' "$s" | {SUMMARY}
     return Step("check", "final check", n, "".join(lines))
 
 
-def remove_plan(s: Settings, src: Node, n: Node) -> list[Step]:
-    """A node out: its connector off first (out of rotation), `oy remove` on a member (by name; after an unknown
-    outcome: repeat by id and generation, as it says), its hub stopped and disabled, the source's exposure for it gone.
-    The server itself is deleted by the caller (provider API) only after this."""
+# `oy status --json` on stdin, a name as argv[1]: "gone" (no member by that name), "retired" (removed: Murmur still
+# lists it), or "ID GENERATION" of the member to remove (a live one first: a name re-added after a removal).
+MEMBER = """import json, sys
+ms = [m for m in json.load(sys.stdin).get("members") or [] if m.get("id") == sys.argv[1]]
+live = [m for m in ms if not m.get("retired")]
+print("%s %s" % (live[0]["member_id"], live[0]["generation"]) if live else "retired" if ms else "gone")
+"""
+
+
+def member_out(src: Node, n: Node) -> Step:
+    """`oy remove` of `n` on `src`, safe to repeat: done when `n` is no member or retired already; otherwise by id and
+    generation (never another node that took the name), tried 3 times, each unknown outcome re-checked in the status
+    (`peer did not reply` while the removal did commit)."""
+    oy_remove = mesh_cmd(src, "remove", "--id") + ' "$1" --generation "$2"'
+    return Step("remove", f"oy remove {n.id} (on {src.id})", src, f"""look() {{ {mesh_cmd(src, "status", "--json")} | python3 -I -c {q(MEMBER)} {q(n.id)}; }}
+for try in 1 2 3 4; do
+  m=$(look) || {{ echo "refused: no status from {src.id}'s hub" >&2; exit 1; }}
+  case "$m" in
+    gone) echo "{n.id}: no member (removed already)"; exit 0 ;;
+    retired) echo "{n.id}: retired (removed)"; exit 0 ;;
+  esac
+  [ "$try" = 4 ] && break
+  set -- $m
+  if out=$({oy_remove} 2>&1); then echo "$out"; exit 0; fi
+  echo "try $try: $out" >&2
+  sleep 5
+done
+echo "refused: {n.id} is still a member (id/generation $m); repeat oy-deploy remove {n.id}, it continues from here" >&2
+exit 1
+""")
+
+
+def remove_plan(s: Settings, src: Node, n: Node, reachable: bool = True) -> list[Step]:
+    """A node out, every step safe to repeat (a re-run finishes what a failed one left): its connector off first (out
+    of rotation), `oy remove` on a member (`member_out`), its hub stopped and disabled, the others' exposure and
+    firewall rules for it gone. `reachable` False: its server is gone, nothing runs on it. The server itself is
+    deleted by the caller (provider API) only once it is no member."""
     out = []
-    if n.ingress and s.ingress:
+    if reachable and n.ingress and s.ingress:
         out.append(Step("remove", "out of rotation", n,
                         f"systemctl disable --now {WATCH}.timer 2>/dev/null || true\nsystemctl stop {s.ingress.unit} 2>/dev/null || true\n"))
-    out.append(Step("remove", f"oy remove {n.id} (on {src.id})", src, mesh_cmd(src, "remove", n.id)))
-    out.append(Step("remove", f"{n.id}'s hub off", n, f"systemctl disable --now {n.service} 2>/dev/null || true\n"))
-    if s.ingress and s.ingress.forward and s.ingress.forward_to:
-        to = s.node(s.ingress.forward_to)
+    out.append(member_out(src, n))
+    if reachable:
+        out.append(Step("remove", f"{n.id}'s hub off", n, f"systemctl disable --now {n.service} 2>/dev/null || true\n"))
+    to = s.node(s.ingress.forward_to) if s.ingress and s.ingress.forward and s.ingress.forward_to else None
+    if to is not None and to.id != n.id:
         out.append(Step("remove", f"{to.id}: no more forwarding for {n.id}", to, "".join(
             f"rm -f /etc/systemd/system/oy-expose-{int(p)}.socket.d/{n.id}.conf /etc/systemd/system/oy-expose-{int(p)}.service.d/{n.id}.conf\n"
             for p in s.ingress.forward) + "systemctl daemon-reload\n" + "".join(
             f"systemctl try-restart oy-expose-{int(p)}.socket\n" for p in s.ingress.forward)))
+    if n.mesh:  # what `add` admitted from its address: the mesh port on every member, the forwarded ports on `to`
+        host = q(mesh_host(n))
+        for p in s.nodes:
+            if p.id == n.id or p.planned:
+                continue
+            ports = ([] if s.tailscale else [s.mesh_port]) + ([int(x) for x in s.ingress.forward] if p is to else [])
+            if ports:
+                out.append(Step("remove", f"firewall on {p.id}: no more rules for {n.id}", p, "".join(
+                    f"if command -v ufw >/dev/null; then ufw delete allow proto tcp from {host} to any port {port} >/dev/null 2>&1 || true; fi\n"
+                    for port in ports)))
     return out

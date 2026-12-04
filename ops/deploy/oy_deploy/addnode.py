@@ -221,16 +221,43 @@ def snippet(n: config.Node) -> str:
 
 def removal(s: config.Settings, name: str, source: str | None, dry_run: bool, timeout: float, log=print,
             observer=None, delete_server: bool = True) -> None:
+    """Every step safe to repeat; a failed one does not stop the others, except the member removal: without it the
+    server is not deleted (a member that vanishes costs the mesh a vote). Raises `run.Failed` naming what is left; a
+    re-run of `remove` finishes it."""
     n = s.node(name)
     src = source_of(s, n, source)
+    reachable = True
     if n.provider and n.ssh in ("", "auto"):
         found = provider.Vultr(s.providers[n.provider], log=log, dry_run=dry_run).find(n.id)
         if found:
             n.ssh = f"root@{found.ip}"
-    run.Runner(dry_run=dry_run, timeout=timeout, observer=observer, out=log).run(steps.remove_plan(s, src, n))
+        else:
+            reachable = False
+            log(f"{n.id}: no server at {n.provider} any more: nothing to stop on it")
+    r = run.Runner(dry_run=dry_run, timeout=timeout, observer=observer, out=log)
+    member = steps.member_out(src, n).title
+    left: list[str] = []
+    for st in steps.remove_plan(s, src, n, reachable=reachable):
+        try:
+            r.run([st])
+        except run.Failed:
+            left.append(f"{st.title} ({st.node.id})")
+            if st.title == member:
+                break
     if delete_server and n.provider:
         api = provider.Vultr(s.providers[n.provider], log=log, dry_run=dry_run)
-        log(f"{api.label(n.id)}: " + ("deleted" if api.delete(n.id) else "no such server"))
+        gone = f"server {api.label(n.id)} deleted at {n.provider}"
+        if left and left[-1].startswith(member):
+            left.append(gone + " (once it is no member)")
+        else:
+            try:
+                log(f"{api.label(n.id)}: " + ("deleted" if api.delete(n.id) else "no such server"))
+            except (Exception, SystemExit) as e:  # the API refused (token, IP list): the rest is done
+                log(f"{api.label(n.id)}: not deleted: {e}")
+                left.append(gone)
+    if left:
+        raise run.Failed(f"{n.id} not removed completely; left: " + "; ".join(left)
+                         + f". Repeat `oy-deploy remove {n.id}`: it continues where this stopped.")
 
 
 def rotate(s: config.Settings, name: str, on: bool, dry_run: bool, timeout: float, log=print, observer=None) -> None:
