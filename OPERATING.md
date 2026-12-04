@@ -11,10 +11,10 @@ Murmur mesh, `update` rolls a new hub binary over the nodes, `status` shows them
 terminal; `--plain` for scripts; `--dry-run` prints every command and runs nothing.
 
 ```sh
-cd deploy && uv tool install .          # or: pip install .
-cp oy-deploy.example.toml oy-deploy.toml            # your servers; the file is ignored by git
+uv tool install ./ops/deploy            # or: pip install ./ops/deploy
+mkdir -p ~/.config/oy-deploy && cp ops/deploy/oy-deploy.example.toml ~/.config/oy-deploy/config.toml   # your servers, outside the repo
 oy-deploy status
-oy-deploy add --from hub-1 --ssh root@NEW-ADDRESS --id hub-4 --zone us --binary ../target/release/oy
+oy-deploy add --from hub-1 --ssh root@NEW-ADDRESS --id hub-4 --zone us --binary target/release/oy
 oy-deploy update --all --dry-run                 # blocked without --dry-run
 ```
 
@@ -243,12 +243,11 @@ oy-deploy talks to the running hub as user `yo` with `YO_CONFIG` and `MURMUR_CON
 
 ### Try it locally
 
-```sh
-dev/murmur-local.sh start /tmp/yo-murm 3     # three loopback hubs
-```
-then a config with `ssh = "local"` nodes (`listen = "127.0.0.1:1800N"`, `etc = "/tmp/yo-murm/hub-N"`,
-`bin = "…/target/debug/oy"`, `run_as = ""`) and `oy-deploy status`. Tests: `uv run --with pytest --with textual
-python -m pytest`.
+Run two or three hubs on this machine, each in its own directory (`/tmp/oy-local/hub-N`) with its own ports. The
+first founds the mesh as in the README's quick start (`YO_MURMUR_NEW_MESH=1`); each other one joins with
+`oy node-key new`, `oy authorize` and `YO_MURMUR_JOIN` (above, What the hub must provide). Then a config with
+`ssh = "local"` nodes (`listen = "127.0.0.1:1800N"`, `etc = "/tmp/oy-local/hub-N"`, `bin = "…/target/debug/oy"`,
+`run_as = ""`) and `oy-deploy status`. Tests: `cd ops/deploy && uv run --with pytest --with textual python -m pytest`.
 
 ## Backups
 
