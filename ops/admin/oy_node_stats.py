@@ -7,6 +7,8 @@ Each minute, as the hub's user:
   (rtt-<continent>-<bucket>, spec 4.1), requests served, server errors (5xx) and app error reports;
 - its role, lag and when it last heard its leader (`oy status --json`), and its services' states (OY_NODE_UNITS:
   oy, and a learner's tunnel connector);
+- its own health: the disk of its data and of / (a warning over 80 %), and its clock (a warning when not NTP-
+  synchronized or more than 1 s off; timedatectl, or chronyc); a change of its warnings goes to its journal too;
 - two probes: a request to the hub's public name through Cloudflare from here (OY_PROBE_URL, what a user near this
   node waits: Cloudflare hands it to a connector near its data centre; "warm" on a kept connection, "cold" with TCP
   and TLS; one request a minute, counted in "http" like any) and a TCP connect to each other member's mesh address
@@ -158,6 +160,101 @@ def probe_tcp(host: str, port: int, tries: int = 3) -> float | None:
     return None if best is None else round(best, 1)
 
 
+DISK_WARN_PCT = 80
+CLOCK_WARN_MS = 1000
+
+
+def disk(paths=(DATA, "/")) -> list:
+    """The filesystems of the hub's data and of /, once each: [{path, used_pct, free}] (df's use%: used over used and
+    what an unprivileged writer may still use)."""
+    out, seen = [], set()
+    for path in paths:
+        try:
+            st, dev = os.statvfs(path), os.stat(path).st_dev
+        except OSError as e:
+            out.append({"path": path, "error": str(e)[:120]})
+            continue
+        if dev in seen:
+            continue
+        seen.add(dev)
+        used, free = (st.f_blocks - st.f_bfree) * st.f_frsize, st.f_bavail * st.f_frsize
+        out.append({"path": path, "used_pct": round(100 * used / (used + free), 1) if used + free else 0.0, "free": free})
+    return out
+
+
+def offset_ms(text: str) -> float | None:
+    """`timedatectl timesync-status`'s "Offset: -1.234ms" ("+5min 3.1s": us, ms, s, min, h) in ms; None without one."""
+    for line in text.splitlines():
+        key, _, value = line.strip().partition(":")
+        if key != "Offset":
+            continue
+        value = value.strip()
+        sign, total = (-1 if value.startswith("-") else 1), 0.0
+        for part in value.lstrip("+-").split():
+            for unit, scale in (("us", 0.001), ("ms", 1.0), ("min", 60_000.0), ("s", 1000.0), ("h", 3_600_000.0)):
+                if part.endswith(unit):
+                    try:
+                        total += float(part[:-len(unit)]) * scale
+                    except ValueError:
+                        return None
+                    break
+            else:
+                return None
+        return round(sign * total, 3)
+    return None
+
+
+def _run(args: list) -> str | None:
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def clock() -> dict:
+    """Whether the system clock is NTP-synchronized (timedatectl) and its offset from the NTP server in ms:
+    systemd-timesyncd's last one (`timedatectl timesync-status`), else chrony's (`chronyc -c tracking`: system
+    time, seconds). None where neither says."""
+    sync = _run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"])
+    out = {"synced": {"yes": True, "no": False}.get((sync or "").strip()), "offset_ms": None, "source": None}
+    text = _run(["timedatectl", "timesync-status"])
+    if text is not None and offset_ms(text) is not None:
+        out.update(offset_ms=offset_ms(text), source="timesyncd")
+        return out
+    text = _run(["chronyc", "-c", "tracking"])
+    fields = (text or "").strip().split(",")
+    try:
+        out.update(offset_ms=round(float(fields[4]) * 1000, 3), source="chrony")
+    except (IndexError, ValueError):
+        pass
+    return out
+
+
+def warnings(d: list, c: dict) -> list:
+    """What this node finds wrong with itself: a disk over 80 %, a clock not NTP-synchronized or more than 1 s off
+    (Murmur's leases and the hub's checks of signed times need it; soak F-I lost Yos to a 5-minute skew)."""
+    out = [f"disk {x['path']} {x['used_pct']:g} % full" for x in d if (x.get("used_pct") or 0) > DISK_WARN_PCT]
+    if c.get("synced") is False:
+        out.append("clock not NTP-synchronized")
+    if c.get("offset_ms") is not None and abs(c["offset_ms"]) > CLOCK_WARN_MS:
+        out.append(f"clock {c['offset_ms'] / 1000:+.1f} s off")
+    return out
+
+
+_warned = {"last": []}
+
+
+def health() -> dict:
+    """{disk, clock, warnings}; a change of the warnings is logged too (the node's journal has it without the admin)."""
+    d, c = disk(), clock()
+    w = warnings(d, c)
+    if w != _warned["last"]:
+        print("oy-node-stats: " + ("; ".join(w) if w else "disk and clock ok again"), file=sys.stderr, flush=True)
+        _warned["last"] = w
+    return {"disk": d, "clock": c, "warnings": w}
+
+
 class History:
     """The probes per minute for 24 hours: {minute: {"edge": ms|None, "cold": ms|None, "mesh": {peer: ms|None}}},
     kept in a small file so a restart does not empty the lines."""
@@ -212,6 +309,7 @@ def round_once(out_dir: str, history: History, members: dict) -> dict:
     except sqlite3.Error as e:
         out["errors"]["counts"] = str(e)[:200]
     out["units"] = units(os.environ.get("OY_NODE_UNITS", ""))
+    out["health"] = health()
     edge = probe_edge()
     mesh = {name: probe_tcp(host, port) for name, (host, port) in members.items() if name != out.get("id")}
     history.add(minute, {"edge": edge.get("warm"), "cold": edge.get("cold"), "mesh": mesh})

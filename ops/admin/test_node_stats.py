@@ -51,6 +51,56 @@ class CountsTests(unittest.TestCase):
                          {"hub-1": ("100.76.56.87", 7400), "hub-4": ("100.70.185.21", 7400)})
 
 
+class HealthTests(unittest.TestCase):
+    def test_disk_of_the_data_and_root_once_per_filesystem(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = ns.disk((d, d, "/no/such/dir"))
+        self.assertEqual(len(out), 2)
+        self.assertTrue(0 <= out[0]["used_pct"] <= 100 and out[0]["free"] >= 0, out)
+        self.assertIn("error", out[1])
+
+    def test_offset_from_timesyncd_in_its_units(self):
+        status = "       Server: 185.125.190.56 (ntp.ubuntu.com)\n       Offset: {}\n        Delay: 21.4ms\n"
+        for text, ms in (("-312us", -0.312), ("+1.234ms", 1.234), ("+2.5s", 2500.0), ("-5min 3s", -303000.0), ("-5min", -300000.0), ("soon", None)):
+            self.assertEqual(ns.offset_ms(status.format(text)), ms, text)
+        self.assertIsNone(ns.offset_ms("Server: x\n"))
+
+    def run_with(self, outputs):
+        """subprocess.run answering each command (by its first two words) from `outputs`; missing: not installed."""
+        def run(args, **kw):
+            key = " ".join(args[:2])
+            if key not in outputs:
+                raise FileNotFoundError(args[0])
+            return type("R", (), {"returncode": 0, "stdout": outputs[key]})
+        return patch.object(ns.subprocess, "run", run)
+
+    def test_clock_from_timesyncd_then_chrony(self):
+        with self.run_with({"timedatectl show": "yes\n", "timedatectl timesync-status": "  Offset: -40.5ms\n"}):
+            self.assertEqual(ns.clock(), {"synced": True, "offset_ms": -40.5, "source": "timesyncd"})
+        chrony = "A9FEA97B,169.254.169.123,3,1733300000.1,-2.000012,0.0001,0.0002,1.2,-0.01,0.05,0.0003,0.0004,64.0,Normal\n"
+        with self.run_with({"timedatectl show": "no\n", "chronyc -c": chrony}):
+            self.assertEqual(ns.clock(), {"synced": False, "offset_ms": -2000.012, "source": "chrony"})
+        with self.run_with({}):
+            self.assertEqual(ns.clock(), {"synced": None, "offset_ms": None, "source": None})
+
+    def test_warnings_over_80_percent_unsynced_or_more_than_a_second_off(self):
+        ok_disk = [{"path": "/var/lib/oy/murmur", "used_pct": 80.0, "free": 1}]
+        self.assertEqual(ns.warnings(ok_disk, {"synced": True, "offset_ms": -999.0}), [])
+        self.assertEqual(ns.warnings(ok_disk, {"synced": None, "offset_ms": None}), [], "unknown is no warning")
+        full = [{"path": "/", "used_pct": 91.5, "free": 1}, {"path": "/x", "error": "gone"}]
+        self.assertEqual(ns.warnings(full, {"synced": False, "offset_ms": 300_000.0}),
+                         ["disk / 91.5 % full", "clock not NTP-synchronized", "clock +300.0 s off"])
+
+    def test_health_in_each_round_and_a_change_in_the_journal(self):
+        with patch.object(ns, "disk", lambda: [{"path": "/", "used_pct": 85.0, "free": 1}]), \
+             patch.object(ns, "clock", lambda: {"synced": True, "offset_ms": 1.0, "source": "timesyncd"}), \
+             patch.object(ns, "_warned", {"last": []}), patch("sys.stderr") as err:
+            h = ns.health()
+            ns.health()
+        self.assertEqual(h["warnings"], ["disk / 85 % full"])
+        self.assertEqual("".join(c.args[0] for c in err.write.call_args_list if c.args[0].strip()).count("85 % full"), 1)
+
+
 class HistoryTests(unittest.TestCase):
     def test_ten_minute_slots_average_and_failures_kept_across_a_restart(self):
         with tempfile.TemporaryDirectory() as d:
@@ -167,6 +217,19 @@ class ViewTests(unittest.TestCase):
         self.assertEqual((nrt["edge"]["last"], nrt["edge"]["slots"], nrt["edge"]["fails"]), (18, [20, None, 18], 1))
         self.assertTrue(nrt["stale"] is False)
         self.assertEqual((ord_["label"], ord_["unreachable"]), ("HUB-5", "timed out"))
+
+    def test_each_fresh_nodes_own_warnings_for_the_status(self):
+        source = (HERE / "app.js").read_text()
+        fn = source[source.index("// <mesh-view>"):source.index("// </node-stats-view>")]
+        now = 100 * 3_600_000
+        nodes = [{**node("hub-1", "fsn1", "leader", 100, {}), "health": {"warnings": []}},
+                 {**node("hub-4", "nrt", "learner", 100, {}), "health": {"warnings": ["disk / 85 % full", "clock +2.0 s off"]}},
+                 {**node("hub-5", "ord", "learner", 90, {}), "health": {"warnings": ["clock not NTP-synchronized"]}},  # stale
+                 {"id": "hub-6", "name": "hub-6", "unreachable": "timed out"}, node("hub-7", "fsn1", "learner", 100, {})]
+        script = fn + "\nconst c = JSON.parse(process.argv[1]);\nconsole.log(JSON.stringify([nodeWarnings(c.nodes, c.now), nodeWarnings(null, 0)]));\n"
+        out = subprocess.run(["node", "-e", script, json.dumps({"nodes": nodes, "now": now})], capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(out.stdout), [[{"label": "Tokyo", "text": "disk / 85 % full"},
+                                                   {"label": "Tokyo", "text": "clock +2.0 s off"}], []])
 
     def test_none_without_nodes(self):
         self.assertIsNone(self.view([], 0))

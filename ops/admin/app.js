@@ -179,6 +179,11 @@ const nodeStatsView = (nodes, now) => {
   });
   return { end, regions, nodes: rows };
 };
+// What each node finds wrong with itself (oy_node_stats.py's health: a disk over 80 %, a clock not NTP-synchronized
+// or more than 1 s off), for the Status: [{ label, text }]; a node not heard from in 3 minutes says nothing here (its
+// services are down as a whole already).
+const nodeWarnings = (nodes, now) => (nodes || []).filter((n) => n && !n.unreachable && now - (n.at_ms || 0) <= 180000)
+  .flatMap((n) => (n.health?.warnings || []).map((text) => ({ label: nodeLabel(n), text })));
 // </node-stats-view>
 // A crash or error group's title and text from its payload; "expected" ones (known to happen) count but stay hidden.
 const diagPayload = (d) => {
@@ -222,6 +227,8 @@ if (document.body.classList.contains("login")) {
   const SVCS = [["t-hub", "Hub"], ["t-dev", "Dev"], ["t-tunnel", "Tunnel"], ["t-cli", "CLI"]];
   // The mesh's services (each node's oy, a learner's tunnel connector), from every node's stats: [svcInfo id, name].
   let MESH_SVCS = [];
+  // Each node's own warnings (disk, clock): nodeWarnings.
+  let MESH_WARN = [];
   const svcSum = () => {
     const n = $("svc-n");
     if (!n) return;
@@ -230,11 +237,11 @@ if (document.body.classList.contains("login")) {
     const known = SVCS.every(([id]) => $(id)?.classList.contains("ok"));
     const failed = srvNow?.failed_units;
     const reboot = srvNow?.reboot?.needed ?? (!updData?.stale && updData?.reboot);
-    const level = down.length || failed > 0 ? "bad" : reboot || updData?.level ? "warn" : null;
+    const level = down.length || failed > 0 ? "bad" : reboot || updData?.level || MESH_WARN.length ? "warn" : null;
     const healthy = known && failed === 0 && updData && !updData.unavailable;
     n.textContent = level ? "!" : healthy ? "✓" : "–";
     state("c-svc", level);
-    $("c-svc").setAttribute("aria-label", ["Status", down.length ? "Down: " + down.join(", ") : known ? "Services running" : "Services unknown", updData?.summary || "Updates unknown", failed > 0 && `${failed} failed units`, reboot && "Reboot needed"].filter(Boolean).join(" · "));
+    $("c-svc").setAttribute("aria-label", ["Status", down.length ? "Down: " + down.join(", ") : known ? "Services running" : "Services unknown", updData?.summary || "Updates unknown", failed > 0 && `${failed} failed units`, reboot && "Reboot needed", ...MESH_WARN.map((w) => `${w.label}: ${w.text}`)].filter(Boolean).join(" · "));
   };
   new MutationObserver(svcSum).observe(document.querySelector(".svcbar") || document.body, { subtree: true, attributes: true, attributeFilter: ["class"] });
   const bytes = (n) => {
@@ -382,6 +389,7 @@ if (document.body.classList.contains("login")) {
   const meshServices = (list) => {
     MESH_SVCS = [];
     const now = Date.now();
+    MESH_WARN = nodeWarnings(list, now);
     for (const n of list || []) {
       const label = nodeLabel(n);
       if (n.unreachable || now - (n.at_ms || 0) > 180000) {
@@ -951,6 +959,7 @@ if (document.body.classList.contains("login")) {
       };
       const rows = [["hub", "Hub"], ["dev", "Dev"], ["tunnel", "Tunnel"], ["yogpt", "YoGPT"]].map(svcRow);
       const meshRows = MESH_SVCS.length ? [tipRow({ section: "Mesh services" }), ...MESH_SVCS.map(svcRow)] : [];
+      if (MESH_WARN.length) meshRows.unshift(tipRow({ section: "Node warnings" }), ...MESH_WARN.map((w) => tipRow({ label: w.label, value: w.text, cls: "warn" })));
       const u = updateDetails(), extra = el("details", "tip-details");
       extra.append(el("summary", null, "Package and release details"));
       extra.addEventListener("toggle", () => {
