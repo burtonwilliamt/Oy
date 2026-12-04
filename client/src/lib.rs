@@ -573,6 +573,9 @@ pub struct Client<C: AppContent> {
     refused_until_read: BTreeSet<String>,
     /// The hub's last answer to a delivery to each user (0: none came, no network): why theirs wait (`outbox_view`).
     last_answer: BTreeMap<String, u16>,
+    /// What the hub refused for good (`400`, `413`) and was dropped, by user, until the send it was for answers it
+    /// (`refused_send`): never "sent" for a Yo that went nowhere (Oy#2).
+    refused_for_good: BTreeMap<String, u16>,
     /// A contact's deliveries the hub limits (`429 recipient`, their inbound bytes, 4.1), until when. Not saved.
     contact_wait: BTreeMap<String, u64>,
     /// Users whose session the hub had no answer for that will do, until when they are not looked up again: a lookup
@@ -720,6 +723,8 @@ pub(crate) fn expect(response: Response, ok: u16) -> Result<Response> {
 fn refused(response: &Response) -> Error {
     match response.status {
         status::GONE => Error::Replaced,
+        // Dated outside the hub's window though dated by its time (`ohttp::Ohttp`): a clock is off (Oy#2).
+        _ if ohttp::clock_told(response).is_some() => Error::Clock,
         other => Error::Refused(other),
     }
 }
@@ -1041,6 +1046,7 @@ impl<C: AppContent> Client<C> {
             delivering: BTreeSet::new(),
             refused_until_read: BTreeSet::new(),
             last_answer: BTreeMap::new(),
+            refused_for_good: BTreeMap::new(),
             contact_wait: BTreeMap::new(),
             lookup_wait: BTreeMap::new(),
             held_until: Held::default(),
@@ -2113,7 +2119,9 @@ impl<C: AppContent> Client<C> {
             c.encrypt_waiting(&peer);
             c.persist()
         })?;
+        self.refused_for_good.remove(&peer);
         self.deliver_now()?;
+        self.refused_send(&peer)?;
         // The hub knows the user no more: the message went nowhere. Its app too old: the message waits for it.
         self.check_sendable(Some(&peer))?;
         match self.state.contacts.get(&peer) {
@@ -2200,9 +2208,18 @@ impl<C: AppContent> Client<C> {
             c.persist()
         })
         .ok()?;
+        self.refused_for_good.remove(&user);
         let mut deliveries = self.deliveries().unwrap_or_else(|_| self.no_deliveries());
         deliveries.to = Some(user);
         Some(deliveries)
+    }
+
+    /// A delivery to `user` the hub refused for good since the send began: that send's answer (Oy#2).
+    fn refused_send(&mut self, user: &str) -> Result<()> {
+        match self.refused_for_good.remove(user) {
+            Some(status) => Err(Error::Refused(status)),
+            None => Ok(()),
+        }
     }
 
     fn no_deliveries(&self) -> Deliveries {
@@ -2250,7 +2267,10 @@ impl<C: AppContent> Client<C> {
         };
         // As `send`: offline, it waits; a failed save after queuing is no reason to call it unsent.
         let result = match result {
-            Ok(()) | Err(Error::Network(_) | Error::Save(_)) => self.check_sendable(deliveries.to.as_deref()),
+            Ok(()) | Err(Error::Network(_) | Error::Save(_)) => match deliveries.to.as_deref() {
+                Some(to) => self.refused_send(to).and_then(|()| self.check_sendable(Some(to))),
+                None => Ok(()),
+            },
             Err(error) => Err(error),
         };
         Sent::Done(self.finish_sent(result))
@@ -2972,6 +2992,35 @@ mod handle_tests {
         assert_eq!((client.waiting(), client.waiting_unheld()), (2, 0), "on its way");
         client.delivering.clear();
         assert_eq!(client.waiting_unheld(), 1, "not taken: the banner");
+    }
+
+    /// A Yo the hub refuses for good (`400`: a hub before Oy#2 so answered a wrapped request whose clock was off) is
+    /// dropped, and its send says so, never "sent" (Oy#2). One refused while another user's send went is counted only.
+    #[test]
+    fn a_delivery_refused_for_good_answers_its_send_not_sent() {
+        let mut client =
+            Client::<C>::registering(Arc::new(Offline), "REFUSED", None, None, None, Push::none(), None).unwrap();
+        let refused = || vec![Some(Ok(Response { status: status::BAD_REQUEST, body: vec![] }))];
+        client.enqueue("bad", yo());
+        let mut deliveries = one_delivery(&client, "bad", None);
+        deliveries.to = Some("bad".into());
+        let sent = client.send_end(&deliveries, refused());
+        assert!(matches!(sent, Sent::Done(Err(Error::Refused(status::BAD_REQUEST)))));
+        assert_eq!((client.waiting(), client.dropped()), (0, 1));
+        client.enqueue("other", yo());
+        let deliveries = one_delivery(&client, "other", None);
+        assert!(matches!(client.send_end(&deliveries, refused()), Sent::Done(Ok(_))));
+        assert_eq!((client.waiting(), client.dropped()), (0, 2));
+    }
+
+    /// An inner `503` with the hub's time (a request dated outside its window, Oy#2) is the phone's clock, any other
+    /// `503` is the hub's trouble.
+    #[test]
+    fn a_503_telling_the_hubs_time_is_the_clock() {
+        let told = Response { status: 503, body: oyip::net::request::clock_body(1_700_000_000_000) };
+        assert!(matches!(refused(&told), Error::Clock));
+        assert!(matches!(refused(&Response { status: 503, body: vec![] }), Error::Refused(503)));
+        assert!(matches!(refused(&Response { status: 400, body: told.body }), Error::Refused(400)));
     }
 
     /// One friend's full inbox (`507`, a phone off for weeks) is said on their row, not with every send to others.

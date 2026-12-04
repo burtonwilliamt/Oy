@@ -493,6 +493,7 @@ impl<C: AppContent> Client<C> {
                     done.insert(item.seq);
                     self.key_lost(item.seq, &item.user);
                     self.drop_one(format!("hub refused delivery: {}", response.status));
+                    self.refused_for_good.insert(item.user.clone(), response.status);
                 }
                 // Rate limit, hub trouble, no network, or held behind such an answer: later, in the same order.
                 _ => {}

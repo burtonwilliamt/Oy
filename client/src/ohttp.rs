@@ -6,8 +6,9 @@
 
 use crate::net::{Response, Transport};
 use oyip::net::{api, limits};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The OHTTP key configs apps pin, per hub (`yo-hub ohttp public`): the one in use first, then the spare.
 /// The hub holds the private key in use (key id 1); the spare (key id 2) stays offline until a rotation.
@@ -74,15 +75,39 @@ pub struct Ohttp {
     anonymous: Arc<dyn Transport>,
     /// Pinned key configs (`application/ohttp-keys` items), current first.
     configs: Vec<Vec<u8>>,
+    /// How far the hub's clock is from this device's (ms), as its last `503 clock` told: the `Date` is the hub's time.
+    offset_ms: AtomicI64,
 }
 
 impl Ohttp {
     pub fn new(signed: Arc<dyn Transport>, anonymous: Arc<dyn Transport>, configs: Vec<Vec<u8>>) -> Ohttp {
-        Ohttp { signed, anonymous, configs, rtt: Mutex::default() }
+        Ohttp { signed, anonymous, configs, rtt: Mutex::default(), offset_ms: AtomicI64::new(0) }
     }
 
-    /// One request wrapped, sent and its answer unwrapped. A `422` (key id unknown: not processed) tries the spare.
+    /// One request wrapped, sent and its answer unwrapped. Dated outside the hub's window (one of the clocks off, Oy#2)
+    /// it was not processed: the hub's time told is taken and it goes once more, dated by it (spec 4.1).
     fn wrapped(
+        &self,
+        line: &dyn Transport,
+        method: &str,
+        path: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> Result<(Response, Vec<(String, String)>), String> {
+        let answer = self.wrapped_once(line, method, path, headers, body)?;
+        let Some(hub) = clock_told(&answer.0) else { return Ok(answer) };
+        self.offset_ms.store(hub as i64 - wall_ms() as i64, Ordering::Relaxed);
+        self.wrapped_once(line, method, path, headers, body)
+    }
+
+    /// This device's clock corrected by the hub's (`offset_ms`).
+    fn date(&self) -> SystemTime {
+        let ms = wall_ms().saturating_add_signed(self.offset_ms.load(Ordering::Relaxed));
+        UNIX_EPOCH + Duration::from_millis(ms)
+    }
+
+    /// `wrapped` without the second try. A `422` (key id unknown: not processed) tries the spare.
+    fn wrapped_once(
         &self,
         line: &dyn Transport,
         method: &str,
@@ -94,7 +119,7 @@ impl Ohttp {
             return Err("no OHTTP key pinned for this hub".into());
         }
         let started = Instant::now();
-        let plain = encode_request(method, path, headers, body)?;
+        let plain = encode_request(method, path, headers, body, self.date())?;
         let outer = [("content-type".to_owned(), api::OHTTP_REQUEST_TYPE.to_owned())];
         for config in &self.configs {
             let client = ::ohttp::ClientRequest::from_encoded_config(config).map_err(|e| format!("ohttp: {e}"))?;
@@ -131,13 +156,28 @@ impl Ohttp {
     }
 }
 
+fn wall_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// The hub's time an inner `503` tells: the request's `Date` was outside its window, nothing was processed (spec 4.1).
+pub fn clock_told(response: &Response) -> Option<u64> {
+    (response.status == 503).then(|| oyip::net::request::clock_of(&response.body)).flatten()
+}
+
 /// A request as Binary HTTP with its `Date` (spec 4.1: replay), zero padded so that wrapped it fills a bucket.
-pub fn encode_request(method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Vec<u8>, String> {
+pub fn encode_request(
+    method: &str,
+    path: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    date: SystemTime,
+) -> Result<Vec<u8>, String> {
     let mut message = ::bhttp::Message::request(method.into(), b"https".to_vec(), Vec::new(), path.into());
     for (name, value) in headers {
         message.put_header(name.to_ascii_lowercase(), value.as_bytes());
     }
-    message.put_header("date", ::httpdate::fmt_http_date(std::time::SystemTime::now()));
+    message.put_header("date", ::httpdate::fmt_http_date(date));
     message.write_content(body);
     let mut out = Vec::new();
     message.write_bhttp(::bhttp::Mode::KnownLength, &mut out).map_err(|e| format!("bhttp: {e}"))?;

@@ -125,25 +125,22 @@ fn two_demo_clients_talk_both_ways_and_in_a_group() {
 }
 
 /// A hub whose clock is more than the OHTTP window off from the phone's (Oy#2: a hub's or a phone's clock set wrong):
-/// a Yo wrapped then is refused as "later", never for good. It waits in the sender's outbox, nothing dropped, and
-/// arrives once the clocks agree again.
+/// a wrapped request is refused as "later" with the hub's time, never for good; the client dates it by that time and
+/// it goes at once. Nothing dropped, ahead or behind, and again once the clocks agree.
 #[test]
-fn a_yo_through_ohttp_while_the_hub_clock_is_minutes_off_waits_and_arrives() {
+fn a_yo_through_ohttp_while_the_hub_clock_is_minutes_off_arrives() {
     let (url, zk, hub) = hub_handle();
     let mut a = ohttp_client(&url, "ALICEALICE", &zk);
     let mut b = ohttp_client(&url, "BOBBYBOBBY", &zk);
     a.send("BOBBYBOBBY", Demo::Text("before".into())).unwrap();
     until(&mut b, |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "before"));
     let off = oyip::net::limits::OHTTP_SKEW_MS as i64 + 60_000;
-    for shift in [off, -off] {
+    for shift in [off, -off, 0] {
         hub.shift_clock(shift);
         let text = format!("while {shift} ms off");
-        let _ = a.send("BOBBYBOBBY", Demo::Text(text.clone()));
+        a.send("BOBBYBOBBY", Demo::Text(text.clone())).unwrap();
         assert_eq!((a.dropped(), a.drop_reasons()), (0, &[][..]), "{shift}: dropped by the sender");
-        assert_eq!(a.waiting(), 1, "{shift}: kept for later");
-        hub.shift_clock(0);
-        a.sync(0).unwrap();
-        assert_eq!(a.waiting(), 0, "{shift}: sent once the clocks agree");
+        assert_eq!(a.waiting(), 0, "{shift}: sent at once, dated by the hub's time");
         until(&mut b, |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if *t == text));
     }
 }
