@@ -122,7 +122,8 @@ mod tests {
         let (params, key) = ca("intermediate");
         let intermediate = params.signed_by(&key, &root_issuer).unwrap();
         let issuer = Issuer::new(params, key);
-        let key = KeyPair::generate().unwrap();
+        // The credential is a P-256 key, as the device's (rcgen's default is P-384 since 0.14.11).
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let ids = ["test.app".into()];
         let challenge = b"fresh challenge";
         let now = crate::now_ms();
