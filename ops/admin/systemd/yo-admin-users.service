@@ -1,5 +1,5 @@
 [Unit]
-Description=Yo admin page: the users of both hubs
+Description=Oy admin page: the users of each environment's hub
 
 [Service]
 Type=oneshot
@@ -23,7 +23,7 @@ CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
 NoNewPrivileges=yes
 ProtectSystem=strict
 # The legacy hubs' databases where there are any (an Oy node: oy-deploy admin's drop-in adds its Murmur data dir).
-ReadWritePaths=-/var/lib/private/yo -/var/lib/private/yo-dev
+# Each environment's data dir: oy-deploy admin's drop-in (ReadWritePaths, the hub's user).
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

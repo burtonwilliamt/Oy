@@ -31,6 +31,8 @@ import unicodedata
 import urllib.request
 
 ADMIN_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ADMIN_DIR)
+from testing import write_config  # noqa: E402
 HOUR, DAY = 3600_000, 86400_000
 
 SCHEMA = """
@@ -100,7 +102,7 @@ def skeleton(name: str) -> str:
 
 
 def names(rng: random.Random, n: int) -> list:
-    out, seen = [], {"YOGPT", "PING"}
+    out, seen = [], {"CHATBOT", "PING"}
     while len(out) < n:
         r = rng.random()
         base = rng.choice(JAPANESE if r < 0.3 else FIRST)
@@ -167,8 +169,8 @@ CRASHES = [
                "details": "APNs 500 {\"reason\":\"InternalServerError\"}"}),
     ("crash", {"exception": "EXC_BAD_ACCESS (SIGBUS)", "frames": "0  libswiftCore  swift_retain + 12\n1  Yo  ImageCache.thumbnail(for:) + 210"}),
 ]
-RESERVED = [("Yo", "the app"), ("YoGPT", "our bot"), ("STATUS", "ours"), ("admin", "staff"), ("support", "staff"),
-            ("help", "staff"), ("team", "staff"), ("official", "impersonation"), ("justyo", "domain"), ("apple", "brand"),
+RESERVED = [("Yo", "the app"), ("Chatbot", "our bot"), ("STATUS", "ours"), ("admin", "staff"), ("support", "staff"),
+            ("help", "staff"), ("team", "staff"), ("official", "impersonation"), ("example", "domain"), ("apple", "brand"),
             ("google", "brand"), ("root", "system"), ("security", "staff"), ("null", "system"), ("moderator", "staff"),
             ("press", "staff"), ("billing", "scam bait"), ("verified", "impersonation")]
 
@@ -235,7 +237,7 @@ def make_hub(path: str, rng: random.Random, now: int, n_users: int, live: bool) 
             db.execute("INSERT INTO account_attestation VALUES (?,?,?,?,?,?)", (uid, "failed" if failed else "attested", platform,
                        reason, level, start + at_rng.randint(0, max(1, now - start))))
     # The bots.
-    for name, app in (("YoGPT", "yogpt/" + time.strftime("%Y%m%d%H%M", time.gmtime((now - 26 * HOUR) / 1000))), ("PING", "cli/7")):
+    for name, app in (("Chatbot", "chatbot/" + time.strftime("%Y%m%d%H%M", time.gmtime((now - 26 * HOUR) / 1000))), ("PING", "cli/7")):
         uid = rid(rng)
         db.execute("INSERT INTO account VALUES (?,?,?)", (uid, rid(rng, 32), now - 28 * DAY))
         db.execute("INSERT INTO account_name VALUES (2,?,?,?)", (skeleton(name).encode(), uid, name))
@@ -321,7 +323,7 @@ def make_hub(path: str, rng: random.Random, now: int, n_users: int, live: bool) 
         kinds = [("yo-in", 6 if live else 1), ("media-in", 1.2 if live else 0.2), ("group-create", 0.05 if live else 0.01)]
         if apart:
             kinds.append(("yo-in-bot", 1.5 if live else 0.3))
-            kinds += [("bot-yo", 0.8 if live else 0.1), ("bot-media", 0.4), ("bot-media:YoGPT", 0.3), ("bot-media:PING", 0.1)]
+            kinds += [("bot-yo", 0.8 if live else 0.1), ("bot-media", 0.4), ("bot-media:Chatbot", 0.3), ("bot-media:PING", 0.1)]
         for kind, rate in kinds:
             n = sum(rng.random() < rate * busy / 3 for _ in range(3))
             if n:
@@ -482,7 +484,7 @@ class FakeServer:
     def __init__(self, rng):
         self.rng, self.cpu, self.rx, self.tx, self.boot = rng, 9.0, 41_822_331_904, 12_904_118_272, time.time() - 6 * 86400 - 5 * 3600
 
-    def stats(self):
+    def stats(self, hub="live"):
         r = self.rng
         self.cpu = min(95, max(2, self.cpu + r.gauss(0, 4)))
         rx_s, tx_s = abs(r.gauss(180_000, 90_000)), abs(r.gauss(95_000, 50_000))
@@ -497,13 +499,15 @@ class FakeServer:
             "disk": {"total": 160 << 30, "used": int(38.4 * (1 << 30)), "free": int(121.6 * (1 << 30))},
             "network": {"rx_per_s": rx_s, "tx_per_s": tx_s, "rx": self.rx, "tx": self.tx},
             "reboot": {"needed": False, "packages": []},
+            "env": hub,
             "hub": {**unit(time.time() - 4 * 3600 - 1200, 61 << 20), "version": "3cf0c99 2026-11-19T13:02:00Z"},
-            "hub_dev": unit(time.time() - 26 * 3600, 23 << 20),
+            "hubs": {other: unit(time.time() - 26 * 3600, 23 << 20) for other in ("live", "dev") if other != hub},
             "tunnel": unit(self.boot, 38 << 20, 1),
             "failed_units": 0,
-            **self.mesh(),
-            "nodes": self.nodes(),
-            "yogpt": unit(time.time() - 26 * 3600, 112 << 20),
+            # The demo's dev environment is one node beside live's mesh of three, without node stats.
+            **(self.mesh() if hub == "live" else {"mesh": {"node": "fsn1", "version": "0.1.0", "at_ms": int(time.time() * 1000), "peers": {}}}),
+            "nodes": self.nodes() if hub == "live" else [],
+            "services": [{"label": "Chatbot", **unit(time.time() - 26 * 3600, 112 << 20)}] if hub == "live" else [],
             # The last hour, a point a minute, as admin.remember keeps it.
             "history": self.history(),
             # The last 24 hours, a point a quarter of an hour, as admin.remember_day keeps it.
@@ -512,35 +516,14 @@ class FakeServer:
         }
 
     def mesh(self):
-        import admin
+        """The mesh as oy_status.py writes it (members by zone), each line its round trips as the nodes measure them."""
         now = int(time.time() * 1000)
-        end = now // 60000
-        nodes = ("fsn1", "nrt", "ord")  # as oy_status.py names an Oy mesh's members: by zone
-        if getattr(self, "mesh_end", None) != end:
-            links = {}
-            for i, source in enumerate(nodes):
-                for j, dest in enumerate(nodes):
-                    if i == j:
-                        continue
-                    rtt, ok, fail = [], [], []
-                    base = {(0, 1): 252, (0, 2): 108, (1, 2): 139}[tuple(sorted((i, j)))]
-                    for m in range(end - 1439, end + 1):
-                        age = end - m
-                        gap = age >= 180 or 64 <= age < 68
-                        lost = 0 if gap else int((m + j * 17) % 173 < 3)
-                        ok.append(0 if gap else 60 - lost)
-                        fail.append(lost)
-                        rtt.append(None if gap else round(base + 6 * math.sin(m / 24 + j), 1))
-                    links[f"{source}>{dest}"] = {"rtt": rtt, "ok": ok, "fail": fail}
-            self.mesh_past = admin.mesh_slots({"minutes": 1440, "end_min": end, "links": links})
-            self.mesh_end = end
-        views = {n: {} for n in nodes}
-        for link, series in self.mesh_past["links"].items():
-            source, dest = link.split(">")
-            for a, b, rtt in ((source, dest, series["slots"][-1][0]), (dest, source, series["slots"][-1][1])):
-                views[a][b] = {"online": rtt is not None, "rtt_ms": rtt, "last_ok_ms": now - 1000}
+        nodes = ("fsn1", "nrt", "ord")
+        base = {(0, 1): 252, (0, 2): 108, (1, 2): 139}
+        views = {a: {b: {"online": True, "rtt_ms": round(base[tuple(sorted((i, j)))] + self.rng.uniform(-3, 3), 1),
+                         "last_ok_ms": now - 1000} for j, b in enumerate(nodes) if j != i} for i, a in enumerate(nodes)}
         peers = {n: {**p, "view": views[n]} for n, p in views[nodes[0]].items()}
-        return {"mesh": {"node": nodes[0], "version": "0.1.0", "at_ms": now, "peers": peers}, "mesh_history": self.mesh_past}
+        return {"mesh": {"node": nodes[0], "version": "0.1.0", "at_ms": now, "peers": peers}}
 
     def nodes(self):
         """Three nodes as oy_node_stats.py writes them (stats.json "nodes"): FSN1 leader, NRT and ORD learners."""
@@ -673,12 +656,10 @@ def main():
         with open(os.path.join(state, name), "w") as f:
             f.write(data if isinstance(data, str) else json.dumps(data))
 
-    os.makedirs(os.path.join(state, "replies"))
     write("hub.env", "YO_MIN_APP=" + ios(now - 7 * DAY) + "\n")
     write("hub-dev.env", "")
-    write("version-yogpt", "a1b2c3d " + time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime((now - 26 * HOUR + 120_000) / 1000)) + "\n")
-    os.makedirs(os.path.join(state, "yogpt", "live"))
-    write("yogpt/live/stats.json", {"contacts": 87})
+    write("version-chatbot", "a1b2c3d " + time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime((now - 26 * HOUR + 120_000) / 1000)) + "\n")
+    write("chatbot.json", {"contacts": 87})
     hub_hex = lambda b: b.hex().upper()  # noqa: E731
     write("feedback-done.json", [])
     today = now // DAY
@@ -728,7 +709,6 @@ def main():
     write("queue.json", {"live": {"hours": {str(h): queue_at(h) for h in range(now // HOUR - 47, now // HOUR)},
                                   "days": {str(d): queue_at(d) for d in range(today - 30, today)}}})
     # The active users and the queue into the hubs' levels, as migrate_levels.py brought the JSON of before.
-    sys.path.insert(0, ADMIN_DIR)
     import migrate_levels  # noqa: E402
     for hub_name, path in paths.items():
         with sqlite3.connect(path) as db:
@@ -745,15 +725,18 @@ def main():
         # admin.py's required settings: unusable values, never a real secret; authentication is replaced below.
         "ADMIN_USER": "demo", "ADMIN_PASSWORD_HASH": "disabled$0$0$0$AA==$AA==", "ADMIN_SESSION_KEY": os.urandom(32).hex(),
         "ACCESS_TEAM": "demo.invalid", "ACCESS_AUD": "demo", "ADMIN_ORIGIN": f"http://{args.host}:{args.port}",
-        "ADMIN_LISTEN": args.host, "ADMIN_PORT": str(args.port), "YO_ADMIN_TOKEN": "",
-        "YO_HUB_URL": "http://demo.invalid", "YO_HUB_DEV_URL": "http://demo.invalid",
+        "ADMIN_LISTEN": args.host, "ADMIN_PORT": str(args.port),
         "STATE_DIRECTORY": state, "ADMIN_USERS_FILE": os.path.join(state, "users.json"),
         "ADMIN_REQUEST_FILE": os.path.join(state, "want"),
-        "YOGPT_REPLIES": os.path.join(state, "replies"), "YO_HUB_DB": paths["live"], "YO_HUB_DEV_DB": paths["dev"],
-        "YO_HUB_ENV_FILE": os.path.join(state, "hub.env"), "YO_HUB_DEV_ENV_FILE": os.path.join(state, "hub-dev.env"),
-        "YOGPT_STATS_PATTERN": os.path.join(state, "yogpt", "{}", "stats.json"),
-        "YOGPT_VERSION_FILE": os.path.join(state, "version-yogpt"), "YO_HUB_VERSION_FILE": os.path.join(state, "version"),
-        "YO_ADMIN_INTERNAL_USERS": live["internal"].hex(),
+        # The example's two environments (admin.example.toml) on the fake databases; no hub is ever reached.
+        "ADMIN_CONFIG": write_config(state, live={
+            "hub_url": "http://demo.invalid", "data": paths["live"], "env_file": os.path.join(state, "hub.env"),
+            "status_dir": state, "services": {
+                "db": os.path.join(state, "services.sqlite"), "units": [{"label": "Chatbot", "unit": "chatbot.service"}],
+                "contacts_file": os.path.join(state, "chatbot.json"),
+                "version_file": os.path.join(state, "version-chatbot"), "version_app": "chatbot"}},
+            dev={"hub_url": "http://demo.invalid", "data": paths["dev"], "env_file": os.path.join(state, "hub-dev.env"),
+                 "status_dir": state}),
     }
     os.environ.update(env)
 
@@ -762,7 +745,6 @@ def main():
         raise OSError("demo: no network")
     urllib.request.urlopen = no_network
 
-    sys.path.insert(0, ADMIN_DIR)
     import users as collector_module  # noqa: E402
     import admin  # noqa: E402
 

@@ -52,10 +52,9 @@ const zoneCity = (zone) => {
   const z = String(zone || "?"), [head, ...rest] = z.split("/"), city = ZONE_CITY[head.toLowerCase()];
   return city ? city + (rest.length ? " " + rest.join("/") : "") : z.toUpperCase();
 };
-// The legacy yo-mesh's names (its history and sites), by city too.
-const MESH_SHORT = { "yo-falkenstein": "Falkenstein", "yo-ohio": "Ohio", "yo-tokyo": "Tokyo" };
-const meshShort = (n) => MESH_SHORT[n] || zoneCity(n.replace(/^yo-/, ""));
-const meshZone = (n) => (MESH_SHORT[n] ? "" : n.replace(/^yo-/, "").toLowerCase());
+// The mesh's members are named by zone (oy_status.py): by city, the zone small under it.
+const meshShort = (n) => zoneCity(n);
+const meshZone = (n) => String(n).toLowerCase();
 const meshView = (m, now) => {
   if (!m) return null;
   const fresh = now - (m.at_ms || 0) < 10000;
@@ -104,44 +103,6 @@ const userRttView = (buckets, names, region, formatShare) => {
     ...RTT_BUCKETS.map((label, j) => ({ label, value: buckets[i][j] }))] });
   return { values, tip };
 };
-const meshHistoryView = history => {
-  const nodes = Object.keys(MESH_SHORT);
-  const fmt = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
-  const clock = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
-  return [[0, 1], [0, 2], [1, 2]].map(([a, b]) => {
-    const from = nodes[a], to = nodes[b], label = meshShort(from) + "–" + meshShort(to);
-    const series = history?.links[[from, to].join(">")];
-    if (!series?.slots?.length) return { label };
-    const { first_min: first, slots } = series;
-    const start = history.end_min - history.minutes + 1;
-    const offset = Math.floor((first - start) / history.step);
-    const tip = i => {
-      const [out, back, fail, gaps] = slots[i];
-      const min = start + (offset + i) * history.step;
-      return { head: fmt.formatRange(Math.max(first, min) * 60000, Math.min(min + history.step - 1, history.end_min) * 60000),
-        rows: [{ section: label }, ...[[from, to, out], [to, from, back]].map(([a, b, ms]) => ({
-          label: meshShort(a) + " → " + meshShort(b), value: ms == null ? "–" : ms + " ms" })),
-          { label: "Failed pings", value: fail }, { label: "Gap minutes", value: gaps }] };
-    };
-    return { label, tip, since: first > start && clock.format(first * 60000), offset,
-      rtt: slots.map(([a, b]) => a == null ? b : b == null ? a : Math.max(a, b)),
-      fail: slots.map(s => s[2]), gaps: slots.map(s => s[3]) };
-  });
-};
-// Per site: the hub's own counts (hub_stat_minute, 144 ten-minute slots over 24 h, oldest first) summed into 24 hourly
-// bars as on the other cards; only sites with data.
-const HUB_SITES = [["falkenstein", "Falkenstein"], ["ohio", "Ohio"], ["tokyo", "Tokyo"]];
-const hubSitesView = (hubs, now) => {
-  const start = Math.floor(now / 60000) - 1439;
-  return HUB_SITES.map(([name, label]) => {
-    const series = hubs?.[name] || hubs?.["yo-" + name];
-    if (!series || !Object.keys(series).length) return null;
-    const add = (...keys) => Array.from({ length: 24 }, (_, h) => keys.reduce((n, k) => n + (series[k] || []).slice(6 * h, 6 * h + 6).reduce((a, b) => a + b, 0), 0));
-    const total = (k) => (series[k] || []).reduce((a, b) => a + b, 0);
-    return { name, label, series, total, start, accepted: add("accepted"), delivered: add("delivered"),
-      pushOk: add("push-ok-apns", "push-ok-fcm"), pushFail: add("push-fail-apns", "push-fail-fcm") };
-  }).filter(Boolean);
-};
 // </mesh-history-view>
 // <node-stats-view> Every node's own numbers (stats.json "nodes", oy_node_stats.py on each), pure
 // (ops/admin/test_nodes.py runs it in node): the app-reported round trips per continent over all nodes and per node,
@@ -173,7 +134,7 @@ const nodeStatsView = (nodes, now) => {
       lag: n.lag ?? null, heard: n.leader_heard_ms ?? null, errors: n.errors || {},
       regions: Object.entries(RTT_REGIONS).map(([r, label]) => regionRow([n], r, label)).filter(Boolean),
       start: p.start_min ?? null, step: p.step || 10,
-      edge: { last: p.last?.warm ?? null, cold: p.last?.cold ?? null, colo: p.last?.colo || null, error: p.last?.error || null, slots: slots(p.edge), fails: fails(p.edge) },
+      edge: { host: (() => { try { return new URL(p.url).host; } catch { return null; } })(), last: p.last?.warm ?? null, cold: p.last?.cold ?? null, colo: p.last?.colo || null, error: p.last?.error || null, slots: slots(p.edge), fails: fails(p.edge) },
       mesh: leader && leader !== n ? { to: nodeLabel(leader), last: p.last?.mesh?.[leader.id] ?? null, slots: slots(toLeader), fails: fails(toLeader) } : null,
       peers: Object.entries(p.last?.mesh || {}).map(([id, ms]) => ({ id, label: nodeLabel(list.find((m) => m.id === id) || { id }), ms })) };
   });
@@ -224,7 +185,7 @@ if (document.body.classList.contains("login")) {
   const part = (fn) => { try { fn(); } catch (e) { console.warn(e); } };
   const state = (id, cls) => { $(id).classList.remove("ok", "bad", "warn"); if (cls) $(id).classList.add(cls); };
   // Summarize the four service indicators in the header.
-  const SVCS = [["t-hub", "Hub"], ["t-dev", "Dev"], ["t-tunnel", "Tunnel"], ["t-cli", "CLI"]];
+  const SVCS = [["t-hub", "Hub"], ["t-tunnel", "Tunnel"], ["t-bots", "Bots"]];
   // The mesh's services (each node's oy, a learner's tunnel connector), from every node's stats: [svcInfo id, name].
   let MESH_SVCS = [];
   // Each node's own warnings (disk, clock): nodeWarnings.
@@ -323,14 +284,20 @@ if (document.body.classList.contains("login")) {
     return r;
   };
 
-  // ---- the hub shown: live (default) or dev, remembered in this browser; key 0 switches ----------------------------
-  let which = "live", last = null, lastDone = new Set();
-  try { if (localStorage.getItem("hub") === "dev") which = "dev"; } catch {}
-  const switchHub = () => {
-    which = which === "live" ? "dev" : "live";
-    try { localStorage.setItem("hub", which); } catch {}
+  // ---- the environment shown (an Oy service: its hub, data and nodes), from the admin's configuration (the body's
+  // data-envs, the default first); the choice is remembered in this browser; the switcher in the top bar, key 0 the next.
+  const ENVS = (() => { try { const e = JSON.parse(document.body.dataset.envs || "[]"); return e.length ? e : null; } catch { return null; } })()
+    || [{ name: "live", label: "Live", bots: {}, services: [] }];
+  const envOf = (name) => ENVS.find((e) => e.name === name) || ENVS[0];
+  let which = ENVS[0].name, last = null, lastDone = new Set();
+  try { const saved = localStorage.getItem("env"); if (ENVS.some((e) => e.name === saved)) which = saved; } catch {}
+  const switchHub = (to) => {
+    const i = ENVS.findIndex((e) => e.name === which);
+    const next = typeof to === "string" ? to : ENVS[(i + 1) % ENVS.length].name;
+    if (next === which) return;
+    which = next;
+    try { localStorage.setItem("env", which); } catch {}
     devAsked = false;
-    drawHubCounts(null);
     tick();
     showHub();
     liveConnect();
@@ -338,13 +305,30 @@ if (document.body.classList.contains("login")) {
     refresh();
     if (location.pathname === "/support") supportRefresh();
   };
-  // The logo is the switch: "Yo" for live, "Dev" for dev.
+  // The logo names the environment (a click: the next one); the switcher beside it shows them all. Any but the default
+  // in the other accent colour, so the default is never mistaken for another.
   function showHub() {
-    set("hub-word", which === "dev" ? "Dev" : "Yo");
-    document.body.classList.toggle("dev", which === "dev");
+    const env = envOf(which);
+    set("hub-word", env.label);
+    $("hub-word").classList.toggle("long", env.label.length > 4);
+    document.body.classList.toggle("alt-env", which !== ENVS[0].name);
+    document.title = `${env.label} · Oy admin`;
+    const sw = $("env-switch");
+    if (sw) {
+      sw.hidden = ENVS.length < 2;
+      sw.replaceChildren(...ENVS.map((e) => {
+        const b = el("button", e.name === which ? "on" : "", e.label);
+        b.type = "button";
+        b.setAttribute("role", "tab");
+        b.setAttribute("aria-selected", String(e.name === which));
+        b.title = e.name;
+        b.addEventListener("click", () => switchHub(e.name));
+        return b;
+      }));
+    }
   }
   showHub();
-  $("hub-word").addEventListener("click", switchHub);
+  $("hub-word").addEventListener("click", () => switchHub());
   const setRange = (r) => {
     if (r === range) return;
     range = r;
@@ -369,7 +353,7 @@ if (document.body.classList.contains("login")) {
   let srvNow = null, updData = null;
   // The tab's title counts only what does not run (a service down), never reports or crash groups.
   const svcDown = {};
-  const drawTitle = () => { const n = Object.values(svcDown).filter(Boolean).length; document.title = n ? `(${n} down) Yo admin` : "Yo admin"; };
+  const drawTitle = () => { const n = Object.values(svcDown).filter(Boolean).length, t = `${envOf(which).label} · Oy admin`; document.title = n ? `(${n} down) ${t}` : t; };
   const service = (id, u) => {
     u = u || {};
     const ok = u.state ? u.state === "active" : null;
@@ -406,11 +390,15 @@ if (document.body.classList.contains("login")) {
     }
     svcSum();
   };
-  // CLI: YoGPT.
-  function drawCli() {
-    const y = svcInfo.yogpt;
-    state("t-cli", y?.ok === false ? "bad" : y?.ok ? "ok" : null);
-    svcInfo.cli = { parts: [["YoGPT", y]] };
+  // Bots: the selected environment's bot services (its [environment.services] units); the chip hidden without any.
+  // OTHER_HUBS: the other environments' hubs on this server, listed in Status.
+  let OTHER_HUBS = [];
+  function drawBots(units, hubs) {
+    const parts = (units || []).map((u, i) => { service(`bot${i}`, u); return [u.label, svcInfo[`bot${i}`]]; });
+    $("t-bots").hidden = !parts.length;
+    state("t-bots", !parts.length ? null : parts.some(([, p]) => p?.ok === false) ? "bad" : parts.every(([, p]) => p?.ok) ? "ok" : null);
+    svcInfo.bots = { parts };
+    OTHER_HUBS = Object.entries(hubs || {}).map(([name, u]) => { service(`hub:${name}`, u); return [`hub:${name}`, `Hub ${envOf(name).label}`]; });
   }
   let meshNow = null, meshPending = false;
   const MESH_AT = [[150, 50], [56, 150], [244, 150]];
@@ -461,7 +449,7 @@ if (document.body.classList.contains("login")) {
     const hub = which;
     let s;
     try {
-      const r = await fetch(hub === "dev" ? "/stats.json?hub=dev" : "/stats.json", { cache: "no-store" });
+      const r = await fetch("/stats.json?" + new URLSearchParams({ hub }), { cache: "no-store" });
       if (r.status === 401 || r.status === 403) { location.reload(); return; }
       s = await r.json();
       $("stale").hidden = true;
@@ -499,20 +487,16 @@ if (document.body.classList.contains("login")) {
       service("hub", s.hub);
       set("foot-hub", version ? ` · hub ${version.split(" ")[0]}` : "");
     });
-    part(() => service("dev", s.hub_dev));
     part(() => service("tunnel", s.tunnel));
     part(() => {
-      service("yogpt", s.yogpt);
-      drawCli();
-      const people = last?.live?.yogpt_contacts;
-      if (s.yogpt?.state === "active" && people != null) svcInfo.yogpt.rows.push(["Knows", `${num(people)} people`]);
+      drawBots(s.services, s.hubs);
+      const people = last?.[which]?.bot_contacts;
+      if (people != null && svcInfo.bot0?.ok) svcInfo.bot0.rows.push(["Knows", `${num(people)} people`]);
     });
     part(() => drawMesh(s.mesh));
-    part(() => drawMeshHistory(s.mesh_history));
     part(() => drawNodeStats(s.nodes));
     part(() => meshServices(s.nodes));
-    if (hub === which) part(() => drawHubCounts(s.hubs));
-    else tick();
+    if (hub !== which) tick();
     redrawDetail(["server", "svc"]);
     if (firstSample && pinned?.dataset.detail) landing();
   }
@@ -957,7 +941,7 @@ if (document.body.classList.contains("login")) {
         detail.append(summary, ...i.rows.map(([label, value, cls]) => tipRow({ label, value, cls })));
         return detail;
       };
-      const rows = [["hub", "Hub"], ["dev", "Dev"], ["tunnel", "Tunnel"], ["yogpt", "YoGPT"]].map(svcRow);
+      const rows = [["hub", "Hub"], ...OTHER_HUBS, ["tunnel", "Tunnel"], ...(svcInfo.bots?.parts || []).map(([label], i) => [`bot${i}`, label])].map(svcRow);
       const meshRows = MESH_SVCS.length ? [tipRow({ section: "Mesh services" }), ...MESH_SVCS.map(svcRow)] : [];
       if (MESH_WARN.length) meshRows.unshift(tipRow({ section: "Node warnings" }), ...MESH_WARN.map((w) => tipRow({ label: w.label, value: w.text, cls: "warn" })));
       const u = updateDetails(), extra = el("details", "tip-details");
@@ -1188,7 +1172,7 @@ if (document.body.classList.contains("login")) {
     apple: '<path d="M12 7.5c-1.3-1.2-4.2-1.4-5.600.8C5 10.600 6 15.500 8 18c1 1.300 2 1.500 4 .8 2 .7 3 .5 4-.8 1.200-1.500 2-3.200 2.200-4.200-2-.8-2.700-3.300-1-5-1.300-1.500-3.500-1.500-5.200-.3z"/><path d="M12 7.5c0-2 1-3.500 3-4.500"/>',
     ios: '<rect x="6.5" y="2.5" width="11" height="19" rx="2.5"/><path d="M11 18.5h2"/>',
     android: '<path d="M5 17V11a7 7 0 0 1 14 0v6z"/><path d="M8 5 6.5 3M16 5l1.5-2"/><path d="M9.5 10v.5M14.5 10v.5"/>',
-    yogpt: '<rect x="4" y="7" width="16" height="12" rx="3"/><path d="M12 7V4"/><path d="M9 12.5v1M15 12.5v1"/>',
+    bot: '<rect x="4" y="7" width="16" height="12" rx="3"/><path d="M12 7V4"/><path d="M9 12.5v1M15 12.5v1"/>',
     cli: '<rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="m7 10 3 2.5L7 15"/><path d="M12.5 15h4"/>',
     lock: '<rect x="5" y="10.5" width="14" height="10" rx="2"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5"/>',
     shield: '<path d="M12 3 5 6v5.5c0 4.2 3 7.8 7 9.5 4-1.7 7-5.3 7-9.5V6z"/>',
@@ -1573,8 +1557,9 @@ if (document.body.classList.contains("login")) {
       const newest = !!band && !belowMin(u.app) && build(u.app) >= (newestRelease[platform] ?? Infinity);
       const app = tag(band ? (newest ? "newest" : age) : info?.label ?? "–", `app-pill ${band ? "release" : { update: "warn", current: "ok", fresh: "ok" }[appState(u.app, u.id)] || "muted"}`);
       if (band) app.style.setProperty("--release-color", band.color);
-      const known = ["ios", "android", "yogpt", "cli"].includes(platform), plat = el("span", known ? "uicons" : "muted", known ? null : "–");
-      if (known) plat.append(icon(platform, "", { ios: "iOS", android: "Android", yogpt: "Bot", cli: "CLI" }[platform]));
+      const bot = envOf(which).bots?.[platform], known = ["ios", "android"].includes(platform) || bot != null;
+      const plat = el("span", known ? "uicons" : "muted", known ? null : "–");
+      if (known) plat.append(bot != null ? icon(platform === "cli" ? "cli" : "bot", "", bot) : icon(platform, "", { ios: "iOS", android: "Android" }[platform]));
       cell(tr, plat, "group");
       hint(app, info ? [info.label, appTitle(u.app, u.id), band && `${age} old`, band?.behind && !newest ? `${num(band.behind)} builds behind the newest` : ""].filter(Boolean).join(" · ") : "Unknown build");
       cell(tr, app);
@@ -1641,7 +1626,7 @@ if (document.body.classList.contains("login")) {
     ["v-support", "Support", "chat", "The support chat: who wrote, open or answered, and the conversation"],
     ["v-errors", "Problems", "warn", "App problems grouped by cause, open first, with Done and Reopen"],
     ["v-reports", "Reports", "flag", "Reported users: how many reports, from how many installs, why; the raw table is under Database"],
-    ["v-services", "Services", "yogpt", "The bots: their traffic, and who they will Yo later (server/services/)"],
+    ["v-services", "Services", "bot", "The environment's bot services: their traffic, and who they will Yo later"],
   ];
   const VIEW_TABLE = { people: "account", "v-support": "support", "v-errors": "diag", "v-reports": "support_report", "v-services": "services_yos" };
   // What each table is for, from the hub's schema (server/hub/src/db.rs); "(?)" marks a guess.
@@ -2301,7 +2286,7 @@ if (document.body.classList.contains("login")) {
     peopleRequest = readUsers(hub, after);
     try { await peopleRequest; } finally { peopleRequest = null; }
     if (hub !== which) return refresh();
-    if (hub === "dev" && !devAsked && after === undefined && last && Date.now() - (last.dev_at || 0) >= 30000) {
+    if (hub !== ENVS[0].name && !devAsked && after === undefined && last && Date.now() - (last.collected?.[hub] || 0) >= 30000) {
       devAsked = true;
       return refresh((last.at || 0) + 1);
     }
@@ -2311,7 +2296,7 @@ if (document.body.classList.contains("login")) {
     if (!last) status.textContent = "Loading fresh data…";
     try {
       const query = new URLSearchParams();
-      if (hub === "dev") query.set("hub", hub);
+      if (hub !== ENVS[0].name) query.set("hub", hub);
       if (after !== undefined) query.set("after", after);
       const r = await fetch("/users.json" + (query.size ? "?" + query : ""), { cache: "no-store", headers: last && usersTag ? { "If-None-Match": usersTag } : {} });
       let changed = r.status !== 304;
@@ -2453,7 +2438,7 @@ if (document.body.classList.contains("login")) {
   // A release's build by its version and build ("1.0.0-RC36 (202611241344)", "Android 1.0.0-RC36 (…)"): the version
   // the app sent (Yo-App, spec 4.1) or users.py's RELEASES; any other dated build by its UTC minute ("Nov 24 07:54").
   const buildDate = (app) => {
-    const b = build(app), p = (app || "").split("/")[0], word = { ios: "", android: "Android ", yogpt: "Bot " }[p] ?? `${appInfo(app)?.label || p} `;
+    const b = build(app), p = (app || "").split("/")[0], word = { ios: "", android: "Android " }[p] ?? (envOf(which).bots?.[p] != null && p !== "cli" ? "Bot " : `${appInfo(app)?.label || p} `);
     if (!/^\d{12}$/.test(b)) return app === "unknown" ? "unknown" : `${word || "iOS "}${b}`.trim();
     const mon = new Date(Date.UTC(2000, +b.slice(4, 6) - 1, 1)).toLocaleDateString("en", { month: "short", timeZone: "UTC" });
     return `${word}${mon} ${+b.slice(6, 8)} ${b.slice(8, 10)}:${b.slice(10, 12)}`;
@@ -2541,7 +2526,7 @@ if (document.body.classList.contains("login")) {
     // then the day's last), else the admin's own hours (48) and days (the day's at its next midnight, today's now).
     const t = today0(), h1 = Math.floor(Date.now() / 3600000), at = new Map();
     const days = { ...(h.build_days || {}) };
-    if (Array.isArray(h.apps_today) && h.apps_today.length) days[t] = Object.fromEntries(h.apps_today.filter(([a]) => !String(a).startsWith("cli/")));
+    if (Array.isArray(h.apps_today) && h.apps_today.length) days[t] = Object.fromEntries(h.apps_today.filter(([a]) => String(a).split("/")[0] !== "cli"));
     for (const [d, row] of Object.entries(days)) if (+d <= t) at.set(Math.min((+d + 1) * 24, h1), row);
     for (const [x, row] of Object.entries(h.build_hours || {})) at.set(+x, row);
     for (const [x, row] of Object.entries(h.build_levels || {})) at.set(+x, row);
@@ -2894,51 +2879,6 @@ if (document.body.classList.contains("login")) {
     if (tip) hoverTip(s, values.length, tip, (k) => [...s.children].forEach((r, j) => r.classList.toggle("on", j === k)));
     return s;
   };
-  const syncBuckets = [["sync-lt250", "<250 ms"], ["sync-lt500", "<500 ms"], ["sync-lt1000", "<1,000 ms"],
-    ["sync-lt5000", "<5,000 ms"], ["sync-ge5000", "≥5,000 ms"]];
-  let previousHubCounts;
-  const SLOT_TIME = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
-  // Per site: accepted Yos, delivered Yos and pushes (failed ones red on top) as the cards' rows; the hub's other
-  // counts (peer hits, replication, delivery checks, push failure reasons) in each row's hover. Sites without data
-  // stay out, the section with none.
-  function drawHubCounts(hubs) {
-    const key = JSON.stringify(hubs || {});
-    if (previousHubCounts === key) return;
-    previousHubCounts = key;
-    const area = $("mesh-hubs"), sites = hubSitesView(hubs, Date.now());
-    area.hidden = !sites.length;
-    area.replaceChildren(...sites.map(site => {
-      const { total, label } = site, buckets = syncBuckets.map(([k]) => total(k)), samples = buckets.reduce((a, b) => a + b, 0);
-      let seen = 0;
-      const median = samples ? syncBuckets[buckets.findIndex(n => (seen += n) * 2 >= samples)][1] : "–";
-      const push = (outcome, service) => total("push-" + outcome + "-" + service);
-      // TRANSITION(#15): the checks go with the hub's delivery checker.
-      const reasons = ["unregistered", "auth", "throttled", "server", "network", "other"], checks = ["mesh-stuck", "mesh-ack-lost", "mesh-dup", "mesh-expired"];
-      const details = { head: label + " · 24 h", rows: [
-        { label: "Accepted Yos", value: num(total("accepted")) }, { label: "Acknowledged envelopes", value: num(total("delivered")) },
-        ...["apns", "fcm"].map((s, i) => ({ label: ["APNs", "FCM"][i] + " ok / fail", value: num(push("ok", s)) + " / " + num(push("fail", s)) })),
-        { label: "Fetches with peer items", value: num(total("peer-hit")) }, { label: "Peer-only envelopes", value: num(total("peer-items")) },
-        { label: "Fetches with a peer failure", value: num(total("peer-miss")) }, { label: "Incoming replicated envelopes", value: num(total("sync-in")) },
-        { section: "Replication delay" }, { label: "Median", value: median },
-        ...["<250 ms", "250–499 ms", "500–999 ms", "1,000–4,999 ms", "≥5,000 ms"].map((label, i) => ({ label, value: num(buckets[i]) })),
-        { section: "Delivery checks" }, ...[...checks, "mesh-check-skip"].map(label => ({ label, value: num(total(label)), cls: checks.includes(label) && total(label) ? "bad" : "" })),
-        { section: "Push failures" }, ...["apns", "fcm"].flatMap(service => reasons.map(reason => [service, reason]))
-          .filter(([service, reason]) => total("push-fail-" + service + "-" + reason))
-          .map(([service, reason]) => ({ label: (service === "apns" ? "APNs " : "FCM ") + reason, value: num(total("push-fail-" + service + "-" + reason)) }))] };
-      const tip = i => ({ head: SLOT_TIME.formatRange((site.start + i * 60) * 60000, (site.start + i * 60 + 59) * 60000), rows: [{ section: label },
-        { ico: "send", label: "Accepted", value: num(site.accepted[i]) }, { ico: "check", label: "Delivered", value: num(site.delivered[i]) },
-        { label: "Pushes ok", value: num(site.pushOk[i]) }, { label: "Pushes failed", value: num(site.pushFail[i]), cls: site.pushFail[i] ? "bad" : "" }] });
-      const sum = values => values.reduce((a, b) => a + b, 0), fails = sum(site.pushFail);
-      const box = el("div", "mesh-site"), head = el("h3", "", label + " · 24 h");
-      box.append(hint(head, details), sparkRows([
-        { ico: "send", label: "Accepted", value: num(sum(site.accepted)), values: site.accepted, scls: "cool", tip, title: details },
-        { ico: "check", label: "Delivered", value: num(sum(site.delivered)), values: site.delivered, scls: "cool", tip, title: details },
-        { ico: "chat", label: "Pushes", value: num(sum(site.pushOk) + fails), cls: fails ? "warn" : "",
-          values: site.pushOk, top: site.pushFail, scls: "cool", tip, title: details },
-      ]));
-      return box;
-    }));
-  }
   const meshSeries = (label, value, chart) => {
     const row = el("div", "mesh-series");
     row.append(el("span", "", label), el("span", "mesh-share", value), chart);
@@ -2969,7 +2909,17 @@ if (document.body.classList.contains("login")) {
   const drawNodeStats = (list) => {
     const v = nodeStatsView(list, Date.now());
     nodeStatsOn = !!v;
-    if (!v) return;
+    if (!v) {
+      // An environment without node stats (or none answers): the card's own rows again, from the collector's counts.
+      if (previousNodeStats !== undefined) {
+        previousNodeStats = undefined;
+        $("mesh-users").replaceChildren();
+        $("mesh-users-box").hidden = true;
+        $("mesh-users-box").querySelector("h3").textContent = "User round trips under 100 ms";
+        if (last) part(() => drawUserRtt(last[which]));
+      }
+      return;
+    }
     const key = JSON.stringify(list);
     if (key === previousNodeStats) return;
     previousNodeStats = key;
@@ -3006,7 +2956,7 @@ if (document.body.classList.contains("login")) {
       const slotHead = (i) => (n.start == null ? "" : SLOT_TIME.formatRange((n.start + i * n.step) * 60000, (n.start + (i + 1) * n.step - 1) * 60000));
       const probeTip = (label, values) => (i) => ({ head: slotHead(i), rows: [{ section: `${n.label} · ${label}` }, { label: "Average", value: ms(values[i]) }] });
       const edge = meshSeries(`· Edge ${n.edge.colo || ""}`.trimEnd(), n.edge.error ? "fail" : ms(n.edge.last), traceSvg(n.edge.slots, probeTip("through Cloudflare", n.edge.slots)));
-      out.push(hint(edge, { head: `${n.label} → hub.justyo.app through Cloudflare`, note: "Once a minute from the node itself: what a user near it waits for one request on an open connection.",
+      out.push(hint(edge, { head: `${n.label} → ${n.edge.host || "the public name"} through Cloudflare`, note: "Once a minute from the node itself: what a user near it waits for one request on an open connection.",
         rows: [{ label: "Warm (latest)", value: ms(n.edge.last) }, { label: "New connection", value: ms(n.edge.cold) }, { label: "Data centre", value: n.edge.colo || "–" },
           { label: "Failed (24 h)", value: num(n.edge.fails), cls: n.edge.fails ? "bad" : "" }, ...(n.edge.error ? [{ label: "Error", value: n.edge.error, cls: "bad" }] : [])] }));
       if (n.mesh) {
@@ -3045,58 +2995,6 @@ if (document.body.classList.contains("login")) {
       return [meshSeries(label, pctText(100 * (all[0] + all[1]) / reports), sparkBars(values, "", tip, null, null, 100))];
     }));
     $("mesh-users-box").hidden = !$("mesh-users").children.length;
-  };
-  let meshHistoryEnd;
-  // Mesh RTT: per link a row with its last round trip and its line over 24 h; failed pings: per link a row with the
-  // count and its bars, gap minutes marked yellow on top. Links without data stay out, a section with none too.
-  const drawMeshHistory = history => {
-    const end = history?.end_min ?? null;
-    if (meshHistoryEnd === end) return;
-    const rtts = [], losses = [], sum = values => values.reduce((a, b) => a + (b || 0), 0);
-    for (const link of meshHistoryView(history)) {
-      if (!link.rtt) continue;
-      const values = link.rtt.filter(v => v != null), heads = link.rtt.map((_, i) => link.tip(i).head);
-      const lastAt = link.rtt.findLastIndex(v => v != null);
-      let line = null;
-      if (values.length) {
-        const lo = Math.min(...values), hi = Math.max(...values);
-        line = svg("svg", { class: "spark mesh-trace", viewBox: "0 0 140 28", preserveAspectRatio: "none" });
-        // Placed on the 24 h axis like the failed-ping bars; a sample with no neighbour is a dot, as a path of one
-        // point draws nothing.
-        let path = "";
-        const slots = link.offset + link.rtt.length;
-        link.rtt.forEach((v, i) => {
-          if (v == null) return;
-          const x = 140 * (link.offset + i + 0.5) / slots, y = hi === lo ? 14 : 25 - 22 * (v - lo) / (hi - lo);
-          path += (link.rtt[i - 1] == null ? "M" : "L") + x + " " + y + " ";
-          if (link.rtt[i - 1] == null && link.rtt[i + 1] == null) line.append(svg("circle", { cx: x, cy: y, r: 2 }));
-        });
-        if (path.includes("L")) line.append(svg("path", { d: path }));
-        hoverTip(line, slots, i => i >= link.offset && link.tip(i - link.offset));
-      }
-      const plot = historyPlot(Array(link.offset).fill(null).concat(link.rtt), Array(link.offset).fill("").concat(heads), "cool", true);
-      const now = lastAt >= 0 ? link.tip(lastAt).rows.slice(1, 3) : [];
-      rtts.push({ ico: "speed", label: link.label, value: lastAt >= 0 ? Math.round(link.rtt[lastAt]) + " ms" : "–", node: line || el("span"),
-        title: { head: "Mesh RTT · " + link.label, nodes: plot ? [plot] : [], rows: [{ section: "Latest" }, ...now,
-          { section: "24 h" }, { label: "Lowest", value: values.length ? Math.round(Math.min(...values)) + " ms" : "–" },
-          { label: "Highest", value: values.length ? Math.round(Math.max(...values)) + " ms" : "–" }] } });
-      const fails = sum(link.fail), gaps = sum(link.gaps);
-      const loss = sparkBars(Array(link.offset).fill(null).concat(link.fail), "hot", i => i >= link.offset && link.tip(i - link.offset));
-      link.gaps.forEach((n, i) => {
-        if (!n) return;
-        const bar = loss.children[i + link.offset], group = svg("g");
-        bar.replaceWith(group);
-        group.append(bar, svg("rect", { class: "gap-mark", x: bar.getAttribute("x"), width: bar.getAttribute("width"), y: 0, height: 5 }));
-      });
-      losses.push({ ico: "warn", label: link.label, value: num(fails) + (gaps ? " / " + num(gaps) : ""), cls: fails || gaps ? "warn" : "", node: loss,
-        title: { head: "Failed pings · " + link.label, rows: [{ label: "Failed pings", value: num(fails) }, { label: "Gap minutes", value: num(gaps) },
-          ...(link.since ? [{ label: "Recorded since", value: link.since }] : [])] } });
-    }
-    $("mesh-rtts").replaceChildren(sparkRows(rtts));
-    $("mesh-loss").replaceChildren(sparkRows(losses));
-    $("mesh-rtt-box").hidden = !rtts.length;
-    $("mesh-loss-box").hidden = !losses.length;
-    meshHistoryEnd = end;
   };
   // A sparkline of stacked bars: per slot the series (each 0 to 100) one on the other from the bottom.
   const stackBars = (series, colors, tip) => {
@@ -3364,7 +3262,7 @@ if (document.body.classList.contains("login")) {
         dcard("Unattended upgrades", null, el("pre", "dlog", u.unattended || "Unknown")),
       ];
     },
-    svc: () => [["hub", "Hub"], ["dev", "Dev"], ["tunnel", "Tunnel"], ["cli", "CLI"]].map(([id, name]) => {
+    svc: () => [["hub", "Hub"], ...OTHER_HUBS, ["tunnel", "Tunnel"], ...(svcInfo.bots?.parts?.length ? [["bots", "Bots"]] : [])].map(([id, name]) => {
       const info = svcInfo[id], body = [], chip = $(`t-${id}`);
       if (info?.parts) for (const [n, p] of info.parts) body.push(el("div", `hc-sub ${p?.ok ? "ok" : "bad"}`, n), kvRows(p?.rows || [["State", "unknown"]]));
       else body.push(kvRows(info?.rows || [["State", "unknown"]]));
@@ -3567,7 +3465,7 @@ if (document.body.classList.contains("login")) {
   }
   const TITLE = { yc: "Yos", uc: "Accounts", md: "Media", gr: "Groups", sc: "Secured", pl: "Platforms", vr: "App", pr: "Problems", dl: "Speed", ps: "Push", server: "Server", upd: "Updates", svc: "Services" };
   const SLUG = { yc: "yos", uc: "accounts", md: "media", gr: "groups", sc: "secured", pl: "platforms", vr: "app", pr: "problems", dl: "speed", ps: "push",
-    cpu: "cpu", mem: "memory", disk: "disk", net: "lan", upd: "updates", "svc:hub": "hub", "svc:dev": "dev", "svc:tunnel": "tunnel", "svc:cli": "cli" };
+    cpu: "cpu", mem: "memory", disk: "disk", net: "lan", upd: "updates", "svc:hub": "hub", "svc:tunnel": "tunnel", "svc:bots": "bots" };
   const detailHosts = [$("grp-vr"), $("delivery-rows"), $("grp-pr"), $("uc-rows")];
   let detailPending = false;
   const drawDetail = () => {

@@ -1,0 +1,48 @@
+# The admin page's configuration: the environments (Oy services) it shows, the first the default. oy-deploy admin
+# writes /etc/oy/admin.toml from the services' TOMLs (each one's [admin] section, ops/deploy/oy-deploy.example.toml);
+# this example is what a checkout reads without ADMIN_CONFIG (the tests and dev/demo.py). No secrets here: a hub's
+# admin token is read from the admin's environment (token_var), which oy-deploy fills on the node from the hub's own
+# oy.env.
+
+tunnel_unit = "cloudflared.service"   # this server's tunnel connector (Status)
+reboot_timer = ""                     # a timer whose next run the Updates card shows; "" none
+
+[[environment]]
+name = "live"
+label = "Live"
+hub_url = "http://localhost:8080"
+token_var = "OY_ADMIN_TOKEN_LIVE"
+# admin_socket = "/run/oy/admin.sock"  # the hub's YO_ADMIN_SOCKET: its admin routes without the token (issue #20)
+data = "./hub.sqlite"                 # an Oy node's Murmur data dir (or a single SQLite file, for the tests)
+env_file = "./hub.env"
+unit = "oy.service"
+status_dir = "./status"
+node_stats = "./node.json"
+nodes = [{ id = "hub-1", zone = "fsn1", stats = "local" }]
+bot_apps = { chatbot = "Bot", cli = "CLI" }
+
+# Optional: the app's bot services (their own database, units and files).
+[environment.services]
+db = "./services.sqlite"
+units = [{ label = "Chatbot", unit = "chatbot.service" }]
+contacts_file = "./chatbot/stats.json"   # {"contacts": n}: how many people the bot knows
+version_file = "./version-chatbot"       # "<rev> <UTC time>": the bot's build as deployed
+version_app = "chatbot"                  # its app platform
+
+# Optional: builds from before the apps named their version (devices.version).
+[environment.release_names]
+"ios/202611241344" = "1.0.0-RC35"
+"android/202611241341" = "1.0.0-RC35"
+"ios/202611240754" = "1.0.0-RC34"
+
+[[environment]]
+name = "dev"
+label = "Dev"
+hub_url = "http://localhost:8090"
+token_var = "OY_ADMIN_TOKEN_DEV"
+data = "./hub-dev.sqlite"
+env_file = "./hub-dev.env"
+unit = "oy-dev.service"
+status_dir = "./status-dev"
+bot_apps = { chatbot = "Bot", cli = "CLI" }
+baseline = ["ios"]                       # its Android builds are debug builds: only iOS sets the current build

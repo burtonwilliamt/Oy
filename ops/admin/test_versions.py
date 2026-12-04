@@ -4,6 +4,7 @@ import unittest
 import users
 
 NEWEST = "202611181859"
+BOTS = {"chatbot": "Bot", "cli": "CLI"}  # the example configuration's bot apps
 
 
 class ClassifyTests(unittest.TestCase):
@@ -11,15 +12,15 @@ class ClassifyTests(unittest.TestCase):
         return users.classify(app, newest, bot)
 
     def test_classify(self):
-        bot = "yogpt/202611182059"
+        bot = "chatbot/202611182059"
         for app, newest, bot_min, label, state in [
             ("ios/202611181859", NEWEST, None, "iOS", "current"),
             ("ios/202611191257", NEWEST, None, "iOS", "fresh"),  # newer than the baseline: one user so far
             ("ios/202611171622", NEWEST, None, "iOS", "update"),
             ("ios/202611171622", None, None, "iOS", None),
             ("ios/1", NEWEST, None, "iOS", None),
-            ("yogpt/202611182101", NEWEST, bot, "Bot", "current"),
-            ("yogpt/202611181000", NEWEST, bot, "Bot", "update"),
+            ("chatbot/202611182101", NEWEST, bot, "Bot", "current"),
+            ("chatbot/202611181000", NEWEST, bot, "Bot", "update"),
             ("android/202611181859", NEWEST, None, "Android", "current"),
             ("android/202611191257", NEWEST, None, "Android", "fresh"),
             ("android/202611160001", NEWEST, None, "Android", "update"),  # RC8 and older: a fixed build
@@ -38,10 +39,10 @@ class ClassifyTests(unittest.TestCase):
                                   {"id": "bb", "app": "ios/202611181859", "device_list": []},
                                   {"id": "cc", "app": "ios/202611181859", "device_list": []},
                                   {"id": "team", "app": "ios/202611191257", "device_list": [{"app": "ios/202611191257"}]}],
-                        "yogpt_min": "yogpt/202611182059"},
-               "dev": {"apps": [["yogpt/202611182101", 1], ["unknown", 3], ["ios/1", 1]], "users": []}}
+                        "bot_min": "chatbot/202611182059"},
+               "dev": {"apps": [["chatbot/202611182101", 1], ["unknown", 3], ["ios/1", 1]], "users": []}}
         b = users.app_builds(out)
-        self.assertEqual(set(b), {"ios/202611171622", "ios/202611181859", "ios/202611191257", "yogpt/202611182101", "ios/1"})
+        self.assertEqual(set(b), {"ios/202611171622", "ios/202611181859", "ios/202611191257", "chatbot/202611182101", "ios/1"})
         self.assertEqual(b["ios/202611191257"]["state"], "fresh")
         self.assertEqual(b["ios/202611181859"]["state"], "current")
         self.assertEqual(b["ios/202611171622"]["state"], "update")
@@ -70,13 +71,13 @@ class ClassifyTests(unittest.TestCase):
 
     def test_version_day_counts_todays_devices(self):
         builds = {"ios/202611181859": {"state": "current"}, "ios/202611171622": {"state": "update"},
-                  "ios/202611100000": {"state": "update"}, "yogpt/202611182101": {"state": "current"},
+                  "ios/202611100000": {"state": "update"}, "chatbot/202611182101": {"state": "current"},
                   "ios/202611191257": {"state": "fresh"}}
         apps = [["ios/202611181859", 5], ["ios/202611171622", 3], ["ios/202611100000", 2], ["ios/1", 1],
-                ["android/4", 1], ["yogpt/202611182101", 1], ["cli/7", 1], ["unknown", 2], ["ios/202611191257", 2]]
-        self.assertEqual(users.version_day(apps, builds, "ios/202611150000"), {"current": 7, "update": 3, "must": 3, "unknown": 3})
-        self.assertEqual(users.version_day(apps, builds, "android/5, ios/202611150000")["must"], 4)  # the hub refuses ios/1 too
-        self.assertEqual(users.version_day(apps, builds, None)["must"], 0)
+                ["android/4", 1], ["chatbot/202611182101", 1], ["cli/7", 1], ["unknown", 2], ["ios/202611191257", 2]]
+        self.assertEqual(users.version_day(apps, builds, "ios/202611150000", BOTS), {"current": 7, "update": 3, "must": 3, "unknown": 3})
+        self.assertEqual(users.version_day(apps, builds, "android/5, ios/202611150000", BOTS)["must"], 4)  # the hub refuses ios/1 too
+        self.assertEqual(users.version_day(apps, builds, None, BOTS)["must"], 0)
 
 
 if __name__ == "__main__":

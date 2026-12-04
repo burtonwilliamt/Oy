@@ -58,6 +58,25 @@ ssh = "admin@192.0.2.20"         # not root: steps run with sudo -n
 # [apps.yo.push]
 # apns_topic = "com.example.app"
 #
+# How the admin page shows this service (`oy-deploy --config THIS.toml admin NODE [--with OTHER.toml]`): an
+# environment of the admin on that node, the first --config the default. All optional (OPERATING.md, admin).
+# [admin]
+# label = "Live"
+# formerly = "live"                 # its name in the admin before environments (keeps its history and done marks)
+# node_stats_port = 8081            # oy-node-stats on every member, its socket open to the admin's server only
+# tunnel_unit = "cloudflared.service"   # the admin server's own (from the first environment only)
+# reboot_timer = ""                 # a timer whose next run the Updates card shows
+# bot_apps = { chatbot = "Bot", cli = "CLI" }   # app platforms that are bots: counted apart, never users
+# baseline = ["ios", "android"]     # platforms whose store builds set the current build
+# [admin.services]                  # an app's bot services beside the hub: their book, units and files
+# db = "/var/lib/chatbot/book.sqlite"
+# units = [{ label = "Chatbot", unit = "chatbot.service" }]
+# contacts_file = "/var/lib/chatbot/stats.json"
+# version_file = "/opt/chatbot/version"
+# version_app = "chatbot"
+# [admin.release_names]             # builds from before the apps named their version
+# "ios/202611241344" = "1.0.0-RC35"
+
 # Where each secret lives, for the operator (oy-deploy reads none of it; never a value here):
 # [secrets.operator_key]
 # op = "op://Private/oy-operator-key/password"

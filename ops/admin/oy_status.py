@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""An Oy node's status for the admin page, in the files the page has read since yo-mesh (MESH_STATUS_FILE,
-YO_HUB_VERSION_FILE): the hub's `oy status --json` every few seconds, as the hub's own user (its admin socket
+"""An Oy node's status for the admin page, in the files the page reads for an environment (its status_dir:
+status.json, version): the hub's `oy status --json` every few seconds, as the hub's own user (its admin socket
 answers only that user). Python's standard library only. Unit: oy-admin-status.service (oy-deploy admin).
 
 The Mesh card shows this node and the mesh's other members, each line up when the member is reachable from here
@@ -52,7 +52,7 @@ def names(members: list) -> dict:
 
 
 def mesh(status: dict, now_ms: int, last_ok: dict, rev: str | None) -> dict:
-    """The yo-mesh status format the page reads: {node, at_ms, version, peers: {name: {online, rtt_ms, last_ok_ms,
+    """The mesh status the page reads: {node, at_ms, version, peers: {name: {online, rtt_ms, last_ok_ms,
     error}}}, plus the hub's own role and lag."""
     members = status.get("members") or []
     me = status.get("id")

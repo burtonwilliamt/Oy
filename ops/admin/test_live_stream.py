@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from test_help import load
+from testing import write_config
 
 
 class FakeHub(BaseHTTPRequestHandler):
@@ -51,8 +52,10 @@ class LiveStreamTests(unittest.TestCase):
         hub_url = "http://%s:%d" % self.hub.server_address
         with patch.object(admin.Admin, "who", return_value="test"), \
                 patch.object(admin, "session_valid", return_value=False) as login, \
-                patch.object(admin, "ADMIN_TOKEN", "secret"), \
-                patch.dict(admin.HUB_URLS, {"live": hub_url, "dev": "http://127.0.0.1:9"}):
+                tempfile.TemporaryDirectory() as tmp, \
+                patch.dict(os.environ, {"OY_ADMIN_TOKEN_LIVE": "secret", "OY_ADMIN_TOKEN_DEV": "secret", "ADMIN_CONFIG": "",
+                                        }) as env:
+            env["ADMIN_CONFIG"] = write_config(tmp, live={"hub_url": hub_url}, dev={"hub_url": "http://127.0.0.1:9"})
             server = ThreadingHTTPServer(("127.0.0.1", 0), admin.Admin)
             thread = serve(server)
             try:

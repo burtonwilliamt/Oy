@@ -197,15 +197,29 @@ def cmd_apps(s: config.Settings, a) -> int:
     return 0
 
 
+def admin_envs(s: config.Settings, a, ident: str) -> list:
+    """The admin's environments on node `ident`: this config's service (the default), then each --with service, each
+    by its node on that same server (the same id, or the same ssh)."""
+    n = s.node(ident)
+    envs = [steps.Env(s, n)]
+    for path in a.with_ or []:
+        other = config.load(path)
+        m = next((m for m in other.nodes if m.id == n.id or (m.ssh == n.ssh and m.ssh not in ("auto", "local"))), None)
+        if m is None:
+            raise SystemExit(f"oy-deploy admin: {path} has no node on {n.id} ({n.ssh})")
+        envs.append(steps.Env(other, m))
+    return envs
+
+
 def cmd_admin(s: config.Settings, a) -> int:
-    """The admin page on the named nodes (usually the one behind a.justyo.app), reading their Oy; the Mesh card's
-    node stats on every node of the config (oy-node-stats, read only, nothing else restarted)."""
+    """The admin page on the named nodes (usually the one behind the operator's admin hostname), showing this
+    config's service and each --with service as environments; the Mesh card's node stats on every member of each
+    service with [admin] node_stats_port (oy-node-stats, read only, nothing else restarted)."""
     if not a.nodes:
         raise SystemExit("oy-deploy admin: name the node(s)")
     runner = run.Runner(dry_run=a.dry_run, timeout=a.timeout)
-    for n in (s.node(x) for x in a.nodes):
-        others = [m for m in s.nodes if m is not n and m.mesh and not m.planned and "<" not in m.ssh]
-        runner.run(steps.admin_plan(n, others, s.ingress.unit if s.ingress else ""))
+    for ident in a.nodes:
+        runner.run(steps.admin_plan(admin_envs(s, a, ident)))
     return 0
 
 
@@ -480,8 +494,11 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--all", action="store_true", help="every node in the config")
     common(ap)
 
-    ad = sub.add_parser("admin", help="the admin page on a node, reading its Oy (needs /etc/yo/admin.env there)")
+    ad = sub.add_parser("admin", help="the admin page on a node, its environments this config's service and each --with "
+                        "service (needs /etc/yo/admin.env there)")
     ad.add_argument("nodes", nargs="+", help="node ids")
+    ad.add_argument("--with", dest="with_", action="append", metavar="CONFIG",
+                    help="another service's TOML shown as an environment too (its node on the same server)")
     common(ad)
 
     bk = sub.add_parser("backup", help="hourly encrypted backups: install, now, status, fetch, pull")

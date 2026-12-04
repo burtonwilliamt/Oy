@@ -44,7 +44,13 @@ body.login { background: var(--amethyst); display: grid; place-items: center; mi
 /* ===== Dashboard ===================================================================================================== */
 :root { --card2: #1b1623; --hover: rgba(155, 89, 182, .08); --sel: rgba(155, 89, 182, .18); --radius: 18px; --gap: 14px; }
 body.dash { padding: 18px 20px 40px; max-width: 1240px; margin: 0 auto; font-size: 14px; }
-body.dash.dev { --amethyst: #2e86de; --amethyst-soft: #74b0ef; }
+body.dash.alt-env { --amethyst: #2e86de; --amethyst-soft: #74b0ef; }
+/* The environment switcher beside the logo: one segment per environment, the shown one filled. */
+.env-switch { display: inline-flex; gap: 2px; padding: 3px; border-radius: 999px; background: var(--card); border: 1px solid var(--line, #2a2533); align-self: center; }
+.env-switch[hidden] { display: none; }
+.env-switch button { border: 0; background: none; color: var(--muted); font: 600 12px var(--font); padding: 5px 11px; border-radius: 999px; cursor: pointer; }
+.env-switch button:hover { color: var(--text); }
+.env-switch button.on { background: var(--amethyst); color: #fff; }
 a { color: inherit; }
 button, input, select, textarea { font: inherit; color: inherit; }
 .mono { font-family: var(--mono); }
@@ -1320,6 +1326,8 @@ body.dash { --gap: 16px; --inset: 16px; --caption: 13px; max-width: 2400px; padd
   border: 1px solid var(--line); border-radius: 18px; background: var(--card);
 }
 .topbar .logo { grid-area: badge; align-self: start; justify-self: start; width: var(--dial-size); height: var(--dial-size); justify-content: center; border-radius: 50%; }
+.topbar .logo.long { font-size: 13px; }
+.topbar .env-switch { grid-area: badge; justify-self: start; margin-left: calc(var(--dial-size) + 12px); }
 .topbar #t-system { grid-area: gauges; display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; min-width: 0; }
 .dial {
   position: relative; display: grid; place-items: center; padding: 0; border: 0; background: transparent;

@@ -184,19 +184,32 @@ direct routes: with `YO_DIRECT_GONE=1` a hub runs without `hub.key`.
 
 ### admin
 
-`oy-deploy admin NODE [--dry-run]`: the admin page ([`ops/admin`](ops/admin)) on that node, reading its Oy
-instead of a legacy hub's `yo-hub.sqlite`. Needs the operator's `/etc/yo/admin.env` on the node (login, session key,
-Cloudflare Access, `YO_ADMIN_TOKEN`; refused without, never written by oy-deploy). It installs:
+`oy-deploy --config SERVICE.toml admin NODE [--with OTHER.toml ...] [--dry-run]`: the admin page
+([`ops/admin`](ops/admin)) on that node, one instance for several **environments**: this config's service (the page's
+default) and each `--with` service that has a node on the same server (the same id or ssh). The page has a switcher
+in its top bar (remembered per browser; key 0 the next one): every card shows the selected environment. Each
+service's `[admin]` section says how (all optional; [`ops/deploy/oy-deploy.example.toml`](ops/deploy/oy-deploy.example.toml)):
+`label`, `node_stats_port` (oy-node-stats on its members), `bot_apps` (app platforms that are bots, counted apart),
+`baseline` (platforms whose store builds set the current build), `services` (an app's bot services: their database,
+units, files), `release_names`, `formerly` (its name in the admin before, so its history and done marks carry over),
+and for the first service also the server's `tunnel_unit` and `reboot_timer`. Needs the operator's `/etc/yo/admin.env`
+on the node (login, session key, Cloudflare Access; refused without, never written by oy-deploy). It installs:
 
 | What | Where |
 |---|---|
-| the page's files (`admin.py`, `users.py`, `oy_status.py`, HTML, JS, CSS) | `/opt/yo/admin` (the previous kept as `/opt/yo/admin.old`) |
+| the page's files (`admin.py`, `users.py`, `envs.py`, `oy_status.py`, HTML, JS, CSS) | `/opt/yo/admin` (the previous kept as `/opt/yo/admin.old`) |
 | its units as they are in the repo | `yo-admin.service`, `yo-admin-users.{service,timer,path}` |
-| drop-ins `oy.conf` | the page and the collector read `ETC/admin-oy.env` after `admin.env`; the collector runs as the hub's user (with read access to everything, as root had) and may write in `DATA/murmur` (SQLite's `-shm` of a reader stays the hub's) |
-| `ETC/admin-oy.env` (no secrets) | `YO_HUB_DB=DATA/murmur` (a directory: the collector reads Murmur's `app.db`, `stray.db`, `local.db` read only, as Oy itself does), `YO_HUB_ENV_FILE=ETC/oy.env`, `YO_HUB_UNIT=oy.service`, the dev hub beside it as Oy's dev node (`oy-dev.service`, `127.0.0.1:8090`, `/var/lib/oy-dev/murmur`, `/etc/oy-dev/oy.env`), the status files below |
-| `oy-admin-status.service` | `oy status --json` every 3 s as the hub's user into `/run/oy-admin-status/status.json` (the Mesh card: the members by zone, up when reachable from this node; no round trips) and `version` (the footer) |
-| `oy-node-stats.service`, on **every** node of the config | [`oy_node_stats.py`](ops/admin/oy_node_stats.py) once a minute as the hub's user into `/run/oy-node-stats/node.json`: the node's own last 24 h from its `local.db` (the apps' round-trip reports per continent, requests, 5xx, app error reports), its role and lag, the states of its `oy` and (on an ingress node) its tunnel connector (the Status card's mesh services), and two probes from the node itself: `OY_PROBE_URL` (hub.justyo.app's health path) through Cloudflare, warm on a kept connection, and a TCP connect to each member's mesh port (one round trip; one request and a few connects a minute). Restarts nothing else |
-| `oy-node-stats.socket`, on every other node | `GET /node.json` on the node's mesh address, port 8081 (open between the nodes on the tailnet), admitting the admin's node only; the page fetches them (`NODE_STATS_PEERS` in `admin-oy.env`) at most every 30 s for the Mesh card's per-node section |
+| `ETC/admin.toml` (no secrets; ETC of the first service's node) | the page's configuration ([`ops/admin/admin.example.toml`](ops/admin/admin.example.toml)): per environment its hub's address, admin token variable, data dir, env file, unit, status dir, members (and their node stats), bot apps and extras |
+| `ETC/admin-tokens.env` (root, 0600) | each hub's `YO_ADMIN_TOKEN`, copied **on the node** from that service's `oy.env` as `OY_ADMIN_TOKEN_<NAME>`; run `admin` again after a token changes |
+| drop-ins `oy.conf` | both read `ADMIN_CONFIG`; the page the token file; the collector runs as the first service's hub user (with read access to everything) and may write in each service's `DATA/murmur` (SQLite's `-shm` of a reader stays the hub's) |
+| `oy-admin-status-NAME.service`, per environment | `oy status --json` every 3 s as that hub's user into `/run/oy-admin-status/NAME/status.json` (the Mesh card: the members by zone, up when reachable from this node) and `version` (the footer) |
+| `oy-node-stats-NAME.service`, on **every** member of a service with `node_stats_port` | [`oy_node_stats.py`](ops/admin/oy_node_stats.py) once a minute as the hub's user into `/run/oy-node-stats/NAME/node.json`: the node's own last 24 h from its `local.db` (the apps' round-trip reports per continent, requests, 5xx, app error reports), its role and lag, the states of its `oy` and (on an ingress node) its tunnel connector (the Status card's mesh services), and two probes from the node itself: the service's public health URL (`[ingress]` hostname) through Cloudflare, warm on a kept connection, and a TCP connect to each member's mesh port (one round trip; one request and a few connects a minute). Restarts nothing else |
+| `oy-node-stats-NAME.socket`, on every other member | `GET /node.json` on the node's mesh address, port `node_stats_port`, admitting the admin's server only; the page fetches them at most every 30 s for the Mesh card's per-node section |
+
+The run takes over what the admin installed before environments: it stops and removes `oy-admin-status.service` and
+the one `oy-node-stats.service`/`.socket` per node (its probe history moved to the environment's), and deletes
+`ETC/admin-oy.env`. The admin settings that `/etc/yo/admin.env` held besides the login (hub URLs, databases, units,
+bot files) are no longer read: the configuration has them.
 
 What the page shows from an Oy node: accounts, devices, names, backups, groups and attestation from the mesh's synced
 tables; last seen per device as this node saw it; waiting envelopes, photos and reports as the copies this node holds
@@ -208,10 +221,10 @@ node's own (local tables, as Oy keeps them). Support, reserved names, diagnostic
 
 A hub with `YO_ADMIN_SOCKET=/run/oy/admin.sock` (in `oy.env`) also serves its `/v1/admin/*` routes on that Unix socket,
 mode 0660, without the token: whoever may open the file (the hub's user and group; give the directory to a group the
-admin page's user is in) is admitted, nobody over TCP. The page uses it when `YO_HUB_SOCKET` (live) or
-`YO_HUB_DEV_SOCKET` (dev) names it in `admin-oy.env`, and then sends no token. Cutover: set the socket on the hub, point
-the page at it, check support, reserved names and the live strip, then remove `YO_ADMIN_TOKEN` from `oy.env` and
-`admin.env`. Until then both work.
+admin page's user is in) is admitted, nobody over TCP. The page uses it for an environment whose service sets
+`[admin] admin_socket = "/run/oy/admin.sock"` (`oy-deploy admin` writes it into the page's configuration), and then
+sends no token and copies none. Cutover per service: set the socket on its hubs, set `admin_socket`, run `admin`, check
+support, reserved names and the live strip, then remove `YO_ADMIN_TOKEN` from its `oy.env`. Until then both work.
 
 #### Name rules
 

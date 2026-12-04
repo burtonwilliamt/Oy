@@ -271,6 +271,10 @@ class Settings:
     swap_mb: int = 1024
     providers: dict = field(default_factory=dict)  # name -> provider.Provider
     ingress: Ingress | None = None
+    # [admin]: how the admin page shows this service (oy-deploy admin; ops/admin/admin.example.toml): name, label,
+    # node_stats_port, bot_apps, baseline, formerly, services, release_names; tunnel_unit and reboot_timer of the
+    # admin's server when this is the first (default) environment.
+    admin: dict = field(default_factory=dict)
 
     def node(self, ident: str) -> Node:
         for n in self.nodes:

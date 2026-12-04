@@ -1,5 +1,5 @@
 [Unit]
-Description=Yo admin page: collect on request
+Description=Oy admin page: collect on request
 After=systemd-tmpfiles-setup.service
 
 [Path]

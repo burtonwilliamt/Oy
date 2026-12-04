@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""What the hubs know about their users, for the admin page: read-only from both databases, every 30 s (a systemd
-timer, as root: the databases belong to the hubs' throwaway users; on an Oy node as the hub's user, see murmur_db).
-A hub's database is a legacy hub's SQLite file or an Oy node's Murmur data dir. Writes ADMIN_USERS_FILE, which the
-admin page serves after its login. Python's standard library only.
+"""What the hubs know about their users, for the admin page: read-only from each environment's data (envs.py: the
+admin's configuration), every 30 s (a systemd timer, as a hub's user, see murmur_db). The default environment is
+collected every time, another one while the page shows it (a want-NAME marker). A hub's data is an Oy node's Murmur
+data dir (or a single SQLite file, for the tests). Writes ADMIN_USERS_FILE, which the admin page serves after its
+login. Python's standard library only.
 
 Per user: the name (as the hub keeps it, its skeleton), the user id, when it signed up, when one of its devices was
 last seen (to the day: the hub writes it once a day, spec 4.2), its devices, whether they get pushes, whether the
@@ -21,19 +22,14 @@ import shlex
 import re
 import glob
 import datetime
+import sys
 
-# A hub's database: a legacy hub's SQLite file, or an Oy node's Murmur data dir (a directory: see murmur_db).
-HUBS = {"live": os.environ.get("YO_HUB_DB", "./hub.sqlite"),
-        "dev": os.environ.get("YO_HUB_DEV_DB", "./hub-dev.sqlite")}
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python3 -I leaves this file's folder out
+import envs  # noqa: E402
+
 OUT = os.environ.get("ADMIN_USERS_FILE", "./users.json")
-YOGPT = os.environ.get("YOGPT_STATS_PATTERN", "./yogpt/{}/stats.json")  # how many people YoGPT knows, written by YoGPT once a minute
-# The services' book (server/services/src/book.rs): a database of its own, no part of the hub's.
-SERVICES = {"live": os.environ.get("YO_SERVICES_DB", "./services.sqlite"),
-            "dev": os.environ.get("YO_SERVICES_DEV_DB", "./services-dev.sqlite")}
 DAY_MS = 86400 * 1000
 WEEK_MS = 7 * DAY_MS
-ENVS = {"live": os.environ.get("YO_HUB_ENV_FILE", "./hub.env"),
-        "dev": os.environ.get("YO_HUB_DEV_ENV_FILE", "./hub-dev.env")}  # YO_MIN_APP: older apps get the update screen
 LIMIT = 1000  # rows per hub; the totals count everyone
 
 USERS = """
@@ -115,12 +111,14 @@ def tables(db) -> list:
 
 
 def services(name: str, now: int):
-    """What the book has: per bot its traffic and reminders, and the reminders themselves (who, when: the
-    page shows who after a click). None without a book."""
-    if not os.path.exists(SERVICES[name]):
+    """The environment's bot services, if it has any ([environment.services] db: their book, a database of its own,
+    no part of the hub's): per bot its traffic and reminders, and the reminders themselves (who, when: the page shows
+    who after a click). None without a book."""
+    book = envs.get(name).get("services", {}).get("db")
+    if not book or not os.path.exists(book):
         return None
     at = now // 1000
-    with contextlib.closing(sqlite3.connect(f"file:{SERVICES[name]}?mode=ro", uri=True, timeout=5)) as db:
+    with contextlib.closing(sqlite3.connect(f"file:{book}?mode=ro", uri=True, timeout=5)) as db:
         bots = db.execute("""
             SELECT bot, sum(way = 'received' AND at > ?1 - 86400), sum(way = 'sent' AND at > ?1 - 86400),
                    sum(way = 'received'), sum(way = 'sent'), max(at),
@@ -141,31 +139,25 @@ def services(name: str, now: int):
                       "rows": rows, "count": count}}
 
 
-def yogpt_contacts(name: str):
+def bot_contacts(name: str):
+    """How many people the environment's bot knows ([environment.services] contacts_file: {"contacts": n})."""
+    path = envs.get(name).get("services", {}).get("contacts_file")
     try:
-        with open(YOGPT.format(name, "" if name == "live" else name)) as f:
+        with open(path) as f:
             return json.load(f).get("contacts")
-    except (OSError, ValueError):
+    except (OSError, ValueError, TypeError):
         return None
 
 
 def min_app(name: str):
     """The hub's pinned minimum app (platform/build), None when not set."""
-    try:
-        with open(ENVS[name]) as f:
-            for line in f:
-                k, _, v = line.strip().partition("=")
-                if k == "YO_MIN_APP" and v:
-                    return v.strip().strip('"')
-    except OSError:
-        pass
-    return None
+    return env_value(name, "YO_MIN_APP")
 
 
 def env_value(name: str, key: str):
-    """A value of the hub's env file, None when not set."""
+    """A value of the hub's env file (the hub's own settings: YO_MIN_APP, ...), None when not set."""
     try:
-        with open(ENVS[name]) as f:
+        with open(envs.get(name).get("env_file") or "") as f:
             for line in f:
                 k, _, v = line.strip().partition("=")
                 if k == key and v:
@@ -208,14 +200,15 @@ def ohttp_share(db, now):
         for platform in ("ios", "android")}
 
 
-def yogpt_min():
-    """YoGPT's build as deployed: the deploy minute (UTC) of YOGPT_VERSION_FILE, less 2 minutes of slack."""
-    import datetime
+def bot_min(name: str):
+    """The environment's bot build as deployed ([environment.services] version_file "<rev> <UTC time>", version_app):
+    "APP/<deploy minute less 2 minutes of slack>", None without one."""
+    svc = envs.get(name).get("services", {})
     try:
-        with open(os.environ.get("YOGPT_VERSION_FILE", "./version-yogpt")) as f:
+        with open(svc["version_file"]) as f:
             at = datetime.datetime.strptime(f.read().split()[1], "%Y-%m-%dT%H:%M:%SZ")
-        return "yogpt/" + (at - datetime.timedelta(minutes=2)).strftime("%Y%m%d%H%M")
-    except (OSError, IndexError, ValueError):
+        return svc["version_app"] + "/" + (at - datetime.timedelta(minutes=2)).strftime("%Y%m%d%H%M")
+    except (OSError, IndexError, ValueError, KeyError, TypeError):
         return None
 
 
@@ -319,10 +312,10 @@ def db_size(path: str) -> int:
     return total
 
 
-def push_backlog() -> int:
-    """The hub's YO_PUSH_BACKLOG (the admin runs with the same environment file), default 50."""
+def push_backlog(name: str) -> int:
+    """The hub's YO_PUSH_BACKLOG (its env file), default 50."""
     try:
-        return int(os.environ.get("YO_PUSH_BACKLOG", "50"))
+        return int(env_value(name, "YO_PUSH_BACKLOG") or 50)
     except ValueError:
         return 50
 
@@ -334,9 +327,17 @@ EVENT_KINDS = ("yo-in", "yo-out", "media-in", "media-out", "group-create", "yo-i
 EVENT_KINDS += tuple(f"rtt-{c}-{b}" for c in ("eu", "am", "as", "other") for b in range(5))  # spec 4.1
 # The same event metrics in each history, without reading the other hourly summaries.
 EVENT_FILTER = "(metric IN (" + ",".join("?" for _ in EVENT_KINDS) + ") OR metric GLOB 'bot-*') AND key = ''"
-# A bot's account (alias u): it has devices and every one names a bot's app (YoGPT or the CLI), as the hub's is_bot_app.
-BOT_USER = ("EXISTS (SELECT 1 FROM account_device d WHERE d.user_id = u.id) AND NOT EXISTS (SELECT 1 FROM account_device d"
-            " WHERE d.user_id = u.id AND NOT (coalesce(d.app, '') LIKE 'yogpt/%' OR coalesce(d.app, '') LIKE 'cli/%'))")
+
+
+def bot_user(bots) -> str:
+    """SQL: a bot's account (alias u): it has devices and every one names one of the environment's bot apps
+    (bot_apps), as the hub's is_bot_app. Without bot apps: no account is a bot."""
+    names = [b for b in bots if re.fullmatch(r"[a-z0-9-]+", b)]
+    if not names:
+        return "0"
+    any_bot = " OR ".join(f"coalesce(d.app, '') LIKE '{b}/%'" for b in names)
+    return ("EXISTS (SELECT 1 FROM account_device d WHERE d.user_id = u.id) AND NOT EXISTS (SELECT 1 FROM account_device d"
+            f" WHERE d.user_id = u.id AND NOT ({any_bot}))")
 
 
 def prepare_stats(db):
@@ -385,7 +386,7 @@ def events(db, now: int) -> dict:
     return out
 
 
-def week_series(db, hour, has_app):
+def week_series(db, hour, has_app, bots=()):
     """28 six-hour windows ending with the current hour, aligned across metrics."""
     start = hour - 167
 
@@ -404,7 +405,7 @@ def week_series(db, hour, has_app):
             f"WHERE {EVENT_FILTER} AND hour BETWEEN ? AND ? GROUP BY 1, 2", (start, *EVENT_KINDS, start, hour)):
         events.setdefault(kind, [0] * 28)[i] = n
     return {"start": start, "events": events,
-            "signups": counts("account u", f"NOT ({BOT_USER})" if has_app else "1"),
+            "signups": counts("account u", f"NOT ({bot_user(bots)})" if has_app else "1"),
             "feedback": counts("support", "from_team = 0")
             if has_table(db, "support") else None}
 
@@ -430,7 +431,7 @@ def live(db, now: int) -> dict:
     return {"minute": minute, "minutes": [p + b for p, b in zip(people, bots)], "bots": bots}
 
 
-def retention(db, now: int) -> dict:
+def retention(db, now: int, bots=()) -> dict:
     """D1, D7, D30 as [came back, of]: of the accounts made 1, 7 or 30 to 90 days ago (bots left out), those seen
     (a device's last_seen_at) at least that many days after they signed up. Counts only."""
     out = {}
@@ -438,7 +439,7 @@ def retention(db, now: int) -> dict:
         out[f"d{n}"] = list(db.execute(
             "SELECT coalesce(sum(seen >= created_at + ?), 0), count(*) FROM (SELECT u.created_at,"
             " (SELECT max(d.last_seen_at) FROM account_device d WHERE d.user_id = u.id) AS seen FROM account u"
-            f" WHERE u.created_at >= ? AND u.created_at < ? AND NOT ({BOT_USER}))",
+            f" WHERE u.created_at >= ? AND u.created_at < ? AND NOT ({bot_user(bots)}))",
             (n * DAY_MS, now - 90 * DAY_MS, now - n * DAY_MS)).fetchone())
     return out
 
@@ -446,7 +447,7 @@ def retention(db, now: int) -> dict:
 # Crash-free installs (estimated) per range of the page ("1" the last 24 hours, "7", "30", "0" Total): UTC days back
 # from today, the 24 hours as today and yesterday (the hub keeps an install's crash by the day only).
 CRASH_FREE_DAYS = {"1": 2, "7": 7, "30": 30, "0": 90}
-# The phone apps: macOS and the bots (YoGPT, the CLI) left out, as on the rest of the page.
+# The phone apps: macOS and the bot apps left out, as on the rest of the page.
 PHONE_APP = "(coalesce({0}, '') LIKE 'ios/%' OR coalesce({0}, '') LIKE 'android/%')"
 
 
@@ -744,6 +745,7 @@ def hub(name: str, path: str) -> dict:
         prepare_stats(db)
         one = lambda sql, *args: db.execute(sql, args).fetchone()[0]  # noqa: E731
         now = int(time.time() * 1000)
+        bots = list(envs.get(name).get("bot_apps", {}))
         week_ago = now - WEEK_MS
         midnight = now - now % DAY_MS  # UTC days
         # Devices.app (Yo-App, spec 4.1) comes with a newer hub.
@@ -817,11 +819,11 @@ def hub(name: str, path: str) -> dict:
             # ones left out. "hours": at the end of each of the last 24 (the current one: now), "days": at the end of
             # each of the last 365 UTC days (today: now). Reports are added by the page (their ticks live there).
             "problems_open": part("problems_open", lambda: open_problems(db, now)),
-            # Sign-ups per UTC day since the first account, bots left out (every device a bot's: YoGPT or the CLI, as
-            # the hub's db::is_bot_app), [[day, n], ...]: Sign-ups' bars and total.
-            "week": part("week", lambda: week_series(db, hour, has_app)),
+            # Sign-ups per UTC day since the first account, bots left out (every device one of bot_apps, as the
+            # hub's db::is_bot_app), [[day, n], ...]: Sign-ups' bars and total.
+            "week": part("week", lambda: week_series(db, hour, has_app, bots)),
             "signup_days": part("signup_days", lambda: [list(r) for r in db.execute(
-                f"SELECT created_at / ?, count(*) FROM account u WHERE NOT ({BOT_USER}) GROUP BY 1 ORDER BY 1", (DAY_MS,))], []),
+                f"SELECT created_at / ?, count(*) FROM account u WHERE NOT ({bot_user(bots)}) GROUP BY 1 ORDER BY 1", (DAY_MS,))], []),
             # Messages users wrote to the team per UTC day, the last 365 (today last): Feedback's bars and total.
             "support_days": part("support_days", lambda: [one(
                 "SELECT count(*) FROM support WHERE from_team = 0 AND created_at >= ? AND created_at < ?",
@@ -858,7 +860,7 @@ def hub(name: str, path: str) -> dict:
             # Users seen in the last 30 days (DAU/MAU with active_day), and retention D1/D7/D30.
             "active_month": part("active_month", lambda: one(
                 "SELECT count(DISTINCT user_id) FROM account_device WHERE last_seen_at > ?", now - 30 * DAY_MS)),
-            "retention": part("retention", lambda: retention(db, now)),
+            "retention": part("retention", lambda: retention(db, now, bots)),
             # Sign-ups per UTC day, the last 30 days, oldest first.
             "signups": part("signups", lambda: [one(
                 "SELECT count(*) FROM account WHERE created_at >= ? AND created_at < ?",
@@ -885,7 +887,7 @@ def hub(name: str, path: str) -> dict:
             "live": part("live", lambda: live(db, now) if has_table(db, "stat_minute") else None),
             # Devices in push pacing now: more envelopes waiting than the hub's YO_PUSH_BACKLOG (default 50), a count only.
             "push_backlog_devices": part("push_backlog_devices", lambda: one(
-                "SELECT count(*) FROM (SELECT 1 FROM message GROUP BY device_id HAVING count(*) > ?)", push_backlog())),
+                "SELECT count(*) FROM (SELECT 1 FROM message GROUP BY device_id HAVING count(*) > ?)", push_backlog(name))),
             "oldest_waiting": part("oldest_waiting", lambda: one("SELECT min(received_at) FROM message")),
             "blobs": part("blobs", lambda: db.execute(
                 "SELECT count(*), coalesce(sum(size), 0) FROM message_blob").fetchone() if has_table(db, "message_blob") else None),
@@ -899,8 +901,8 @@ def hub(name: str, path: str) -> dict:
                 db, now, env_value(name, "YO_MULTI_DEVICE_APP")) if has_app else None),
             # OHTTP's share (#8): devices seen in 30 days that came inside OHTTP in that time, per platform.
             "ohttp": part("ohttp", lambda: ohttp_share(db, now) if has_app else None),
-            "yogpt_min": yogpt_min(),
-            "yogpt_contacts": yogpt_contacts(name),
+            "bot_min": bot_min(name),
+            "bot_contacts": bot_contacts(name),
             "apps": part("apps", lambda: db.execute(
                 "SELECT coalesce(app, 'unknown'), count(*) FROM account_device GROUP BY 1 ORDER BY 2 DESC").fetchall()
                 if has_app else [], []),
@@ -1019,7 +1021,7 @@ def updates(previous=None, now=None):
             raise ValueError(output.strip())
         return output.strip()
     data["last_upgrade_trigger"] = attempt("upgrade timer", lambda: timer("UPGRADE_TIMER_COMMAND", "/usr/bin/systemctl show apt-daily-upgrade.timer --property=LastTriggerUSec --value"))
-    data["next_reboot"] = attempt("reboot timer", lambda: timer("REBOOT_TIMER_COMMAND", "/usr/bin/systemctl show yo-reboot.timer --property=NextElapseUSecRealtime --value"))
+    data["next_reboot"] = attempt("reboot timer", lambda: timer("REBOOT_TIMER_COMMAND", f"/usr/bin/systemctl show {shlex.quote(envs.setting('reboot_timer'))} --property=NextElapseUSecRealtime --value")) if envs.setting("reboot_timer") else None
     os_release = attempt("OS release", lambda: read_path("OS_RELEASE", "/etc/os-release")) or ""
     fields = dict(re.findall(r'^([A-Z_]+)=(.*)$', os_release, re.M))
     data["current_release"] = fields.get("PRETTY_NAME", "Unknown").strip('"')
@@ -1051,50 +1053,24 @@ def updates(previous=None, now=None):
 # (single-user builds are then simply current). The team's own users count like any other. Each platform is judged
 # on its own builds. No network.
 STORE_BUILD = re.compile(r"\d{12}")
-# The releases' builds from before the apps named their version in Yo-App (spec 4.1: "ios/202611241344 1.0.0-RC36";
-# devices.version): each the TestFlight, Play or Android (floss APK) build of a GitHub release (event release, v1.0.0-RCn),
-# its stamp read once from the runs' logs. Builds that are no release are not here and keep their date.
-RELEASES = {
-    "ios/202611191626": "1.0.0-RC", "ios/202611192349": "1.0.0-RC2", "ios/202611200118": "1.0.0-RC3",
-    "ios/202611201341": "1.0.0-RC4", "ios/202611201522": "1.0.0-RC5", "ios/202611201742": "1.0.0-RC6",
-    "ios/202611202019": "1.0.0-RC7", "ios/202611202133": "1.0.0-RC8", "ios/202611202245": "1.0.0-RC9",
-    "android/202611202313": "1.0.0-RC10", "ios/202611202315": "1.0.0-RC10", "android/202611202317": "1.0.0-RC10",
-    "ios/202611202353": "1.0.0-RC11", "android/202611210651": "1.0.0-RC12", "ios/202611210652": "1.0.0-RC12",
-    "android/202611210716": "1.0.0-RC13", "ios/202611210719": "1.0.0-RC13", "android/202611210924": "1.0.0-RC14",
-    "ios/202611210927": "1.0.0-RC14", "android/202611210935": "1.0.0-RC14", "android/202611211145": "1.0.0-RC15",
-    "ios/202611211148": "1.0.0-RC15", "android/202611211152": "1.0.0-RC15", "android/202611211219": "1.0.0-RC16",
-    "ios/202611211223": "1.0.0-RC16", "android/202611211233": "1.0.0-RC16", "android/202611211414": "1.0.0-RC17",
-    "ios/202611211417": "1.0.0-RC17", "android/202611211421": "1.0.0-RC17", "android/202611211644": "1.0.0-RC18",
-    "ios/202611211645": "1.0.0-RC18", "android/202611211848": "1.0.0-RC19", "ios/202611211849": "1.0.0-RC19",
-    "android/202611212024": "1.0.0-RC20", "ios/202611212026": "1.0.0-RC20", "android/202611212030": "1.0.0-RC20",
-    "ios/202611212223": "1.0.0-RC21", "android/202611212224": "1.0.0-RC21", "android/202611220813": "1.0.0-RC22",
-    "ios/202611220814": "1.0.0-RC22", "ios/202611221337": "1.0.0-RC23", "android/202611221343": "1.0.0-RC23",
-    "android/202611221431": "1.0.0-RC24", "ios/202611221433": "1.0.0-RC24", "android/202611221709": "1.0.0-RC25",
-    "ios/202611221711": "1.0.0-RC25", "android/202611221959": "1.0.0-RC26", "android/202611222002": "1.0.0-RC26",
-    "ios/202611222002": "1.0.0-RC26", "android/202611222209": "1.0.0-RC27", "android/202611222210": "1.0.0-RC27",
-    "android/202611230132": "1.0.0-RC28", "android/202611230133": "1.0.0-RC28", "ios/202611230135": "1.0.0-RC28",
-    "android/202611230856": "1.0.0-RC29", "ios/202611230858": "1.0.0-RC29", "android/202611231355": "1.0.0-RC30",
-    "ios/202611231358": "1.0.0-RC30", "android/202611231450": "1.0.0-RC31", "android/202611231451": "1.0.0-RC31",
-    "ios/202611231452": "1.0.0-RC31", "android/202611232120": "1.0.0-RC32", "android/202611232225": "1.0.0-RC33",
-    "ios/202611232228": "1.0.0-RC33", "android/202611240752": "1.0.0-RC34", "ios/202611240754": "1.0.0-RC34",
-    "android/202611241341": "1.0.0-RC35", "ios/202611241344": "1.0.0-RC35", "android/202611241517": "1.0.0-RC36"
-}
 BUILD = {"ios": STORE_BUILD, "android": STORE_BUILD}
 
 
-def classify(app, newest=None, bot_min=None) -> dict:
+def classify(app, newest=None, bot_min=None, bots=None) -> dict:
     """One reported app ("platform/build"): its platform word, state ("fresh", "current", "update" or None:
     unknown) and the details for the tooltip. newest: the baseline, the highest iOS build two users report; a build
-    above it is "fresh" (only one user so far)."""
+    above it is "fresh" (only one user so far). bots: the environments' bot apps {platform: label}; bot_min: the
+    deployed bot build ("platform/build"), which that bot's builds are judged by."""
     platform, _, b = (app or "").partition("/")
     if not platform or not b:
         return {"label": "unknown", "state": None, "title": app or "no app reported"}
-    if platform == "yogpt":
-        top = bot_min.split("/")[-1] if bot_min else None
-        state = None if not top else "current" if b >= top else "update"
-        return {"label": "Bot", "state": state, "title": f"YoGPT build {b}" + (f"; newest {top}" if top else "")}
+    bots = bots or {}
+    if bot_min and platform == bot_min.partition("/")[0]:
+        top = bot_min.split("/")[-1]
+        state = "current" if b >= top else "update"
+        return {"label": "Bot", "state": state, "title": f"{bots.get(platform, platform)} build {b}; newest {top}"}
     if platform not in BUILD:
-        name = {"cli": "CLI"}.get(platform, platform)
+        name = bots.get(platform, platform)
         return {"label": name, "state": None, "title": f"{name} build {b}"}
     name, store = ("iOS", "TestFlight") if platform == "ios" else ("Android", "Play")
     if not BUILD[platform].fullmatch(b):
@@ -1105,17 +1081,20 @@ def classify(app, newest=None, bot_min=None) -> dict:
 
 
 def app_versions(out) -> dict:
-    """Each release build's version ("ios/202611241344": "1.0.0-RC36"): RELEASES, then what the devices named."""
-    found = dict(RELEASES)
-    for name in HUBS:
+    """Each release build's version ("ios/202611241344": "1.0.0-RC36"): the environments' release_names, then what
+    the devices named."""
+    found = {}
+    for e in envs.all():
+        found.update(e.get("release_names") or {})
+    for name in envs.names():
         found.update((out.get(name) or {}).get("app_versions") or {})
     return found
 
 
 def app_builds(out) -> dict:
-    """Every reported app of both hubs ("ios/202611191257") with its label, state and details."""
+    """Every reported app of every environment ("ios/202611191257") with its label, state and details."""
     seen, users_of = set(), {}
-    for name in HUBS:
+    for name in envs.names():
         h = out.get(name) or {}
         seen.update(a for a, _ in h.get("apps") or [])
         for i, u in enumerate(h.get("users") or []):
@@ -1123,17 +1102,18 @@ def app_builds(out) -> dict:
             seen.update(apps)
             for a in apps:
                 p, _, b = (a or "").partition("/")
-                # The baseline: store builds; the dev hub's count for iOS (TestFlight builds pointed at it), not for
-                # Android, whose builds there are debug builds (older ones still said a store-like build).
-                if p in BUILD and BUILD[p].fullmatch(b) and (name == "live" or p == "ios"):
+                # The baseline: store builds, of the platforms the environment counts (baseline; default all: a
+                # dev environment may count only the platforms whose store builds point at it).
+                if p in BUILD and BUILD[p].fullmatch(b) and p in (envs.get(name).get("baseline") or BUILD):
                     users_of.setdefault(p, {}).setdefault(b, set()).add(u.get("id") or f"{name}#{i}")
     seen = {a for a in seen if a and a != "unknown"}
     newest = {}
     for p, builds in users_of.items():
         two = [b for b, ids in builds.items() if len(ids) >= 2]
         newest[p] = max(two or builds)
-    bot = next((out[n].get("yogpt_min") for n in HUBS if isinstance(out.get(n), dict) and out[n].get("yogpt_min")), None)
-    builds = {a: classify(a, newest.get(a.partition("/")[0]), bot) for a in seen}
+    bot = next((out[n].get("bot_min") for n in envs.names() if isinstance(out.get(n), dict) and out[n].get("bot_min")), None)
+    bots = {k: v for e in envs.all() for k, v in (e.get("bot_apps") or {}).items()}
+    builds = {a: classify(a, newest.get(a.partition("/")[0]), bot, bots) for a in seen}
     for a, version in app_versions(out).items():
         if a in builds:
             builds[a] = {**builds[a], "version": version, "title": f"{version} · {builds[a]['title']}"}
@@ -1151,12 +1131,12 @@ def below_min(app, minimum) -> bool:
     return False
 
 
-def version_day(apps, builds, minimum) -> dict:
-    """Of the user devices seen today (bots and the CLI left out): how many run the current build (a fresh one counts as current), have an update
-    out, must update (below the hub's minimum) or are unknown (dev builds)."""
+def version_day(apps, builds, minimum, bots=()) -> dict:
+    """Of the user devices seen today (bot apps left out): how many run the current build (a fresh one counts as
+    current), have an update out, must update (below the hub's minimum) or are unknown (dev builds)."""
     out = {"current": 0, "update": 0, "must": 0, "unknown": 0}
     for app, n in apps or []:
-        if (app or "").startswith(("yogpt/", "cli/")):
+        if (app or "").partition("/")[0] in bots:
             continue
         state = "must" if below_min(app, minimum) else (builds.get(app) or {}).get("state") or "unknown"
         state = "current" if state == "fresh" else state
@@ -1164,16 +1144,17 @@ def version_day(apps, builds, minimum) -> dict:
     return out
 
 
-def finish(out, collect_dev=True):
-    """What needs both hubs: every build's state, and each hub's versions of today."""
+def finish(out, collected=None):
+    """What needs every environment: every build's state, and each collected one's versions of today."""
     out["app_builds"] = app_builds(out)
     out["app_versions"] = app_versions(out)
-    for name in HUBS:
-        if name == "dev" and not collect_dev:
+    for name in envs.names():
+        if collected is not None and name not in collected:
             continue
         h = out.get(name)
         if isinstance(h, dict) and "apps_today" in h:
-            h["versions_day"] = version_day(h["apps_today"], out["app_builds"], h.get("min_app"))
+            h["versions_day"] = version_day(h["apps_today"], out["app_builds"], h.get("min_app"),
+                                            envs.get(name).get("bot_apps") or {})
     return out
 
 
@@ -1193,20 +1174,30 @@ def collect(update_checks):
         previous = {}
     out = {"at": int(time.time() * 1000), "updates": update_checks(previous.get("updates", {}))}
     request = os.environ.get("ADMIN_REQUEST_FILE", "/run/yo-admin-request/want")
-    try:
-        collect_dev = time.time() - os.path.getmtime(os.path.join(os.path.dirname(request), "want-dev")) <= 120
-    except OSError:
-        collect_dev = False
-    out["dev_at"] = out["at"] if collect_dev else previous.get("dev_at", previous.get("at", 0) if previous.get("dev") else 0)
-    for name, path in HUBS.items():
-        if name == "dev" and not collect_dev:
-            out[name] = previous.get(name, {})
-            continue
+
+    def wanted(name):
+        """The default environment always; another while the page shows it (its want-NAME marker, 2 minutes)."""
+        if name == envs.default():
+            return True
         try:
-            out[name] = hub(name, path)
-        except (sqlite3.Error, OSError) as e:
+            return time.time() - os.path.getmtime(os.path.join(os.path.dirname(request), "want-" + name)) <= 120
+        except OSError:
+            return False
+    # When each environment was last collected (the page asks for a fresh one when it switches to it).
+    out["collected"] = {}
+    collected = []
+    for name in envs.names():
+        if not wanted(name):
+            out[name] = previous.get(name, {})
+            out["collected"][name] = (previous.get("collected") or {}).get(name, 0)
+            continue
+        collected.append(name)
+        out["collected"][name] = out["at"]
+        try:
+            out[name] = hub(name, envs.get(name)["data"])
+        except (sqlite3.Error, OSError, KeyError) as e:
             out[name] = {"error": str(e)}
-    finish(out, collect_dev)
+    finish(out, collected)
     out["tag"] = snapshot_tag(out)
     tmp = OUT + ".new"
     with open(tmp, "w") as f:

@@ -1,101 +1,181 @@
+import os
+import sys
+import tomllib
 from pathlib import Path
+from unittest.mock import patch
 
 from oy_deploy import cli, config, steps
 
-CFG = """
+LIVE = """
+mesh_name = "yo"
+
+[admin]
+label = "Yo"
+formerly = "live"
+node_stats_port = 8081
+reboot_timer = "yo-reboot.timer"
+bot_apps = { yogpt = "YoGPT", cli = "CLI" }
+
+[admin.services]
+db = "/var/lib/yo-services/db/live.sqlite"
+units = [{ label = "YoGPT", unit = "yo-service@yogpt.service" }]
+
+[admin.release_names]
+"ios/202611241344" = "1.0.0-RC35"
+
+[ingress]
+unit = "cloudflared-oy"
+hostname = "hub.example.org"
+
 [[node]]
 id = "hub-1"
 zone = "fsn1"
 ssh = "root@192.0.2.10"
+mesh = "100.76.56.87:7400"
 etc = "/etc/oy"
 data = "/var/lib/oy"
-"""
 
-
-def node():
-    return config.parse({"node": [{"id": "hub-1", "zone": "fsn1", "ssh": "root@192.0.2.10", "etc": "/etc/oy",
-                                   "data": "/var/lib/oy"}]}).nodes[0]
-
-
-def test_admin_dry_run_installs_the_page_reading_the_node(tmp_path, capsys):
-    path = tmp_path / "oy-deploy.toml"
-    path.write_text(CFG)
-    assert cli.main(["--config", str(path), "admin", "hub-1", "--dry-run"]) == 0
-    out = capsys.readouterr().out
-    for f in steps.ADMIN_FILES:
-        assert f"/opt/yo/admin.new/{f}" in out
-    for u in steps.ADMIN_UNITS + ("oy-admin-status.service",):
-        assert f"/etc/systemd/system/{u}" in out
-    assert "/etc/systemd/system/yo-admin-users.service.d/oy.conf" in out
-    assert "/etc/oy/admin-oy.env" in out
-
-
-def test_node_stats_on_every_node_the_learners_open_to_the_admins_node_only(tmp_path, capsys):
-    path = tmp_path / "oy-deploy.toml"
-    path.write_text(CFG.replace('data = "/var/lib/oy"', 'data = "/var/lib/oy"\nmesh = "100.76.56.87:7400"') + """
 [[node]]
 id = "hub-4"
 zone = "nrt"
 ssh = "root@192.0.2.14"
 mesh = "100.70.185.21:7400"
-role = "learner"
-""")
-    assert cli.main(["--config", str(path), "admin", "hub-1", "--dry-run"]) == 0
+ingress = true
+"""
+
+DEV = """
+mesh_name = "yo-dev"
+
+[admin]
+label = "Yo dev"
+baseline = ["ios"]
+
+[[node]]
+id = "hub-1"
+zone = "fsn1"
+ssh = "root@192.0.2.10"
+mesh = "100.76.56.87:7410"
+listen = "127.0.0.1:8090"
+etc = "/etc/oy-dev"
+data = "/var/lib/oy-dev"
+bin = "/opt/yo/oy-dev"
+run_as = "yo-dev"
+service = "oy-dev"
+"""
+
+
+def envs(tmp_path):
+    (tmp_path / "yo.toml").write_text(LIVE)
+    (tmp_path / "yo-dev.toml").write_text(DEV)
+    s = config.load(str(tmp_path / "yo.toml"))
+    a = type("A", (), {"with_": [str(tmp_path / "yo-dev.toml")]})()
+    return cli.admin_envs(s, a, "hub-1")
+
+
+def test_one_admin_two_environments_from_the_services_files(tmp_path, capsys):
+    (tmp_path / "yo.toml").write_text(LIVE)
+    (tmp_path / "yo-dev.toml").write_text(DEV)
+    assert cli.main(["--config", str(tmp_path / "yo.toml"), "admin", "hub-1", "--with", str(tmp_path / "yo-dev.toml"),
+                     "--dry-run"]) == 0
     out = capsys.readouterr().out
-    assert "oy-node-stats.socket" in out and "/opt/yo/node-stats/oy_node_stats.py" in out
-    hub1, hub4 = config.parse({"node": [
-        {"id": "hub-1", "zone": "fsn1", "ssh": "root@192.0.2.10", "mesh": "100.76.56.87:7400", "etc": "/etc/oy", "data": "/var/lib/oy"},
-        {"id": "hub-4", "zone": "nrt", "ssh": "root@192.0.2.14", "mesh": "100.70.185.21:7400", "role": "learner"}]}).nodes
-    plan = steps.admin_plan(hub1, [hub4])
-    on1, on4 = [st for st in plan if st.node is hub1], [st for st in plan if st.node is hub4]
+    for f in steps.ADMIN_FILES:
+        assert f"/opt/yo/admin.new/{f}" in out
+    for u in steps.ADMIN_UNITS + ("oy-admin-status-yo.service", "oy-admin-status-yo-dev.service"):
+        assert f"/etc/systemd/system/{u}" in out
+    assert "/etc/oy/admin.toml" in out and "/etc/oy/admin-oy.env" in out  # the latter removed: no longer read
+
+
+def test_the_admins_configuration_is_what_the_page_reads(tmp_path):
+    e = envs(tmp_path)
+    assert [x.name for x in e] == ["yo", "yo-dev"]
+    text = steps.admin_config(e)
+    raw = tomllib.loads(text)
+    sys.path.insert(0, str(steps.ADMIN_SRC))
+    import envs as page_envs  # the admin's own reader
+    parsed = page_envs.parse(raw)
+    yo, dev = parsed["environment"]
+    assert (parsed["reboot_timer"], parsed["tunnel_unit"]) == ("yo-reboot.timer", "cloudflared.service")
+    assert (yo["label"], yo["hub_url"], yo["token_var"], yo["data"], yo["env_file"], yo["unit"]) == (
+        "Yo", "http://127.0.0.1:8080", "OY_ADMIN_TOKEN_YO", "/var/lib/oy/murmur", "/etc/oy/oy.env", "oy.service")
+    assert yo["nodes"] == [{"id": "hub-1", "zone": "fsn1", "stats": "local"},
+                           {"id": "hub-4", "zone": "nrt", "stats": "100.70.185.21:8081"}]
+    assert yo["node_stats"] == "/run/oy-node-stats/yo/node.json" and yo["formerly"] == "live"
+    assert yo["bot_apps"] == {"yogpt": "YoGPT", "cli": "CLI"}
+    assert yo["services"]["units"] == [{"label": "YoGPT", "unit": "yo-service@yogpt.service"}]
+    assert yo["release_names"] == {"ios/202611241344": "1.0.0-RC35"}
+    assert (dev["hub_url"], dev["token_var"], dev["unit"], dev["baseline"]) == (
+        "http://127.0.0.1:8090", "OY_ADMIN_TOKEN_YO_DEV", "oy-dev.service", ["ios"])
+    assert dev["nodes"] == [{"id": "hub-1", "zone": "fsn1"}] and dev["node_stats"] == ""  # no node_stats_port
+
+
+def test_tokens_copied_on_the_node_and_the_page_reads_them(tmp_path):
+    e = envs(tmp_path)
+    script = steps.admin_tokens_script(e)
+    assert "/etc/oy/oy.env" in script and "/etc/oy-dev/oy.env" in script and "OY_ADMIN_TOKEN_YO_DEV" in script
+    assert "/etc/oy/admin-tokens.env" in script and "chmod 0600" in script
+    dropins = steps.admin_dropins(e)
+    assert "EnvironmentFile=/etc/oy/admin-tokens.env\n" in dropins["yo-admin.service"]
+    assert "Environment=ADMIN_CONFIG=/etc/oy/admin.toml\n" in dropins["yo-admin-users.service"]
+    # The collector as the first environment's hub user, reading each environment's Murmur files.
+    assert "User=yo\n" in dropins["yo-admin-users.service"]
+    assert "ReadWritePaths=-/var/lib/oy/murmur -/var/lib/oy-dev/murmur\n" in dropins["yo-admin-users.service"]
+    unit = steps.admin_status_unit(e[1])
+    assert "User=yo-dev\n" in unit and "OY_BIN=/opt/yo/oy-dev OY_HUB_CONFIG=/etc/oy-dev/hub.toml" in unit
+    assert "/run/oy-admin-status/yo-dev" in unit
+
+
+def test_a_hub_with_its_admin_socket_needs_no_token(tmp_path):
+    (tmp_path / "yo.toml").write_text(LIVE.replace('label = "Yo"', 'label = "Yo"\nadmin_socket = "/run/oy/admin.sock"'))
+    (tmp_path / "yo-dev.toml").write_text(DEV)
+    s = config.load(str(tmp_path / "yo.toml"))
+    e = cli.admin_envs(s, type("A", (), {"with_": [str(tmp_path / "yo-dev.toml")]})(), "hub-1")
+    yo, dev = tomllib.loads(steps.admin_config(e))["environment"]
+    assert yo["admin_socket"] == "/run/oy/admin.sock" and "admin_socket" not in dev
+    script = steps.admin_tokens_script(e)
+    assert "OY_ADMIN_TOKEN_YO_DEV" in script and "OY_ADMIN_TOKEN_YO=" not in script and "/etc/oy/oy.env" not in script
+
+
+def test_node_stats_per_environment_the_members_open_to_the_admins_server_only(tmp_path):
+    e = envs(tmp_path)
+    plan = steps.admin_plan(e)
+    hub1, hub4 = e[0].s.nodes
+    on4 = [st for st in plan if st.node is hub4]
     assert {st.phase for st in on4} == {"node stats"}
     sock = next(st for st in on4 if st.title.startswith("socket")).stdin[1]
     assert "ListenStream=100.70.185.21:8081" in sock and "IPAddressAllow=100.76.56.87" in sock and "IPAddressDeny=any" in sock
-    # The admin's own node reads the file: no socket there (its mesh address's 8081 is the page's, for the ingress).
-    assert not any(st.title.startswith("socket") for st in on1)
-    unit = steps.node_stats_unit(hub4, [hub1, hub4])
-    assert "User=yo\n" in unit and "OY_DATA=/var/lib/yo/murmur" in unit
-    assert 'OY_NODE_PEERS=hub-1=100.76.56.87:7400 hub-4=100.70.185.21:7400' in unit
-    assert 'NODE_STATS_PEERS="hub-4=100.70.185.21:8081"' in steps.admin_env(hub1, [hub4])
-    # The services the Status lists: oy, and the connector on an ingress node.
-    assert "OY_NODE_UNITS=oy.service\"" in steps.node_stats_unit(hub4, [hub1, hub4], "cloudflared-oy")
-    hub4.ingress = True
-    assert "OY_NODE_UNITS=oy.service cloudflared-oy.service\"" in steps.node_stats_unit(hub4, [hub1, hub4], "cloudflared-oy")
-    # Nothing of Oy itself is restarted on the learner: only oy-node-stats.
-    assert not any("restart" in st.script or "oy.service " in st.script for st in on4)
+    # The admin's own server reads the file: no socket there; yo-dev has no node stats at all.
+    assert not any(st.title.startswith("socket") for st in plan if st.node is hub1)
+    assert not any("oy-node-stats-yo-dev" in st.title for st in plan)
+    unit = steps.node_stats_unit(hub4, e[0], e[0].members())
+    assert "User=yo\n" in unit and "OY_DATA=/var/lib/yo/murmur" in unit and "/run/oy-node-stats/yo" in unit
+    assert '"OY_NODE_PEERS=hub-1=100.76.56.87:7400 hub-4=100.70.185.21:7400"' in unit
+    assert '"OY_NODE_UNITS=oy.service cloudflared-oy.service"' in unit
+    assert '"OY_PROBE_URL=https://hub.example.org/.well-known/yo-hub"' in unit
+    start = next(st for st in on4 if st.title == "start, check").script
+    assert "oy-node-stats.service" in start and "probes.json" in start  # the one before environments: stopped, its history kept
+    assert not any("restart oy" in st.script or "oy.service " in st.script for st in on4)
 
 
-def test_the_dev_hub_is_oys_dev_node_not_the_legacy_one():
-    env = steps.admin_env(node())
-    assert "YO_HUB_DEV_UNIT=oy-dev.service\n" in env and "yo-hub-dev" not in env
-    assert "YO_HUB_DEV_URL=http://127.0.0.1:8090\n" in env
-    assert "YO_HUB_DEV_DB=/var/lib/oy-dev/murmur\n" in env and "YO_HUB_DEV_ENV_FILE=/etc/oy-dev/oy.env\n" in env
-    assert "ReadWritePaths=/var/lib/oy/murmur -/var/lib/oy-dev/murmur\n" in steps.admin_dropins(node())["yo-admin-users.service"]
-
-
-def test_every_file_it_sends_is_in_the_repo():
-    for st in steps.admin_plan(node()):
+def test_every_file_it_sends_is_in_the_repo(tmp_path):
+    for st in steps.admin_plan(envs(tmp_path)):
         if st.stdin and st.stdin[0] == "file":
             assert Path(st.stdin[1]).is_file(), st.stdin[1]
 
 
-def test_the_admin_reads_this_nodes_oy_and_keeps_the_secrets_where_they_are():
-    n = node()
-    env = steps.admin_env(n)
-    assert "YO_HUB_DB=/var/lib/oy/murmur\n" in env
-    assert "YO_HUB_ENV_FILE=/etc/oy/oy.env\n" in env
-    assert "YO_HUB_UNIT=oy.service\n" in env
-    assert "MESH_STATUS_FILE=/run/oy-admin-status/status.json\n" in env
-    assert "TOKEN" not in env and "PASSWORD" not in env and "SESSION" not in env
-    dropins = steps.admin_dropins(n)
-    # The collector reads Murmur's files as the hub's user: a -shm it creates stays the hub's.
-    assert "User=yo\n" in dropins["yo-admin-users.service"]
-    assert "ReadWritePaths=/var/lib/oy/murmur -/var/lib/oy-dev/murmur\n" in dropins["yo-admin-users.service"]
-    assert "EnvironmentFile=/etc/oy/admin-oy.env\n" in dropins["yo-admin.service"]
-    unit = steps.admin_status_unit(n)
-    assert "User=yo\n" in unit and "OY_BIN=/opt/yo/oy OY_HUB_CONFIG=/etc/oy/hub.toml" in unit
-    # Refuses without the operator's secrets file; never writes it.
-    first = steps.admin_plan(n)[0].script
-    assert "refused: /etc/yo/admin.env missing" in first
-    assert not any(st.script.startswith(f"install -D -m 0644 -o root -g root /dev/stdin {steps.ADMIN_SECRETS}")
-                   for st in steps.admin_plan(n))
+def test_refused_without_the_operators_secrets_never_writes_them(tmp_path):
+    plan = steps.admin_plan(envs(tmp_path))
+    assert "refused: /etc/yo/admin.env missing" in plan[0].script
+    assert not any(st.script.startswith(f"install -D -m 0644 -o root -g root /dev/stdin {steps.ADMIN_SECRETS}") for st in plan)
+
+
+def test_an_other_service_needs_a_node_on_the_same_server(tmp_path):
+    (tmp_path / "yo.toml").write_text(LIVE)
+    (tmp_path / "other.toml").write_text(DEV.replace('id = "hub-1"', 'id = "hub-7"').replace("192.0.2.10", "192.0.2.77"))
+    s = config.load(str(tmp_path / "yo.toml"))
+    a = type("A", (), {"with_": [str(tmp_path / "other.toml")]})()
+    try:
+        cli.admin_envs(s, a, "hub-1")
+    except SystemExit as e:
+        assert "has no node on hub-1" in str(e)
+    else:
+        raise AssertionError("an environment without a node on the admin's server was taken")

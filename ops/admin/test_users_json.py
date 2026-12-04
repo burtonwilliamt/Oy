@@ -76,14 +76,14 @@ class SnapshotTests(unittest.TestCase):
                 want.touch()
                 users.main()
                 fresh = json.loads(path.read_bytes())
-                self.assertEqual(fresh["dev_at"], fresh["at"])
+                self.assertEqual(fresh["collected"], {"live": fresh["at"], "dev": fresh["at"]})
                 self.assertEqual(fresh["tag"], users.snapshot_tag({**fresh, "at": 2, "updates": {"at": 3}}))
                 os.utime(want, (1, 1))
                 collect.reset_mock()
                 users.main()
                 cached = json.loads(path.read_bytes())
                 self.assertEqual([c.args[0] for c in collect.call_args_list], ["live"])
-                self.assertEqual((cached["dev"], cached["dev_at"]), (fresh["dev"], fresh["dev_at"]))
+                self.assertEqual((cached["dev"], cached["collected"]["dev"]), (fresh["dev"], fresh["collected"]["dev"]))
 
     def test_hourly_history_and_minute_buffer(self):
         with contextlib.closing(sqlite3.connect(":memory:")) as db:

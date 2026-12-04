@@ -1,5 +1,5 @@
 [Unit]
-Description=Yo admin page
+Description=Oy admin page
 After=network-online.target
 Wants=network-online.target
 

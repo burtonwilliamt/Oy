@@ -41,7 +41,7 @@ class RequestTests(unittest.TestCase):
             compress.assert_called_once()
             self.publish(1)  # the inode changed, even with the same timestamp
             self.assertIsNot(self.collector.snapshot()[0], first)
-        self.collector.want_dev()
+        self.collector.want("dev")
         self.assertTrue(self.want.with_name("want-dev").exists())
         self.assertFalse(self.want.exists())
 

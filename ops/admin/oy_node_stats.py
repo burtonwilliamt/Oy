@@ -36,7 +36,7 @@ from urllib.parse import quote, urlsplit
 OY = os.environ.get("OY_BIN", "/opt/yo/oy")
 CONFIG = os.environ.get("OY_HUB_CONFIG", "/etc/oy/hub.toml")
 DATA = os.environ.get("OY_DATA", "/var/lib/oy/murmur")
-PROBE_URL = os.environ.get("OY_PROBE_URL", "https://hub.justyo.app/.well-known/yo-hub")
+PROBE_URL = os.environ.get("OY_PROBE_URL", "")  # the service's public health URL (oy-deploy: [ingress] hostname); "" none
 STATE = os.environ.get("STATE_DIRECTORY", ".")
 REGIONS = ("eu", "am", "as", "other")
 RTT_KINDS = tuple(f"rtt-{r}-{b}" for r in REGIONS for b in range(5))
@@ -310,7 +310,7 @@ def round_once(out_dir: str, history: History, members: dict) -> dict:
         out["errors"]["counts"] = str(e)[:200]
     out["units"] = units(os.environ.get("OY_NODE_UNITS", ""))
     out["health"] = health()
-    edge = probe_edge()
+    edge = probe_edge() if PROBE_URL else {"error": "no OY_PROBE_URL"}
     mesh = {name: probe_tcp(host, port) for name, (host, port) in members.items() if name != out.get("id")}
     history.add(minute, {"edge": edge.get("warm"), "cold": edge.get("cold"), "mesh": mesh})
     out["probe"] = {"url": PROBE_URL, "last": {**edge, "mesh": mesh}, **history.slots(minute)}

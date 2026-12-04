@@ -42,9 +42,9 @@ def test_a_dev_node_has_its_own_units(tmp_path):
     s = config.load(path)
     n = s.node("hub-1")
     scripts = "\n".join(st.script + (st.stdin[1] if st.stdin and st.stdin[0] == "text" else "")
-                        for st in steps.backup_plan(s, n) + steps.admin_plan(n) + steps.update_plan(n, "oy"))
+                        for st in steps.backup_plan(s, n) + steps.admin_plan([steps.Env(s, n)]) + steps.update_plan(n, "oy"))
     assert "oy-dev-backup.timer" in scripts and "After=network-online.target oy-dev.service" in scripts
-    assert "YO_HUB_UNIT=oy-dev.service" in scripts and "YO_HUB_DB=/var/lib/oy-dev/murmur" in scripts
+    assert 'unit = "oy-dev.service"' in scripts and 'data = "/var/lib/oy-dev/murmur"' in scripts
     assert "systemctl restart oy-dev\n" in scripts and "OY_ETC=/etc/oy-dev OY_USER=yo-dev" in scripts
     assert "oy-backup.timer" not in scripts and "oy.service" not in scripts.replace("oy-dev.service", "")
 

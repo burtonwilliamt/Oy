@@ -9,6 +9,8 @@ import unittest
 from unittest.mock import patch
 
 HERE = Path(__file__).parent
+# The example configuration's environments (admin.example.toml): live and dev, each hub's token by its variable.
+TOKENS = {"OY_ADMIN_TOKEN_LIVE": "test-token", "OY_ADMIN_TOKEN_DEV": "test-token"}
 
 
 def load(name):
@@ -39,9 +41,9 @@ class HelpTests(unittest.TestCase):
             self.assertEqual(rows[1]["count"], 20)
             self.assertEqual(rows[1]["done"], 1)
         with patch.dict(os.environ, {"ADMIN_USER":"test", "ADMIN_PASSWORD_HASH":"unused", "ADMIN_SESSION_KEY":"00",
-                "ACCESS_TEAM":"invalid", "ACCESS_AUD":"test", "YO_ADMIN_TOKEN":"test-token"}):
+                "ACCESS_TEAM":"invalid", "ACCESS_AUD":"test", **TOKENS}):
             admin = load("admin")
-        with patch.object(admin, "hub_call", return_value=b'[]') as send:
+        with patch.dict(os.environ, TOKENS), patch.object(admin, "hub_call", return_value=b'[]') as send:
             admin.diagnostics_request("dev", {"id":7, "done":True})
             request = send.call_args.args[0]
             self.assertTrue(request.full_url.endswith("/v1/admin/diagnostics"))
@@ -61,7 +63,7 @@ class HelpTests(unittest.TestCase):
                 db.execute("CREATE TABLE account_device(id BLOB, user_id BLOB, last_seen_at INTEGER, app TEXT)")
                 now = int(users.time.time() * 1000)
                 db.executemany("INSERT INTO account_device VALUES(?,?,?,?)", [
-                    (b"1", b"u", now, "ios/1"), (b"2", b"u", now, "android/1"), (b"3", b"v", now, "yogpt/1"),
+                    (b"1", b"u", now, "ios/1"), (b"2", b"u", now, "android/1"), (b"3", b"v", now, "chatbot/1"),
                     (b"4", b"w", (today - 1) * users.DAY_MS, "ios/1"), (b"5", b"x", (today - 20) * users.DAY_MS, "ios/1")])
                 db.execute("CREATE TABLE diag_install(diagnostic_id INTEGER, install BLOB, day INTEGER, PRIMARY KEY(diagnostic_id, install, day))")
                 db.executemany("INSERT INTO diag_install VALUES(?,?,?)", [
@@ -153,12 +155,12 @@ class HelpTests(unittest.TestCase):
     def test_support_proxy_plain_text_and_no_content(self):
         with patch.dict(os.environ, {"ADMIN_USER":"test", "ADMIN_PASSWORD_HASH":"unused",
                 "ADMIN_SESSION_KEY":"00", "ACCESS_TEAM":"invalid", "ACCESS_AUD":"test",
-                "YO_ADMIN_TOKEN":"test-token", "YO_HUB_DEV_URL":"http://localhost:19090"}):
+                **TOKENS}):
             admin = load("admin")
-        with patch.object(admin,"hub_call",return_value=b"") as send:
+        with patch.dict(os.environ, TOKENS), patch.object(admin,"hub_call",return_value=b"") as send:
             self.assertEqual(admin.support_request("dev","messages/" + "a"*32,"reply 🎨"),{})
             request = send.call_args.args[0]
-            self.assertEqual(request.full_url,"http://localhost:19090/v1/admin/messages/" + "a"*32)
+            self.assertEqual(request.full_url,"http://localhost:8090/v1/admin/messages/" + "a"*32)
             self.assertEqual(request.data,"reply 🎨".encode())
             self.assertEqual(request.get_header("Yo-admin-token"),"test-token")
 
@@ -190,8 +192,11 @@ class ReservedTests(unittest.TestCase):
     def setUp(self):
         with patch.dict(os.environ, {"ADMIN_USER": "test", "ADMIN_PASSWORD_HASH": "unused",
                 "ADMIN_SESSION_KEY": "00", "ACCESS_TEAM": "invalid", "ACCESS_AUD": "test",
-                "YO_ADMIN_TOKEN": "test-token", "YO_HUB_DEV_URL": "http://localhost:19090"}):
+                **TOKENS}):
             self.admin = load("admin")
+        tokens = patch.dict(os.environ, TOKENS)
+        tokens.start()
+        self.addCleanup(tokens.stop)
 
     def test_proxy_methods_bodies_and_skeleton_name_encoding(self):
         import json
@@ -204,7 +209,7 @@ class ReservedTests(unittest.TestCase):
                     return_value=b'{"names": []}') as send:
                 self.admin.reserved_request("dev", method, data, name)
                 request = send.call_args.args[0]
-                self.assertEqual(request.full_url, "http://localhost:19090/v1/admin/reserved" + suffix)
+                self.assertEqual(request.full_url, "http://localhost:8090/v1/admin/reserved" + suffix)
                 self.assertEqual(request.method, method)
                 self.assertEqual(request.get_header("Yo-admin-token"), "test-token")
                 self.assertEqual(None if request.data is None else json.loads(request.data), data)

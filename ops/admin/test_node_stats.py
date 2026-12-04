@@ -13,6 +13,8 @@ import unittest
 import urllib.request
 from unittest.mock import patch
 
+from testing import write_config
+
 HERE = Path(__file__).parent
 spec = importlib.util.spec_from_file_location("oy_node_stats", HERE / "oy_node_stats.py")
 ns = importlib.util.module_from_spec(spec)
@@ -140,8 +142,10 @@ class AdminFetchTests(unittest.TestCase):
         self.file = Path(tmp.name, "node.json")
         env = patch.dict(os.environ, {
             "ADMIN_USER": "test", "ADMIN_PASSWORD_HASH": "unused", "ADMIN_SESSION_KEY": "00", "ACCESS_TEAM": "invalid",
-            "ACCESS_AUD": "test", "STATE_DIRECTORY": tmp.name, "NODE_STATS_FILE": str(self.file),
-            "NODE_STATS_PEERS": "hub-9=127.0.0.1:9"})
+            "ACCESS_AUD": "test", "STATE_DIRECTORY": tmp.name,
+            "ADMIN_CONFIG": write_config(tmp.name, live={"node_stats": str(self.file), "nodes": [
+                {"id": "hub-1", "zone": "fsn1", "stats": "local"}, {"id": "hub-9", "zone": "x", "stats": "127.0.0.1:9"}]},
+                dev={"nodes": [{"id": "hub-1", "zone": "fsn1"}]})})
         env.start()
         self.addCleanup(env.stop)
         spec = importlib.util.spec_from_file_location("admin", HERE / "admin.py")
@@ -149,9 +153,9 @@ class AdminFetchTests(unittest.TestCase):
         spec.loader.exec_module(self.admin)
 
     def test_this_node_from_its_file_the_others_listed_with_their_error(self):
-        self.assertEqual(self.admin._nodes(1), [])  # none answers: the card as before
+        self.assertEqual(self.admin._nodes("live", 1), [])  # none answers: the card as before
         self.file.write_text(json.dumps({"id": "hub-1", "role": "leader"}))
-        nodes = self.admin._nodes(2)
+        nodes = self.admin._nodes("live", 2)
         self.assertEqual([(n["name"], n.get("role")) for n in nodes], [("hub-1", "leader"), ("hub-9", None)])
         self.assertIn("unreachable", nodes[1])
 
@@ -174,8 +178,8 @@ class AdminFetchTests(unittest.TestCase):
         self.assertIsNone(self.admin.mesh_with_probes(None, nodes, now))
 
     def test_nothing_without_node_stats_anywhere(self):
-        os.environ["NODE_STATS_PEERS"] = ""
-        self.assertEqual(self.admin._nodes(3), [])
+        self.assertEqual(self.admin._nodes("dev", 3), [])  # its members have no stats
+        self.assertEqual(self.admin._nodes("other", 3), [])
 
 
 def node(id, zone, role, hour, counts, mesh=None, at=None):

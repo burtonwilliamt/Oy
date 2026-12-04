@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from test_help import load
+from testing import write_config
 
 NOW = 1_800_000_000
 
@@ -16,8 +17,11 @@ class ServicesTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.book = str(Path(temp.name) / "book.sqlite")
-        with patch.dict(os.environ, {"YO_SERVICES_DB": self.book, "YO_SERVICES_DEV_DB": self.book + "-none"}):
-            self.users = load("users")
+        config = patch.dict(os.environ, {"ADMIN_CONFIG": write_config(
+            temp.name, live={"services": {"db": self.book}}, dev={"services": {"db": self.book + "-none"}})})
+        config.start()
+        self.addCleanup(config.stop)
+        self.users = load("users")
 
     def test_bots_and_reminders(self):
         self.assertIsNone(self.users.services("live", NOW * 1000))

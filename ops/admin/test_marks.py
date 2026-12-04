@@ -159,7 +159,7 @@ class UsersTabCollectorTests(unittest.TestCase):
                 # Signed up 40 days ago: one seen 35 days later, one the day after, one never again; a bot left out;
                 # one 3 days ago, seen 2 days later; one 100 days ago (out of the cohorts, but seen this month).
                 rows = [(1, now - 40 * day, now - 5 * day, "ios/1"), (2, now - 40 * day, now - 39 * day + 1, "ios/1"),
-                        (3, now - 40 * day, now - 40 * day, "android/1"), (4, now - 40 * day, now, "yogpt/1"),
+                        (3, now - 40 * day, now - 40 * day, "android/1"), (4, now - 40 * day, now, "chatbot/1"),
                         (5, now - 3 * day, now - day, "ios/1"), (6, now - 100 * day, now - 2 * day, "ios/1")]
                 for i, created, seen, app in rows:
                     db.execute("INSERT INTO account VALUES(?,?)", (bytes([i]), created))
@@ -183,7 +183,7 @@ class UsersTabCollectorTests(unittest.TestCase):
                     ("yo-out", minute - 60, 4), ("group-create", minute - 2 * 24 * 60, 1),
                     ("media-in", (day - 20) * 24 * 60, 9),  # older than 14 days: only in the total
                     ("media-in-bytes", minute, 3_000_000), ("media-in-bytes", (day - 20) * 24 * 60, 9_000_000),
-                    ("bot-yo", minute, 7), ("bot-media:YoGPT", minute, 2)])
+                    ("bot-yo", minute, 7), ("bot-media:Chatbot", minute, 2)])
             e = users.hub("live", path)["events"]
             self.assertEqual(e["yo-in"]["hours"][-1], 5)
             self.assertEqual(e["yo-out"]["hours"][-2], 4)
@@ -201,7 +201,7 @@ class UsersTabCollectorTests(unittest.TestCase):
             self.assertEqual(e["media-in-bytes"]["total"], 12_000_000)
             self.assertEqual(e["yo-in"]["total"], 5)  # a bot's sends are apart: not in the human counts
             self.assertEqual(e["bot-yo"]["hours"][-1], 7)
-            self.assertEqual(e["bot-media:YoGPT"]["total"], 2)
+            self.assertEqual(e["bot-media:Chatbot"]["total"], 2)
             self.assertEqual(e["media-out"]["total"], 0)
             self.assertEqual(e["media-out"]["today"], 0)
             self.assertEqual(e["yo-in"]["today"], 5)

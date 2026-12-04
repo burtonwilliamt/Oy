@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Hub administration with Cloudflare Access verification, scrypt login and signed sessions.
-Python standard library only. Configuration: README.md, Admin, and the settings read below.
+Python standard library only. The environments it shows (Oy services, each with its hub, data and nodes) come from its
+configuration (envs.py, ADMIN_CONFIG); the login, session key and Cloudflare Access from the settings read below.
 """
 
 import base64
@@ -24,6 +25,10 @@ from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
+import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python3 -I leaves this file's folder out
+import envs  # noqa: E402
+
 LISTEN = (os.environ.get("ADMIN_LISTEN", "localhost"), int(os.environ.get("ADMIN_PORT", "8081")))
 USER = os.environ["ADMIN_USER"]
 PASSWORD_HASH = os.environ["ADMIN_PASSWORD_HASH"]
@@ -34,16 +39,32 @@ AUD = os.environ["ACCESS_AUD"]
 ORIGIN = os.environ.get("ADMIN_ORIGIN", "https://localhost")
 SESSION_SECONDS = 30 * 86400  # a month, renewed on every page load: the admin stays signed in while it is used
 COOKIE = "__Host-yo_admin"
-HUB_URLS = {"live": os.environ.get("YO_HUB_URL", "http://localhost:8080"),
-            "dev": os.environ.get("YO_HUB_DEV_URL", "http://localhost:8090")}
-ADMIN_TOKEN = os.environ.get("YO_ADMIN_TOKEN", "")
-# The hubs' local admin sockets (the hub's YO_ADMIN_SOCKET): with one, that hub's admin routes go through it and need
-# no YO_ADMIN_TOKEN (issue #20: the token goes once every hub has its socket).
-HUB_SOCKETS = {"live": os.environ.get("YO_HUB_SOCKET", ""), "dev": os.environ.get("YO_HUB_DEV_SOCKET", "")}
+
+
+def hub_admin(hub: str) -> tuple[str, dict]:
+    """An environment's hub: its /v1/admin/ base URL and what admits the admin there. With the hub's local admin
+    socket (admin_socket: the hub's YO_ADMIN_SOCKET, issue #20) the requests go through it and need nothing; without
+    one, the hub's admin token (its token_var in this process's environment)."""
+    env = envs.get(hub)
+    if not env:
+        raise ValueError(f"no environment {hub!r}")
+    base = env["hub_url"].rstrip("/") + "/v1/admin/"
+    if env.get("admin_socket"):
+        return base, {}
+    token = envs.token(hub)
+    if not token:
+        raise ValueError(f"no admin token for {hub!r} (its token_var {env.get('token_var')!r} is not set)")
+    return base, {"Yo-Admin-Token": token}
+
+
+def hub_socket(base: str) -> str:
+    """The admin socket of the environment whose hub is at `base` (its URL); "" without one."""
+    base = base.rstrip("/")
+    return next((e.get("admin_socket") or "" for e in envs.all() if e["hub_url"].rstrip("/") == base), "")
 
 
 class UnixHTTPConnection(http.client.HTTPConnection):
-    """HTTP over a Unix socket: the hub's admin socket."""
+    """HTTP over a Unix socket: a hub's admin socket."""
 
     def __init__(self, path, timeout=5):
         super().__init__("localhost", timeout=timeout)
@@ -54,22 +75,6 @@ class UnixHTTPConnection(http.client.HTTPConnection):
         sock.settimeout(self.timeout)
         sock.connect(self.path)
         self.sock = sock
-
-
-def hub_socket(hub):
-    """The admin socket of a hub by name, or of the hub at a base URL; "" without one."""
-    if hub in HUB_SOCKETS:
-        return HUB_SOCKETS[hub]
-    return next((HUB_SOCKETS.get(name, "") for name, url in HUB_URLS.items() if url.rstrip("/") == hub), "")
-
-
-def admin_headers(hub, **headers):
-    """The admin token's header when the hub has no socket; refused when it has neither."""
-    if hub_socket(hub):
-        return headers
-    if not ADMIN_TOKEN:
-        raise ValueError("YO_ADMIN_TOKEN is not configured")
-    return {"Yo-Admin-Token": ADMIN_TOKEN, **headers}
 
 
 def b64u(data: str) -> bytes:
@@ -200,8 +205,9 @@ class CollectorRequest:
         self.request_file = request_file
         self.users_file = users_file
 
-    def want_dev(self):
-        marker = os.path.join(os.path.dirname(self.request_file), "want-dev")
+    def want(self, hub):
+        """Collect this (not the default) environment too, for the next 2 minutes."""
+        marker = os.path.join(os.path.dirname(self.request_file), "want-" + hub)
         with open(marker, "ab"):
             os.utime(marker, None)
 
@@ -288,6 +294,37 @@ def done_set(key: str, done: bool) -> None:
 # The active users, queue and open problems over time come from the hub's hourly stats (users.py), not from here.
 
 
+def rename_environments() -> None:
+    """Once, at start: an environment configured with `formerly` (its name before, e.g. "live") takes over what this
+    admin kept under that name: its version history (VERSIONS_FILE) and its done marks (DONE_FILE, "name:id")."""
+    renames = {e["formerly"]: e["name"] for e in envs.all() if e.get("formerly") and e["formerly"] != e["name"]}
+    if not renames:
+        return
+    with _done_lock:
+        keys = done_read()
+        moved = sorted({(renames[k.split(":", 1)[0]] + ":" + k.split(":", 1)[1]) if k.split(":", 1)[0] in renames else k
+                        for k in keys})
+        if moved != sorted(keys):
+            with open(DONE_FILE + ".new", "w") as f:
+                json.dump(moved, f)
+            os.replace(DONE_FILE + ".new", DONE_FILE)
+    with _versions_lock:
+        try:
+            history = json.loads(read_bytes(VERSIONS_FILE))
+        except (OSError, ValueError):
+            return
+        changed = False
+        for old, new in renames.items():
+            for suffix in ("", "_hours", "_build_days", "_build_hours"):
+                if old + suffix in history and new + suffix not in history:
+                    history[new + suffix] = history.pop(old + suffix)
+                    changed = True
+        if changed:
+            with open(VERSIONS_FILE + ".new", "w") as f:
+                json.dump(history, f)
+            os.replace(VERSIONS_FILE + ".new", VERSIONS_FILE)
+
+
 # App versions per UTC day for the Versions row: the collector's "versions_day" (of the devices seen today: current,
 # update out, must update, unknown), the day's latest kept here for good (history starts with this file). Counts only.
 VERSIONS_FILE = os.environ.get("STATE_DIRECTORY", "./state") + "/version-days.json"
@@ -308,8 +345,9 @@ def version_days(snapshot: dict, now_ms=None) -> dict:
         except (OSError, ValueError):
             history = {}
         changed = False
-        for hub in ("live", "dev"):
-            if hub == "dev" and snapshot.get("dev_at", snapshot.get("at")) != snapshot.get("at"):
+        for hub in envs.names():
+            # An environment the collector left out this time (not shown on the page): its history stays as it was.
+            if (snapshot.get("collected") or {}).get(hub, snapshot.get("at")) != snapshot.get("at"):
                 continue
             days = history.get(hub) if isinstance(history.get(hub), dict) else {}
             day = (snapshot.get(hub) or {}).get("versions_day") if isinstance(snapshot.get(hub), dict) else None
@@ -361,7 +399,7 @@ def version_days(snapshot: dict, now_ms=None) -> dict:
             except OSError:
                 pass
     out = dict(snapshot)
-    for hub in ("live", "dev"):
+    for hub in envs.names():
         if isinstance(out.get(hub), dict):
             out[hub] = {**out[hub], "version_days": history.get(hub, {}), "version_hours": history.get(hub + "_hours", {}),
                         "build_days": history.get(hub + "_build_days", {}), "build_hours": history.get(hub + "_build_hours", {})}
@@ -407,39 +445,12 @@ def hub_call(request):
 
 
 def support_request(hub, suffix="", body=None, method=None):
-    headers = admin_headers(hub, **{"Content-Type": "text/plain; charset=utf-8"})
-    request = urllib.request.Request(HUB_URLS[hub].rstrip("/") + "/v1/admin/" + suffix,
-        data=None if body is None else body.encode("utf-8"), method=method, headers=headers)
+    base, auth = hub_admin(hub)
+    request = urllib.request.Request(base + suffix,
+        data=None if body is None else body.encode("utf-8"), method=method,
+        headers={**auth, "Content-Type": "text/plain; charset=utf-8"})
     payload = hub_call(request)
     return json.loads(payload) if payload else {}
-
-
-# The pictures YoGPT can send (NNN.jpg) and their README.md table (| NNN.jpg | idea |), read only.
-REPLIES = os.environ.get("YOGPT_REPLIES", "./replies")
-REPLY_NAME = re.compile(r"\d{1,4}\.jpg")
-
-
-def replies() -> list[dict]:
-    try:
-        names = sorted((n for n in os.listdir(REPLIES) if REPLY_NAME.fullmatch(n)), key=lambda n: int(n[:-4]))
-    except OSError:
-        return []
-    ideas = {}
-    try:
-        for line in read(os.path.join(REPLIES, "README.md")).splitlines():
-            cells = [c.strip() for c in line.strip().strip("|").split("|", 1)]
-            if len(cells) == 2 and REPLY_NAME.fullmatch(cells[0]):
-                ideas[cells[0]] = cells[1].strip().rstrip("|").strip()
-    except (OSError, UnicodeDecodeError):
-        pass
-    out = []
-    for n in names:
-        try:
-            version = int(os.stat(under(REPLIES, n)).st_mtime)
-        except OSError:
-            continue
-        out.append({"name": n, "number": int(n[:-4]), "idea": ideas.get(n), "v": version})
-    return out
 
 
 def under(base: str, name: str) -> str:
@@ -490,15 +501,16 @@ def unit(name: str) -> dict:
 
 
 def reserved_request(hub, method="GET", data=None, name=None, kind=None):
-    headers = admin_headers(hub, **{"Content-Type": "application/json"})
+    base, auth = hub_admin(hub)
     from urllib.parse import quote
-    url = HUB_URLS[hub].rstrip("/") + "/v1/admin/reserved"
+    url = base + "reserved"
     if name is not None:
         url += "/" + quote(name, safe="")
     if kind is not None:
         url += "?kind=" + quote(kind, safe="")
     request = urllib.request.Request(url, method=method,
-        data=None if data is None else json.dumps(data).encode(), headers=headers)
+        data=None if data is None else json.dumps(data).encode(),
+        headers={**auth, "Content-Type": "application/json"})
     payload = hub_call(request)
     return json.loads(payload) if method != "DELETE" else {}
 
@@ -509,18 +521,19 @@ NAMES_ACTIONS = {"import": ("POST", "import"), "test": ("POST", "test"), "report
 
 
 def names_request(hub, action, body=None):
+    base, auth = hub_admin(hub)
     method, path = NAMES_ACTIONS[action]
-    headers = admin_headers(hub, **{"Content-Type": "text/plain" if action == "import" else "application/json"})
-    request = urllib.request.Request(HUB_URLS[hub].rstrip("/") + "/v1/admin/names/" + path, method=method,
-        data=None if body is None else body.encode(), headers=headers)
+    request = urllib.request.Request(base + "names/" + path, method=method,
+        data=None if body is None else body.encode(),
+        headers={**auth, "Content-Type": "text/plain" if action == "import" else "application/json"})
     return json.loads(hub_call(request))
 
 
 def diagnostics_request(hub, data):
-    headers = {"Content-Type": "application/json"}
-    headers = headers if hub_socket(hub) else {"Yo-Admin-Token": ADMIN_TOKEN, **headers}
-    request = urllib.request.Request(HUB_URLS[hub].rstrip("/") + "/v1/admin/diagnostics",
-        method="PUT", data=json.dumps(data).encode(), headers=headers)
+    base, auth = hub_admin(hub)
+    request = urllib.request.Request(base + "diagnostics",
+        method="PUT", data=json.dumps(data).encode(),
+        headers={**auth, "Content-Type": "application/json"})
     return json.loads(hub_call(request))
 
 
@@ -537,17 +550,17 @@ LIVE_HELLO = b"retry: 2000\n" + LIVE_PING + b"\n"
 
 
 def live_stream(hub: str):
-    headers = admin_headers(hub, Accept="text/event-stream")
-    path = hub_socket(hub)
+    base, auth = hub_admin(hub)
+    path = hub_socket(base.rpartition("/v1/admin/")[0])
     if path:
         conn = UnixHTTPConnection(path, timeout=LIVE_IDLE)
-        conn.request("GET", "/v1/admin/live", headers=headers)
+        conn.request("GET", "/v1/admin/live", headers={**auth, "Accept": "text/event-stream"})
         response = conn.getresponse()
         if response.status >= 400:
             conn.close()
             raise urllib.error.HTTPError("/v1/admin/live", response.status, response.reason, response.headers, None)
         return response
-    request = urllib.request.Request(HUB_URLS[hub].rstrip("/") + "/v1/admin/live", headers=headers)
+    request = urllib.request.Request(base + "live", headers={**auth, "Accept": "text/event-stream"})
     return urllib.request.urlopen(request, timeout=LIVE_IDLE)
 
 
@@ -601,92 +614,33 @@ def reboot() -> dict:
     return {"needed": os.path.exists("/run/reboot-required"), "packages": sorted(set(packages))}
 
 
-def hub_unit() -> dict:
+def hub_unit(hub: str) -> dict:
+    """The environment's hub on this server: its unit, and its version as oy_status.py wrote it."""
+    env = envs.get(hub)
     try:
-        version = read(os.environ.get("YO_HUB_VERSION_FILE", "./version")).strip()
-    except OSError:
+        version = read(os.path.join(env["status_dir"], "version")).strip()
+    except (OSError, KeyError):
         version = None
-    return {**unit(os.environ.get("YO_HUB_UNIT", "oy.service")), "version": version}
+    return {**unit(env["unit"]), "version": version} if env.get("unit") else {"state": None, "version": version}
 
 
-# The mesh heartbeat (yo-mesh): this node's view of the other servers, rewritten every second.
-def mesh() -> dict | None:
+# The environment's mesh as this node sees it (oy_status.py: `oy status --json` every few seconds).
+def mesh(hub: str) -> dict | None:
     try:
-        with open(os.environ.get("MESH_STATUS_FILE", "/run/yo-mesh/status.json")) as f:
+        with open(os.path.join(envs.get(hub).get("status_dir") or "", "status.json")) as f:
             return json.load(f)
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         return None
 
 
-def mesh_slots(history):
-    """Ten-minute slots, oldest first. Weight each minute's RTT by its answers."""
-    step, minutes = 10, history["minutes"]
-    links = {}
-    pairs = {}
-    for name, direction in history["links"].items():
-        source, dest = name.split(">")
-        pair = tuple(sorted((source, dest)))
-        pairs.setdefault(pair, {})[source] = direction
-    for pair, directions in pairs.items():
-        slots = []
-        first = None
-        for start in range(0, minutes, step):
-            elapsed, answers = [0, 0], [0, 0]
-            failures = gaps = 0
-            for minute in range(start, min(start + step, minutes)):
-                pings = 0
-                for i, source in enumerate(pair):
-                    link = directions.get(source)
-                    if link is None:
-                        continue
-                    ok, fail = link["ok"][minute], link["fail"][minute]
-                    pings += ok + fail
-                    failures += fail
-                    if link["rtt"][minute] is not None:
-                        elapsed[i] += link["rtt"][minute] * ok
-                        answers[i] += ok
-                if first is None and pings:
-                    first = minute
-                if first is not None and not pings:
-                    gaps += 1
-            if first is not None:
-                avg = [round(t / n, 1) if n else None for t, n in zip(elapsed, answers)]
-                slots.append([*avg, failures, gaps])
-        if first is not None:
-            links[">".join(pair)] = {"first_min": history["end_min"] - minutes + 1 + first, "slots": slots}
-    return {"end_min": history["end_min"], "minutes": minutes, "step": step, "links": links}
-
-
-@lru_cache(maxsize=1)
-def _mesh_history(path, inode, mtime):
-    with open(path) as f:
-        return mesh_slots(json.load(f))
-
-
-def mesh_history():
-    path = os.environ.get("MESH_HISTORY_FILE", "/run/yo-mesh/history.json")
-    try:
-        st = os.stat(path)
-        return _mesh_history(path, st.st_ino, st.st_mtime_ns)
-    except FileNotFoundError:
-        return None
-
-
-# Every node's own numbers (oy_node_stats.py, once a minute): this node's from its file, the other members' from
-# their oy-node-stats socket over the mesh's network (NODE_STATS_PEERS "hub-4=100.70.185.21:8081 ...", written by
-# oy-deploy admin; each socket admits this node only). Fetched at most every 30 s, all at once; a node that does not
-# answer is listed with its error. Counts and milliseconds only.
-NODE_STATS_FILE = os.environ.get("NODE_STATS_FILE", "/run/oy-node-stats/node.json")
-
-
-def node_stats_peers(text: str) -> list[tuple[str, str]]:
-    return [(name, addr) for name, _, addr in (item.partition("=") for item in text.split()) if name and addr]
-
-
-def fetch_node(name: str, addr: str) -> dict:
+# Every node's own numbers (oy_node_stats.py, once a minute), per environment (its `nodes`): this server's from its
+# file (stats "local": the environment's node_stats), the other members' from their oy-node-stats socket over the
+# mesh's network (stats "HOST:PORT"; each socket admits this server only). Fetched at most every 30 s, all at once; a
+# node that does not answer is listed with its error. Counts and milliseconds only.
+def fetch_node(name: str, addr: str, local: str = "") -> dict:
     try:
         if addr == "local":
-            data = json.loads(read_bytes(NODE_STATS_FILE))
+            data = json.loads(read_bytes(local))
         else:
             with urllib.request.urlopen(f"http://{addr}/node.json", timeout=3) as r:
                 data = json.load(r)
@@ -697,13 +651,14 @@ def fetch_node(name: str, addr: str) -> dict:
         return {"name": name, "id": name, "unreachable": str(getattr(e, "reason", e))[:120]}
 
 
-@lru_cache(maxsize=2)
-def _nodes(slot: int) -> list[dict]:
-    peers = [("local", "local")] + node_stats_peers(os.environ.get("NODE_STATS_PEERS", ""))
+@lru_cache(maxsize=8)
+def _nodes(hub: str, slot: int) -> list[dict]:
+    env = envs.get(hub)
+    peers = [(n.get("id", "?"), n["stats"]) for n in env.get("nodes", []) if n.get("stats")]
     out = [None] * len(peers)
 
     def one(i, name, addr):
-        out[i] = fetch_node(name, addr)
+        out[i] = fetch_node(name, addr, env.get("node_stats", ""))
     threads = [threading.Thread(target=one, args=(i, *p)) for i, p in enumerate(peers)]
     for t in threads:
         t.start()
@@ -715,8 +670,8 @@ def _nodes(slot: int) -> list[dict]:
     return nodes
 
 
-def nodes() -> list[dict]:
-    return _nodes(int(time.time() // 30))
+def nodes(hub: str) -> list[dict]:
+    return _nodes(hub, int(time.time() // 30))
 
 
 def mesh_with_probes(status: dict | None, nodes: list[dict], now_ms: int) -> dict | None:
@@ -834,19 +789,8 @@ def remember(out: dict, now: float) -> list:
         return list(HISTORY)
 
 
-@lru_cache(maxsize=4)
-def hub_counts(hub, minute):
-    """The selected hub flushes once a minute. Standalone and older hubs have no stats route."""
-    try:
-        return support_request(hub, "stats").get("hubs", {})
-    except urllib.error.HTTPError as error:
-        if error.code == 404:
-            return {}
-        raise
-
-
-def stats() -> dict:
-    out = stats_now()
+def stats(hub: str) -> dict:
+    out = stats_now(hub)
     out["history"] = remember(out, time.time())
     with _history_lock:
         out["history_day"] = [q[:6] for q in HISTORY_DAY]
@@ -860,10 +804,13 @@ def failed_unit_count() -> int:
     return int(result.stdout.strip())
 
 
-def stats_now() -> dict:
+def stats_now(hub: str) -> dict:
+    """This server's figures, and the selected environment's hub, mesh and nodes; every environment's hub unit (the
+    Status card lists them) and the selected one's services (its bots' units)."""
     cpu, net = section("cpu/network", cpu_net) or (None, None)
     uname = os.uname()
-    every = section("nodes", nodes)
+    every = section("nodes", lambda: nodes(hub))
+    services = envs.get(hub).get("services", {}).get("units", [])
     return {
         "host": uname.nodename,
         "kernel": uname.release,
@@ -873,13 +820,14 @@ def stats_now() -> dict:
         "disk": section("disk", disk),
         "network": net,
         "reboot": section("reboot", reboot),
-        "hub": section("hub", hub_unit),
-        "hub_dev": section("hub_dev", lambda: unit(os.environ.get("YO_HUB_DEV_UNIT", "oy-dev.service"))),
-        "tunnel": section("tunnel", lambda: unit(os.environ.get("ADMIN_TUNNEL_UNIT", "cloudflared.service"))),
-        "yogpt": section("yogpt", lambda: unit(os.environ.get("YOGPT_UNIT", "yo-yogpt.service"))),
+        "env": hub,
+        "hub": section("hub", lambda: hub_unit(hub)),
+        "hubs": {name: section("hub " + name, lambda name=name: hub_unit(name)) for name in envs.names() if name != hub},
+        "tunnel": section("tunnel", lambda: unit(envs.setting("tunnel_unit", "cloudflared.service"))),
+        "services": [{"label": u.get("label") or u.get("unit"), **(section("service", lambda u=u: unit(u["unit"])) or {})}
+                     for u in services if u.get("unit")],
         "failed_units": section("failed_units", failed_unit_count),
-        "mesh": section("mesh", lambda: mesh_with_probes(mesh(), every, int(time.time() * 1000))),
-        "mesh_history": section("mesh_history", mesh_history),
+        "mesh": section("mesh", lambda: mesh_with_probes(mesh(hub), every, int(time.time() * 1000))),
         "nodes": every,
     }
 
@@ -901,7 +849,13 @@ FILES = {"/app.css": "text/css; charset=utf-8", "/app.js": "text/javascript; cha
 
 def page(name: str) -> bytes:
     with open(under(HERE, name), "rb") as f:
-        return f.read()
+        body = f.read()
+    if name == "dashboard.html":
+        # The environments the switcher offers (name, label, bot apps; no paths or token names), on the body.
+        from html import escape
+        body = body.replace(b'<body class="dash">', b'<body class="dash" data-envs="'
+                            + escape(json.dumps(envs.public()), quote=True).encode() + b'">', 1)
+    return body
 
 
 class Admin(BaseHTTPRequestHandler):
@@ -953,19 +907,17 @@ class Admin(BaseHTTPRequestHandler):
         if path == "/stats.json":
             if not logged_in:
                 return self.send(401, b"{}", "application/json")
-            hub = parse_qs(self.path.partition("?")[2]).get("hub", ["live"])[0]
-            if hub not in HUB_URLS:
+            hub = parse_qs(self.path.partition("?")[2]).get("hub", [envs.default()])[0]
+            if hub not in envs.names():
                 return self.send(400, b"Bad request", "text/plain")
-            out = stats()
-            out["hubs"] = section("hub counts", lambda: hub_counts(hub, int(time.time() // 60)))
-            return self.send(200, json.dumps(out).encode(), "application/json")
+            return self.send(200, json.dumps(stats(hub)).encode(), "application/json")
         if path == "/support.json":
             if not logged_in:
                 return self.send(401, b"{}", "application/json")
             query = parse_qs(self.path.partition("?")[2])
             # A thread is a random install id (16 bytes, 32 hex; hub schema 9), never an account.
             hub, install = query.get("hub", [""])[0], query.get("install", [""])[0]
-            if hub not in ("live", "dev") or (install and not re.fullmatch(r"[0-9a-fA-F]{32}", install)):
+            if hub not in envs.names() or (install and not re.fullmatch(r"[0-9a-fA-F]{32}", install)):
                 return self.send(400, b"Bad request", "text/plain")
             try:
                 result = support_request(hub, "messages" + ("/" + install if install else ""))
@@ -976,7 +928,7 @@ class Admin(BaseHTTPRequestHandler):
             if not logged_in:
                 return self.send(401, b"", "text/plain")
             hub = parse_qs(self.path.partition("?")[2]).get("hub", [""])[0]
-            if hub not in ("live", "dev"):
+            if hub not in envs.names():
                 return self.send(400, b"Bad request", "text/plain")
             if self.command == "HEAD":
                 return self.send(200, b"", LIVE_HEADERS["Content-Type"])
@@ -1004,21 +956,6 @@ class Admin(BaseHTTPRequestHandler):
             if not logged_in:
                 return self.send(401, b"[]", "application/json")
             return self.send(200, json.dumps(done_read()).encode(), "application/json")
-        if path == "/yogpt.json":
-            if not logged_in:
-                return self.send(401, b"[]", "application/json")
-            return self.send(200, json.dumps(replies()).encode(), "application/json")
-        if path.startswith("/yogpt/"):  # one of YoGPT's pictures, only by a plain NNN.jpg name
-            name = path[len("/yogpt/"):]
-            if not logged_in:
-                return self.send(401, b"", "text/plain")
-            if not REPLY_NAME.fullmatch(name):
-                return self.send(404, b"Not found", "text/plain")
-            try:
-                body = read_bytes(under(REPLIES, name))
-            except OSError:
-                return self.send(404, b"Not found", "text/plain")
-            return self.send(200, body, "image/jpeg", {"Cache-Control": "private, max-age=3600"})
         if path == "/users.json":
             if not logged_in:
                 return self.send(401, b"{}", "application/json")
@@ -1027,9 +964,12 @@ class Admin(BaseHTTPRequestHandler):
                 after = int(query["after"][0]) if "after" in query else None
             except ValueError:
                 return self.send(400, b"Bad snapshot time", "text/plain")
-            if query.get("hub") == ["dev"]:
+            hub = query.get("hub", [envs.default()])[0]
+            if hub not in envs.names():
+                return self.send(400, b"Bad request", "text/plain")
+            if hub != envs.default():
                 try:
-                    collector.want_dev()
+                    collector.want(hub)
                 except OSError:
                     return self.send(503, b"Collector unavailable", "text/plain")
             (body, tag, at, compressed), stale = collector.snapshot(after=after)
@@ -1063,7 +1003,7 @@ class Admin(BaseHTTPRequestHandler):
             try:
                 data = json.loads(self.rfile.read(length))
                 hub, action = data["hub"], data["action"]
-                if hub not in ("live", "dev") or action not in ("add", "remove", *NAMES_ACTIONS):
+                if hub not in envs.names() or action not in ("add", "remove", *NAMES_ACTIONS):
                     raise ValueError()
                 kind = data.get("kind")
                 if kind is not None and kind not in ("exact", "contains", "word", "allow"):
@@ -1097,7 +1037,7 @@ class Admin(BaseHTTPRequestHandler):
                     return self.send(413, b"Too large", "text/plain")
                 data = json.loads(self.rfile.read(length))
                 hub = data["hub"]
-                if hub not in ("live", "dev"):
+                if hub not in envs.names():
                     raise ValueError()
                 if path == "/support/done":
                     if type(data["id"]) is not int or type(data["done"]) is not bool:
@@ -1139,7 +1079,7 @@ class Admin(BaseHTTPRequestHandler):
                 return self.send(413, b"", "text/plain")
             try:
                 data = json.loads(self.rfile.read(length))
-                if data["hub"] not in ("live", "dev") or type(data["id"]) is not int or data["id"] <= 0 or type(data["done"]) is not bool:
+                if data["hub"] not in envs.names() or type(data["id"]) is not int or data["id"] <= 0 or type(data["done"]) is not bool:
                     raise ValueError()
                 # The hub records the open counts right after the change itself (its hourly stats).
                 diagnostics_request(data["hub"], {"id": data["id"], "done": data["done"]})
@@ -1156,7 +1096,7 @@ class Admin(BaseHTTPRequestHandler):
                 return self.send(413, b"Too large", "text/plain")
             form = parse_qs(self.rfile.read(length).decode(errors="replace"))
             hub, fid = form.get("hub", [""])[0], form.get("id", [""])[0]
-            if hub not in ("live", "dev") or not (fid.isdigit() or (fid[:1] == "r" and 0 < len(fid) <= 33 and all(c in "0123456789abcdef" for c in fid[1:]))):
+            if hub not in envs.names() or not (fid.isdigit() or (fid[:1] == "r" and 0 < len(fid) <= 33 and all(c in "0123456789abcdef" for c in fid[1:]))):
                 return self.send(400, b"Bad request", "text/plain")
             done_set(f"{hub}:{fid}", form.get("done", ["0"])[0] == "1")
             return self.send(204)
@@ -1180,4 +1120,5 @@ if __name__ == "__main__":
     ThreadingHTTPServer.daemon_threads = True
     print(f"yo-admin: listening on {LISTEN[0]}:{LISTEN[1]}", flush=True)
     section("cpu/network", cpu_net)  # a first sample, so the first page already gets CPU and network rates
+    section("renamed environments", rename_environments)
     ThreadingHTTPServer(LISTEN, Admin).serve_forever()

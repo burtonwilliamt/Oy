@@ -1,5 +1,5 @@
-"""The hub's local admin socket (YO_ADMIN_SOCKET, issue #20): with YO_HUB_SOCKET set, the admin routes go through it
-and need no YO_ADMIN_TOKEN; without, the token as before."""
+"""The hub's local admin socket (YO_ADMIN_SOCKET, issue #20): an environment with admin_socket sends its admin routes
+through it and needs no token; without, the token as before."""
 from http.server import BaseHTTPRequestHandler
 import os
 import socketserver
@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from test_help import load
+from testing import write_config
 
 
 class FakeHub(BaseHTTPRequestHandler):
@@ -36,13 +37,16 @@ class UnixHub(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 
 class AdminSocketTests(unittest.TestCase):
     def setUp(self):
-        with patch.dict(os.environ, {"ADMIN_USER": "test", "ADMIN_PASSWORD_HASH": "unused", "ADMIN_SESSION_KEY": "00",
-                                     "ACCESS_TEAM": "invalid", "ACCESS_AUD": "test",
-                                     "STATE_DIRECTORY": tempfile.gettempdir()}):
-            self.admin = load("admin")
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
         self.path = os.path.join(self.dir.name, "admin.sock")
+        env = patch.dict(os.environ, {"ADMIN_USER": "test", "ADMIN_PASSWORD_HASH": "unused", "ADMIN_SESSION_KEY": "00",
+                                      "ACCESS_TEAM": "invalid", "ACCESS_AUD": "test", "STATE_DIRECTORY": self.dir.name,
+                                      "OY_ADMIN_TOKEN_LIVE": "", "OY_ADMIN_TOKEN_DEV": "",
+                                      "ADMIN_CONFIG": write_config(self.dir.name, live={"admin_socket": self.path})})
+        env.start()
+        self.addCleanup(env.stop)
+        self.admin = load("admin")
         self.hub = UnixHub(self.path, FakeHub)
         self.addCleanup(self.hub.server_close)
         self.addCleanup(self.hub.shutdown)
@@ -51,19 +55,17 @@ class AdminSocketTests(unittest.TestCase):
 
     def test_through_the_socket_without_a_token(self):
         admin = self.admin
-        with patch.object(admin, "ADMIN_TOKEN", ""), patch.dict(admin.HUB_SOCKETS, {"live": self.path}):
-            self.assertEqual(admin.reserved_request("live"), [{"name": "Support"}])
-            stream = admin.live_stream("live")
-            self.assertEqual(stream.readline(), b'data: {"k":"yo"}\n')
+        self.assertEqual(admin.reserved_request("live"), [{"name": "Support"}])
+        stream = admin.live_stream("live")
+        self.assertEqual(stream.readline(), b'data: {"k":"yo"}\n')
         self.assertEqual(FakeHub.seen, [("/v1/admin/reserved", None), ("/v1/admin/live", None)])
 
     def test_without_a_socket_the_token_is_still_needed(self):
         admin = self.admin
-        with patch.object(admin, "ADMIN_TOKEN", ""), patch.dict(admin.HUB_SOCKETS, {"live": "", "dev": ""}):
-            with self.assertRaises(ValueError):
-                admin.reserved_request("dev")
-        with patch.object(admin, "ADMIN_TOKEN", "secret"), patch.dict(admin.HUB_SOCKETS, {"dev": ""}):
-            self.assertEqual(admin.admin_headers("dev", Accept="x"), {"Yo-Admin-Token": "secret", "Accept": "x"})
+        with self.assertRaises(ValueError):
+            admin.reserved_request("dev")
+        with patch.dict(os.environ, {"OY_ADMIN_TOKEN_DEV": "secret"}):
+            self.assertEqual(admin.hub_admin("dev"), ("http://localhost:8090/v1/admin/", {"Yo-Admin-Token": "secret"}))
 
 
 if __name__ == "__main__":

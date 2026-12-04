@@ -7,6 +7,8 @@ is several of those, one per line. Nothing secret is ever part of a command line
 
 from __future__ import annotations
 
+import json
+import re
 import shlex
 from dataclasses import dataclass
 from pathlib import Path
@@ -570,67 +572,140 @@ def apps_plan(s: Settings, n: Node) -> list[Step]:
     return plan
 
 
-# --- admin: the admin page on a node, reading Oy -----------------------------------------------------------------
+# --- admin: the admin page on a node, one or more environments (services) --------------------------------------
+# One admin instance on one server shows every service that has a node there: each service's TOML is an environment
+# (its [admin] section: label, bots, ...), the first the page's default. oy-deploy writes the page's configuration
+# (ADMIN_CONFIG) from them; the admin reads nothing else of a service. No secret leaves the node: each hub's admin
+# token is copied on the node from that hub's oy.env into the admin's token file (root only, read by systemd).
 
 ADMIN_SRC = Path(__file__).resolve().parents[2] / "admin"
 ADMIN_DIR = "/opt/yo/admin"
 # What the node runs (tests, docs and dev tools stay in the repo).
-ADMIN_FILES = ("admin.py", "users.py", "oy_status.py", "dashboard.html", "login.html", "app.css", "app.js", "icon.svg")
+ADMIN_FILES = ("admin.py", "users.py", "envs.py", "oy_status.py", "dashboard.html", "login.html", "app.css", "app.js",
+               "icon.svg")
 ADMIN_UNITS = ("yo-admin.service", "yo-admin-users.service", "yo-admin-users.timer", "yo-admin-users.path")
-# The admin's secrets (login, session key, Cloudflare Access, YO_ADMIN_TOKEN): the operator's file, never written here.
+# The admin's own secrets (login, session key, Cloudflare Access): the operator's file, never written here.
 ADMIN_SECRETS = "/etc/yo/admin.env"
-STATUS_DIR = "/run/oy-admin-status"
+ADMIN_TOKENS = "admin-tokens.env"  # in the first environment's etc: each hub's admin token, copied on the node
+ADMIN_CONFIG = "admin.toml"  # in the first environment's etc
+STATUS_DIR = "/run/oy-admin-status"  # one directory per environment below it
+NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+# [admin] keys passed to the page as they are (envs.py); the rest are oy-deploy's.
+ADMIN_PASS = ("label", "formerly", "admin_socket", "bot_apps", "baseline", "services", "release_names")
 
 
-# The dev hub beside the admin's node (the legacy yo-hub-dev, Oy since 3 Dec: oy-dev, inplace.sh).
-DEV_SERVICE, DEV_ETC, DEV_DATA, DEV_LISTEN = "oy-dev", "/etc/oy-dev", "/var/lib/oy-dev", "127.0.0.1:8090"
+@dataclass
+class Env:
+    """One environment of the admin: a service (its settings) and its node on the admin's server."""
+    s: Settings
+    n: Node
+
+    @property
+    def name(self) -> str:
+        name = self.s.admin.get("name") or self.s.mesh_name
+        if not NAME.match(name or ""):
+            raise SystemExit(f"oy-deploy admin: environment name {name!r} must match {NAME.pattern} ([admin] name or mesh_name)")
+        return name
+
+    @property
+    def token_var(self) -> str:
+        return "OY_ADMIN_TOKEN_" + self.name.upper().replace("-", "_")
+
+    @property
+    def status_dir(self) -> str:
+        return f"{STATUS_DIR}/{self.name}"
+
+    @property
+    def stats_port(self) -> int:
+        return int(self.s.admin.get("node_stats_port") or 0)
+
+    def members(self) -> list[Node]:
+        return [m for m in self.s.nodes if m.mesh and not m.planned and "<" not in m.ssh]
 
 
-def admin_env(n: Node, others: list[Node] = ()) -> str:
-    """The admin's settings for an Oy node (no secrets): read after ADMIN_SECRETS, so these win. `others`: the
-    members whose oy-node-stats the Mesh card fetches over the mesh's network."""
-    peers = " ".join(f"{m.id}={mesh_host(m)}:{NODE_STATS_PORT}" for m in others)
-    return f"""# Written by oy-deploy admin: the admin page reads this Oy node. Secrets stay in {ADMIN_SECRETS}.
-NODE_STATS_FILE={NODE_STATS_DIR}/node.json
-NODE_STATS_PEERS="{peers}"
-YO_HUB_DB={n.data}/murmur
-YO_HUB_ENV_FILE={n.etc}/{ENV_FILE}
-YO_HUB_UNIT={n.service}.service
-# The dev hub beside it: Oy's dev node in place of the legacy dev hub (inplace.sh), if there is one on this server.
-YO_HUB_DEV_UNIT={DEV_SERVICE}.service
-YO_HUB_DEV_URL=http://{DEV_LISTEN}
-YO_HUB_DEV_DB={DEV_DATA}/murmur
-YO_HUB_DEV_ENV_FILE={DEV_ETC}/{ENV_FILE}
-YO_HUB_VERSION_FILE={STATUS_DIR}/version
-MESH_STATUS_FILE={STATUS_DIR}/status.json
-MESH_HISTORY_FILE={STATUS_DIR}/history.json
-"""
+def toml_text(v) -> str:
+    """A TOML value (strings, numbers, booleans, lists, inline tables) for the admin's configuration."""
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return str(v)
+    if isinstance(v, str):
+        return json.dumps(v)
+    if isinstance(v, list):
+        return "[" + ", ".join(toml_text(x) for x in v) + "]"
+    if isinstance(v, dict):
+        return "{ " + ", ".join(f"{json.dumps(k)} = {toml_text(x)}" for k, x in v.items()) + " }"
+    raise SystemExit(f"oy-deploy admin: {v!r} cannot go into the admin's configuration")
 
 
-def admin_dropins(n: Node) -> dict[str, str]:
-    """Drop-ins over the admin's units as they are in the repo: the page reads admin-oy.env; the collector reads the
-    Murmur files as the hub's user (a -shm it may create stays the hub's), the dev node's too where there is one,
-    with read access to the update checks' files as before."""
-    env = f"[Service]\nEnvironmentFile={n.etc}/admin-oy.env\n"
+def admin_config(envs: list[Env]) -> str:
+    """The page's configuration (ops/admin/admin.example.toml): the server's settings from the first environment's
+    [admin], then one [[environment]] per service, its paths from its node on this server."""
+    first = envs[0].s.admin
+    lines = ["# Written by oy-deploy admin from the services' TOMLs; the first environment is the page's default.",
+             f"tunnel_unit = {toml_text(first.get('tunnel_unit', 'cloudflared.service'))}",
+             f"reboot_timer = {toml_text(first.get('reboot_timer', ''))}"]
+    for e in envs:
+        s, n, a = e.s, e.n, e.s.admin
+        stats = e.stats_port
+        nodes = [{"id": m.id, "zone": m.zone, **({"stats": "local" if m is n else f"{mesh_host(m)}:{stats}"} if stats else {})}
+                 for m in e.members()]
+        env = {"name": e.name, "label": a.get("label", e.name), "hub_url": f"http://{n.listen}", "token_var": e.token_var,
+               "data": f"{n.data}/murmur", "env_file": f"{n.etc}/{ENV_FILE}", "unit": f"{n.service}.service",
+               "status_dir": e.status_dir, "nodes": nodes,
+               **({"node_stats": f"{NODE_STATS_DIR}/{e.name}/node.json"} if stats else {}),
+               **{k: a[k] for k in ADMIN_PASS if k in a and k not in ("label", "services", "release_names")}}
+        lines += ["", "[[environment]]", *(f"{k} = {toml_text(v)}" for k, v in env.items())]
+        if a.get("services"):
+            lines += ["", "[environment.services]", *(f"{k} = {toml_text(v)}" for k, v in a["services"].items())]
+        if a.get("release_names"):
+            lines += ["", "[environment.release_names]", *(f"{json.dumps(k)} = {toml_text(v)}" for k, v in a["release_names"].items())]
+    return "\n".join(lines) + "\n"
+
+
+def admin_tokens_script(envs: list[Env]) -> str:
+    """On the node: each hub's YO_ADMIN_TOKEN (its oy.env) into the admin's token file as OY_ADMIN_TOKEN_<NAME>, root
+    0600 (systemd reads it for the page). The values never leave the node. A hub the page reaches through its admin
+    socket ([admin] admin_socket, issue #20) needs none."""
+    path = f"{envs[0].n.etc}/{ADMIN_TOKENS}"
+    out = ["set -eu", "umask 077", f"t={q(path)}.new", ': > "$t"']
+    for e in envs:
+        if e.s.admin.get("admin_socket"):
+            continue
+        src = f"{e.n.etc}/{ENV_FILE}"
+        out.append(f"v=$(sed -n 's/^YO_ADMIN_TOKEN=//p' {q(src)} | tail -1 | tr -d '\"')")
+        out.append(f'[ -n "$v" ] || {{ echo {q("refused: no YO_ADMIN_TOKEN in " + src)} >&2; exit 1; }}')
+        out.append(f'printf "%s=%s\\n" {e.token_var} "$v" >> "$t"')
+    out += [f'chmod 0600 "$t"; mv -f "$t" {q(path)}', f"echo 'admin tokens: {len(envs)} ({', '.join(e.name for e in envs)})'"]
+    return "\n".join(out) + "\n"
+
+
+def admin_dropins(envs: list[Env]) -> dict[str, str]:
+    """Drop-ins over the admin's units as they are in the repo: both read the configuration; the page the hubs'
+    tokens; the collector runs as the first environment's hub user, reading every environment's Murmur files (a -shm
+    it may create stays a hub's)."""
+    n = envs[0].n
+    config = f"[Service]\nEnvironment=ADMIN_CONFIG={n.etc}/{ADMIN_CONFIG}\n"
     return {
-        "yo-admin.service": env,
-        "yo-admin-users.service": env + f"""User={n.run_as or "root"}
+        "yo-admin.service": config + f"EnvironmentFile={n.etc}/{ADMIN_TOKENS}\n",
+        "yo-admin-users.service": config + f"""User={n.run_as or "root"}
 AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE
-ReadWritePaths={n.data}/murmur -{DEV_DATA}/murmur
+ReadWritePaths={" ".join(f"-{e.n.data}/murmur" for e in envs)}
 """,
     }
 
 
-def admin_status_unit(n: Node) -> str:
+def admin_status_unit(e: Env) -> str:
+    n = e.n
     return f"""[Unit]
-Description=Oy's status for the admin page (oy-deploy admin)
+Description=Oy's status of {e.name} for the admin page (oy-deploy admin)
 After={n.service}.service
 
 [Service]
 User={n.run_as or "root"}
-ExecStart=/usr/bin/python3 -I {ADMIN_DIR}/oy_status.py {STATUS_DIR}
+ExecStart=/usr/bin/python3 -I {ADMIN_DIR}/oy_status.py {e.status_dir}
 Environment=OY_BIN={n.bin} OY_HUB_CONFIG={n.etc}/hub.toml
-RuntimeDirectory={STATUS_DIR.rsplit('/', 1)[1]}
+RuntimeDirectory={e.status_dir.removeprefix('/run/')}
 RuntimeDirectoryMode=0755
 Restart=always
 RestartSec=5
@@ -646,19 +721,28 @@ WantedBy=multi-user.target
 """
 
 
-def admin_plan(n: Node, others: list[Node] = (), ingress_unit: str = "") -> list[Step]:
-    """The admin page on `n`, reading its Oy (Murmur data dir, `oy status`, the oy unit): the page's files into
-    /opt/yo/admin (the previous kept as admin.old), its units as in the repo with oy-deploy's drop-ins, the status
-    writer, and the Mesh card's node stats from `n` and `others` (oy-node-stats: on `n`, then on each of `others`, after the page's files).
-    Needs the operator's /etc/yo/admin.env on the node (refused without)."""
-    nodes = [n, *others]
-    stats = node_stats_plan(n, n, nodes, ingress_unit) + [st for m in others for st in node_stats_plan(m, n, nodes, ingress_unit)]
-    return admin_files_plan(n, others) + stats
+def admin_plan(envs: list[Env]) -> list[Step]:
+    """The admin page on the first environment's node, showing every environment; then oy-node-stats on every member
+    of each environment that has node stats ([admin] node_stats_port). Needs the operator's /etc/yo/admin.env on the
+    node (refused without)."""
+    first = envs[0]
+    stats = []
+    for e in envs:
+        if e.stats_port:
+            members = e.members()
+            stats += node_stats_plan(e.n, e, members)
+            stats += [st for m in members if m is not e.n for st in node_stats_plan(m, e, members)]
+    return admin_files_plan(envs) + stats
 
 
-def admin_files_plan(n: Node, others: list[Node]) -> list[Step]:
+def admin_files_plan(envs: list[Env]) -> list[Step]:
+    n = envs[0].n
+    names = [e.name for e in envs]
+    if len(set(names)) != len(names):
+        raise SystemExit(f"oy-deploy admin: two environments named alike: {names}")
+    status_units = [f"oy-admin-status-{e.name}.service" for e in envs]
     out = [Step("admin", "admin user, secrets present", n, f"""if [ ! -f {ADMIN_SECRETS} ]; then
-  echo {q('refused: ' + ADMIN_SECRETS + ' missing (the admin login, session key, Access and YO_ADMIN_TOKEN)')} >&2; exit 1
+  echo {q('refused: ' + ADMIN_SECRETS + ' missing (the admin login, session key and Cloudflare Access)')} >&2; exit 1
 fi
 id -u yo-admin >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin yo-admin
 if [ ! -d /run/yo-admin-request ] && ! grep -rqs yo-admin-request /etc/tmpfiles.d /usr/lib/tmpfiles.d; then
@@ -674,48 +758,57 @@ install -d -m 0755 {ADMIN_DIR}.new
     for u in ADMIN_UNITS:
         out.append(Step("admin", f"unit {u}", n, put(f"/etc/systemd/system/{u}", "0644", "root"),
                         stdin=("file", str(ADMIN_SRC / "systemd" / u))))
-    for u, text in admin_dropins(n).items():
+    for u, text in admin_dropins(envs).items():
         out.append(Step("admin", f"drop-in {u}", n, put(f"/etc/systemd/system/{u}.d/oy.conf", "0644", "root"),
                         stdin=("text", text)))
-    out.append(Step("admin", "unit oy-admin-status.service", n,
-                    put("/etc/systemd/system/oy-admin-status.service", "0644", "root"),
-                    stdin=("text", admin_status_unit(n))))
-    out.append(Step("admin", "admin-oy.env", n, put(f"{n.etc}/admin-oy.env", "0644", "root"),
-                    stdin=("text", admin_env(n, others))))
+    for e, u in zip(envs, status_units):
+        out.append(Step("admin", f"unit {u}", n, put(f"/etc/systemd/system/{u}", "0644", "root"),
+                        stdin=("text", admin_status_unit(e))))
+    out.append(Step("admin", f"{ADMIN_CONFIG}: {', '.join(names)}", n, put(f"{n.etc}/{ADMIN_CONFIG}", "0644", "root"),
+                    stdin=("text", admin_config(envs))))
+    out.append(Step("admin", "the hubs' admin tokens (copied on the node)", n, admin_tokens_script(envs)))
     out.append(Step("admin", "swap in, start, check", n, f"""rm -rf {ADMIN_DIR}.old
 if [ -d {ADMIN_DIR} ]; then mv {ADMIN_DIR} {ADMIN_DIR}.old; fi
 mv {ADMIN_DIR}.new {ADMIN_DIR}
+# Before environments: one status writer and the page's settings in admin-oy.env (no longer read).
+if [ -f /etc/systemd/system/oy-admin-status.service ]; then
+  systemctl disable -q --now oy-admin-status.service || true
+  rm -f /etc/systemd/system/oy-admin-status.service
+fi
+rm -f {n.etc}/admin-oy.env
 systemctl daemon-reload
-systemctl enable -q yo-admin.service yo-admin-users.timer yo-admin-users.path oy-admin-status.service
-systemctl restart oy-admin-status.service yo-admin.service
+systemctl enable -q yo-admin.service yo-admin-users.timer yo-admin-users.path {" ".join(status_units)}
+systemctl restart {" ".join(status_units)} yo-admin.service
 systemctl start yo-admin-users.timer yo-admin-users.path
 systemctl start yo-admin-users.service
-for i in $(seq 30); do [ -s {STATUS_DIR}/status.json ] && break; sleep 1; done
+for d in {" ".join(e.status_dir for e in envs)}; do
+  for i in $(seq 30); do [ -s "$d/status.json" ] && break; sleep 1; done
+  [ -s "$d/status.json" ] || {{ journalctl -u "oy-admin-status-${{d##*/}}" -n 20 --no-pager >&2; exit 1; }}
+done
 systemctl is-active --quiet yo-admin.service || {{ journalctl -u yo-admin -n 20 --no-pager >&2; exit 1; }}
-[ -s {STATUS_DIR}/status.json ] || {{ journalctl -u oy-admin-status -n 20 --no-pager >&2; exit 1; }}
 python3 -I - <<'EOF'
 import json
 f = "/run/yo-admin/users.json"
-for env in ("{ADMIN_SECRETS}", "{n.etc}/admin-oy.env"):  # the collector's ADMIN_USERS_FILE, the only line used
-    for line in open(env):
-        if line.startswith("ADMIN_USERS_FILE="):
-            f = line.split("=", 1)[1].strip().strip('"')
+for line in open("{ADMIN_SECRETS}"):  # the collector's ADMIN_USERS_FILE, the only line used
+    if line.startswith("ADMIN_USERS_FILE="):
+        f = line.split("=", 1)[1].strip().strip('"')
 d = json.load(open(f))
-live = d.get("live") or {{}}
-print("users.json:", "accounts", live.get("total"), "devices", live.get("devices"), "waiting", live.get("messages"),
-      "errors", sorted((live.get("errors") or {{}}).keys()) or "none", "| live error:", live.get("error"))
-print("mesh:", open("{STATUS_DIR}/status.json").read()[:300])
+for name in {names!r}[:1]:
+    h = d.get(name) or {{}}
+    print("users.json", name + ":", "accounts", h.get("total"), "devices", h.get("devices"), "waiting", h.get("messages"),
+          "errors", sorted((h.get("errors") or {{}}).keys()) or "none", "| error:", h.get("error"))
+for name in {names!r}:
+    print("mesh", name + ":", open("{STATUS_DIR}/" + name + "/status.json").read()[:200])
 EOF
 """))
     return out
 
 
-# --- node stats: every node's own numbers for the admin's Mesh card ---------------------------------------------------
+# --- node stats: every node's own numbers for the admin's Mesh card, per environment --------------------------------
 
 NODE_STATS_SRC = ADMIN_SRC / "oy_node_stats.py"
 NODE_STATS_BIN = "/opt/yo/node-stats/oy_node_stats.py"
-NODE_STATS_DIR = "/run/oy-node-stats"
-NODE_STATS_PORT = 8081  # on the node's mesh address: the admin's port, open between the nodes (tailnet ACL)
+NODE_STATS_DIR = "/run/oy-node-stats"  # one directory per environment below it
 
 
 def mesh_host(n: Node) -> str:
@@ -727,21 +820,27 @@ def node_units(n: Node, ingress_unit: str = "") -> str:
     return f"{n.service}.service" + (f" {ingress_unit}.service" if n.ingress and ingress_unit else "")
 
 
-def node_stats_unit(n: Node, nodes: list[Node], ingress_unit: str = "") -> str:
+def probe_url(s: Settings) -> str:
+    """The service's public health URL (through Cloudflare): its [ingress] hostname and health path; "" without."""
+    return f"https://{s.ingress.hostname}{s.ingress.health_path}" if s.ingress and s.ingress.hostname else ""
+
+
+def node_stats_unit(n: Node, e: Env, nodes: list[Node]) -> str:
     peers = " ".join(f"{m.id}={m.mesh}" for m in nodes if m.mesh)
+    ingress_unit = e.s.ingress.unit if e.s.ingress else ""
     return f"""[Unit]
-Description=Oy node stats for the admin's Mesh card: local counts, probes to Cloudflare and the mesh (oy-deploy admin)
+Description=Oy node stats of {e.name} for the admin's Mesh card: local counts, probes to Cloudflare and the mesh (oy-deploy admin)
 After={n.service}.service network-online.target
 Wants=network-online.target
 
 [Service]
 User={n.run_as or "root"}
-ExecStart=/usr/bin/python3 -I {NODE_STATS_BIN} {NODE_STATS_DIR}
+ExecStart=/usr/bin/python3 -I {NODE_STATS_BIN} {NODE_STATS_DIR}/{e.name}
 Environment=OY_BIN={n.bin} OY_HUB_CONFIG={n.etc}/hub.toml OY_DATA={n.data}/murmur
-Environment="OY_NODE_PEERS={peers}" "OY_NODE_UNITS={node_units(n, ingress_unit)}"
-RuntimeDirectory={NODE_STATS_DIR.rsplit('/', 1)[1]}
+Environment="OY_NODE_PEERS={peers}" "OY_NODE_UNITS={node_units(n, ingress_unit)}" "OY_PROBE_URL={probe_url(e.s)}"
+RuntimeDirectory=oy-node-stats/{e.name}
 RuntimeDirectoryMode=0755
-StateDirectory=oy-node-stats
+StateDirectory=oy-node-stats/{e.name}
 Restart=always
 RestartSec=10
 NoNewPrivileges=yes
@@ -757,42 +856,54 @@ WantedBy=multi-user.target
 """
 
 
-def node_stats_socket(n: Node, admin: Node) -> str:
-    """GET /node.json on this node's mesh address, for the admin's node only (refused before a byte is read)."""
+def node_stats_socket(n: Node, e: Env) -> str:
+    """GET /node.json on this node's mesh address, for the admin's server only (refused before a byte is read)."""
     return f"""[Unit]
-Description=Oy node stats on {mesh_host(n)}:{NODE_STATS_PORT} for the admin on {admin.id} (oy-deploy admin)
+Description=Oy node stats of {e.name} on {mesh_host(n)}:{e.stats_port} for the admin on {e.n.id} (oy-deploy admin)
 
 [Socket]
-ListenStream={mesh_host(n)}:{NODE_STATS_PORT}
+ListenStream={mesh_host(n)}:{e.stats_port}
 FreeBind=yes
 IPAddressDeny=any
-IPAddressAllow={mesh_host(admin)}
+IPAddressAllow={mesh_host(e.n)}
 
 [Install]
 WantedBy=sockets.target
 """
 
 
-def node_stats_plan(n: Node, admin: Node, nodes: list[Node], ingress_unit: str = "") -> list[Step]:
-    """oy-node-stats on `n`: the script, its unit and (not on the admin's own node, which reads the file) the socket
-    the admin fetches from. Read only on the hub's data; restarts nothing but itself."""
+def node_stats_plan(n: Node, e: Env, nodes: list[Node]) -> list[Step]:
+    """oy-node-stats-ENV on `n`: the script, its unit and (not on the admin's own server, which reads the file) the
+    socket the admin fetches from. Read only on the hub's data; restarts nothing but itself (and stops the one
+    oy-node-stats of before environments, its probe history kept)."""
+    unit = f"oy-node-stats-{e.name}"
+    sock = n is not e.n
     out = [Step("node stats", "oy_node_stats.py", n, f"install -D -m 0644 /dev/stdin {NODE_STATS_BIN}\n",
                 stdin=("file", str(NODE_STATS_SRC))),
-           Step("node stats", "unit oy-node-stats.service", n, put("/etc/systemd/system/oy-node-stats.service", "0644", "root"),
-                stdin=("text", node_stats_unit(n, nodes, ingress_unit)))]
-    if n is not admin:
-        out.append(Step("node stats", f"socket {mesh_host(n)}:{NODE_STATS_PORT} for {admin.id}", n,
-                        put("/etc/systemd/system/oy-node-stats.socket", "0644", "root"), stdin=("text", node_stats_socket(n, admin))))
-    sock = n is not admin
-    out.append(Step("node stats", "start, check", n, f"""systemctl daemon-reload
-{"systemctl enable -q oy-node-stats.socket" if sock else "true"}
-{"if command -v ufw >/dev/null && ufw status | grep -q 'Status: active'; then ufw allow proto tcp from " + q(mesh_host(admin)) + f" to any port {NODE_STATS_PORT} >/dev/null; fi" if sock else ""}
-systemctl stop oy-node-stats.service {"oy-node-stats.socket" if sock else ""}
-{"systemctl start oy-node-stats.socket" if sock else ""}
-systemctl enable -q --now oy-node-stats.service
-for i in $(seq 40); do [ -s {NODE_STATS_DIR}/node.json ] && break; sleep 1; done
-[ -s {NODE_STATS_DIR}/node.json ] || {{ journalctl -u oy-node-stats -n 20 --no-pager >&2; exit 1; }}
-head -c 300 {NODE_STATS_DIR}/node.json; echo
+           Step("node stats", f"unit {unit}.service", n, put(f"/etc/systemd/system/{unit}.service", "0644", "root"),
+                stdin=("text", node_stats_unit(n, e, nodes)))]
+    if sock:
+        out.append(Step("node stats", f"socket {mesh_host(n)}:{e.stats_port} for {e.n.id}", n,
+                        put(f"/etc/systemd/system/{unit}.socket", "0644", "root"), stdin=("text", node_stats_socket(n, e))))
+    allow = (f"if command -v ufw >/dev/null && ufw status | grep -q 'Status: active'; then ufw allow proto tcp from "
+             f"{q(mesh_host(e.n))} to any port {e.stats_port} >/dev/null; fi")
+    out.append(Step("node stats", "start, check", n, f"""if [ -f /etc/systemd/system/oy-node-stats.service ]; then
+  systemctl disable -q --now oy-node-stats.service oy-node-stats.socket 2>/dev/null || true
+  rm -f /etc/systemd/system/oy-node-stats.service /etc/systemd/system/oy-node-stats.socket
+  if [ -f /var/lib/oy-node-stats/probes.json ] && [ ! -e /var/lib/oy-node-stats/{e.name}/probes.json ]; then
+    install -d -o {n.run_as or "root"} /var/lib/oy-node-stats/{e.name}
+    mv /var/lib/oy-node-stats/probes.json /var/lib/oy-node-stats/{e.name}/probes.json
+  fi
+fi
+systemctl daemon-reload
+{f"systemctl enable -q {unit}.socket" if sock else "true"}
+{allow if sock else ""}
+systemctl stop {unit}.service {f"{unit}.socket" if sock else ""}
+{f"systemctl start {unit}.socket" if sock else ""}
+systemctl enable -q --now {unit}.service
+for i in $(seq 40); do [ -s {NODE_STATS_DIR}/{e.name}/node.json ] && break; sleep 1; done
+[ -s {NODE_STATS_DIR}/{e.name}/node.json ] || {{ journalctl -u {unit} -n 20 --no-pager >&2; exit 1; }}
+head -c 300 {NODE_STATS_DIR}/{e.name}/node.json; echo
 """))
     return out
 

@@ -12,8 +12,7 @@ import users
 
 class BuildNameTests(unittest.TestCase):
     def test_versions_come_from_the_map_and_the_devices(self):
-        self.assertEqual(users.RELEASES["ios/202611241344"], "1.0.0-RC35")
-        self.assertEqual(users.RELEASES["android/202611241341"], "1.0.0-RC35")
+        # The environment's release_names (admin.example.toml), then what the devices named.
         out = {"live": {"app_versions": {"ios/202611241600": "1.0.0-RC37"}, "apps": [["ios/202611241600", 1],
                                                                                        ["ios/202611240754", 1]]}}
         versions = users.app_versions(out)
