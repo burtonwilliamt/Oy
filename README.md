@@ -86,9 +86,25 @@ oy-client --hub http://127.0.0.1:8080 --state /tmp/oy/alice sync 5    # Alice ge
 
 To run a network of servers, use `oy-deploy` ([ops/deploy](ops/deploy)). [OPERATING.md](OPERATING.md) has every step.
 
+## Run it safely
+
+This is the setup `oy-deploy add` builds, and the one we recommend.
+
+<p align="center"><img src="dev/img/safe.svg?v=1" width="800" alt="Apps reach Cloudflare. Each node opens an outbound tunnel to Cloudflare from cloudflared, which passes requests to oy on localhost. Nodes deny inbound connections; they sync with Murmur over Tailscale, and the operator reaches them by SSH over Tailscale."></p>
+
+- **Exposed:** no port for apps. On each node with ingress, `cloudflared` dials out to Cloudflare, and `oy`
+  listens on localhost only.
+- **Firewall:** inbound is denied except Tailscale and SSH. SSH takes keys only; set `public_ssh = false` to allow it
+  over Tailscale only (recommended).
+- **Cloudflare sees** each request's IP, time and size. Oblivious HTTP hides which account or inbox it is for.
+- **Between nodes:** Murmur's port 7400 is open on Tailscale only, with mutual TLS 1.3 (ML-KEM-1024, ML-DSA-87 node
+  keys) inside. A Tailscale ACL that lets only the nodes reach each other is recommended; oy-deploy does not set one.
+- **Secrets** stay in your password manager. A node gets only the keys it uses (see Secrets below).
+
 ## Security
 
 Threat model and known limits: [SPEC §1.2](protocol/SPEC.md#12-threat-model) and [§5.1](protocol/SPEC.md#51-known-limits).
+Every route the server answers: [Endpoints](#endpoints).
 Report vulnerabilities privately through [Yo's form](https://github.com/YoAgain/yo/security/advisories/new).
 
 ## More
@@ -147,6 +163,75 @@ service seed (plus a spare): 🌱 = will come from that seed, ✂️ = will be r
 | Off-site storage keys | uploads backups to R2 / S3 | password manager, each server | new token, `backup install` |
 | Admin page login | login, session key, Cloudflare Access | admin server, `admin.env` | edit, restart |
 | SSH keys | your access to the servers | your machine | new key on every server |
+
+</details>
+
+<a id="endpoints"></a>
+<details>
+<summary><b>Endpoints</b></summary>
+
+Every route the server answers ([server/src/lib.rs](server/src/lib.rs)). **OHTTP ✓**: also served inside
+`/v1/ohttp`; after the cutoff (`YO_DIRECT_GONE=1`) only there. Without ✓: direct only. Bodies and answers:
+[SPEC §4.1](protocol/SPEC.md#41-transport).
+
+| Route | For | Auth | OHTTP |
+|---|---|---|---|
+| **Discovery** | | | |
+| `GET /` | a landing page | none | |
+| `GET /.well-known/yo-hub` | the app's features | none | |
+| `GET /.well-known/yo-hub-key` | the hub key | none | |
+| `GET /.well-known/yo-trust-root` | the trust root | none | |
+| `GET /.well-known/yo-zk-params` | the app's zkgroup params | none | |
+| `GET /.well-known/yo-ohttp` | the OHTTP key | none | |
+| `GET /.well-known/apple-app-site-association` | passkeys on iOS | none | |
+| `GET /.well-known/assetlinks.json` | passkeys on Android, if set | none | |
+| **OHTTP** | | | |
+| `POST /v1/ohttp` | one wrapped request | the inner request's | |
+| `PUT` `GET /v1/blobs/t/{ticket}` | one photo or video | one-time ticket | |
+| **Accounts** | | | |
+| `POST /v1/register` | a new account | proof of the account key | ✓ |
+| `GET /v1/username/{name}` | is the name free | none | ✓ |
+| `POST /v1/lookup` | a user's keys | signed device | ✓ |
+| `PUT /v1/prekeys` | upload prekeys | signed device | ✓ |
+| `GET /v1/certificate` | a sender certificate | signed device | ✓ |
+| `PUT /v1/push` | the push token | signed device | ✓ |
+| `PUT /v1/access-key` | who may write to me | signed device | ✓ |
+| `PUT /v1/bot` | mark as a bot | signed device | ✓ |
+| `GET /v1/devices` | my devices | signed device | ✓ |
+| `DELETE /v1/devices/{n}` | remove a device | signed device | ✓ |
+| `DELETE /v1/account` | delete the account | signed device | ✓ |
+| `POST /v1/link` | start linking a device | none | ✓ |
+| `GET /v1/link/{id}` | wait for the link | link id | ✓ |
+| `PUT /v1/link/{id}` | send the link | signed device | ✓ |
+| **Messages** | | | |
+| `POST /v1/inbox/{user}` | deliver an envelope | access key, or signed | ✓ |
+| `GET /v1/inbox` | fetch, long poll | signed device | ✓ |
+| `POST /v1/inbox/ack` | mark as received | signed device | ✓ |
+| **Photos and videos** | | | |
+| `PUT /v1/blobs/{id}` | upload, or ask for a ticket | signed device | ✓ |
+| `GET /v1/blobs/{id}` | download, or ask for a ticket | blob id | ✓ |
+| `DELETE /v1/blobs/{id}` | count a fetch | blob id | ✓ |
+| **Groups** | | | |
+| `GET /v1/group-auth` | a group credential | signed device | ✓ |
+| `POST /v1/group-credential` | a profile key credential | none | ✓ |
+| `PUT` `POST /v1/groups/{id}` | create, read or change a group | zkgroup proof | ✓ |
+| **Backup and storage** | | | |
+| `PUT /v1/backup` | store the backup | signed device | ✓ |
+| `GET /v1/backup/{id}` | fetch the backup | door key | ✓ |
+| `GET` `PUT /v1/storage` | the account's encrypted settings | signed device | ✓ |
+| **Attestation** | | | |
+| `GET /v1/attest/challenge` | a challenge | none or signed | ✓ |
+| `POST /v1/attest` | App Attest or Play Integrity | signed device | ✓ |
+| **Support**, if enabled (not OyIP) | | | |
+| `GET` `POST /v1/help/messages` | talk to the operator | install id | |
+| `POST /v1/help/read`, `/v1/help/report` | read mark, report a user | install id | |
+| `POST /v1/help/crash`, `/v1/help/error` | crash and error reports | install id | |
+| **Admin** | | | |
+| `DELETE /v1/admin/users/{user}` | delete an account | admin token | |
+| `/v1/admin/messages/…` | support threads | admin token | |
+| `GET` `PUT /v1/admin/diagnostics` | diagnostics | admin token | |
+| `/v1/admin/reserved/…`, `/v1/admin/names/…` | reserved names, name rules | admin token | |
+| `GET /v1/admin/live` | the live stream | admin token | |
 
 </details>
 

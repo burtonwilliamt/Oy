@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 312" width="800" height="312" font-family="Inter, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="Apps reach Cloudflare. Each node opens an outbound tunnel to Cloudflare from cloudflared, which passes requests to oy on localhost. Nodes deny inbound connections; they sync with Murmur over Tailscale, and the operator reaches them by SSH over Tailscale.">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" class="fa"/></marker>
+<marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="fg"/></marker></defs>
+<style>
+.frame{fill:#f6f8fa;stroke:#c24f4f;stroke-width:2} .fl{font-size:13px;font-weight:700;fill:#a23b3b;letter-spacing:.06em}
+.app{fill:#efe6fa;stroke:#8a5cc4;stroke-width:2} .cf{fill:#ffffff;stroke:#c9c2d6;stroke-width:2} .oy{fill:#eef3f8;stroke:#3f7cab;stroke-width:2}
+.h{font-size:19px;font-weight:700;fill:#1d1824} .lab{font-size:14px;font-weight:700;fill:#c58a2c} .labg{font-size:14px;font-weight:700;fill:#2d7a4f}
+.arr{stroke:#c58a2c;stroke-width:3;fill:none} .tun{stroke:#c58a2c;stroke-width:3;stroke-dasharray:8 5;fill:none} .fa{fill:#c58a2c}
+.ts{stroke:#2d7a4f;stroke-width:3;stroke-dasharray:3 5;fill:none} .fg{fill:#2d7a4f}
+@media (prefers-color-scheme: dark) {
+.frame{fill:#0d1117;stroke:#e07070} .fl{fill:#e07070}
+.app{fill:#2b2238;stroke:#c79bf0} .cf{fill:#241e2e;stroke:#5a5070} .oy{fill:#1f2a38;stroke:#6fa8d0}
+.h{fill:#ece6f3} .lab{fill:#e3a84c} .labg{fill:#6cc28e} .arr,.tun{stroke:#e3a84c} .fa{fill:#e3a84c} .ts{stroke:#6cc28e} .fg{fill:#6cc28e} }
+</style>
+<rect class="app" x="10" y="70" width="120" height="64" rx="12"/><text class="h" x="70" y="109" text-anchor="middle">Apps</text>
+<line class="arr" x1="130" y1="102" x2="177" y2="102" marker-end="url(#a)"/>
+<rect class="cf" x="182" y="70" width="140" height="64" rx="12"/><text class="h" x="252" y="109" text-anchor="middle">Cloudflare</text>
+
+<path class="tun" d="M450 64 C400 64 380 92 327 98" marker-end="url(#a)"/>
+<path class="tun" d="M450 226 C400 226 380 116 327 108" marker-end="url(#a)"/>
+<text class="lab" x="352" y="62">tunnel</text>
+
+<rect class="frame" x="430" y="14" width="360" height="100" rx="14"/><text class="fl" x="446" y="34">NODE · DENY INBOUND</text>
+<rect class="oy" x="450" y="44" width="150" height="56" rx="10"/><text class="h" x="525" y="79" text-anchor="middle">cloudflared</text>
+<line class="arr" x1="600" y1="72" x2="623" y2="72" marker-end="url(#a)"/>
+<rect class="oy" x="628" y="44" width="146" height="56" rx="10"/><text class="h" x="701" y="79" text-anchor="middle">oy</text>
+
+<rect class="frame" x="430" y="176" width="360" height="100" rx="14"/><text class="fl" x="446" y="196">NODE · DENY INBOUND</text>
+<rect class="oy" x="450" y="206" width="150" height="56" rx="10"/><text class="h" x="525" y="241" text-anchor="middle">cloudflared</text>
+<line class="arr" x1="600" y1="234" x2="623" y2="234" marker-end="url(#a)"/>
+<rect class="oy" x="628" y="206" width="146" height="56" rx="10"/><text class="h" x="701" y="241" text-anchor="middle">oy</text>
+
+<line class="ts" x1="701" y1="104" x2="701" y2="202" marker-start="url(#g)" marker-end="url(#g)"/>
+<text class="labg" x="690" y="150" text-anchor="end">Murmur over Tailscale</text>
+
+<rect class="app" x="182" y="242" width="140" height="56" rx="12"/><text class="h" x="252" y="277" text-anchor="middle">You</text>
+<path class="ts" d="M322 270 C370 270 390 270 426 256" marker-end="url(#g)"/>
+<text class="labg" x="334" y="300">SSH · Tailscale</text>
+</svg>
