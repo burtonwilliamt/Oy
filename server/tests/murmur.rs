@@ -1571,6 +1571,50 @@ async fn a_yo_through_a_follower_does_not_wait_for_the_leader() {
     assert!(phone.inbox(&url, 0).await.items.is_empty(), "once");
 }
 
+/// The sender certificate and a lookup with prekeys read the hub's read point, not a read barrier of their own
+/// (release-5): with the leader and the other follower frozen, a follower issues a certificate at once while its read
+/// point is fresh (≤ 2 s), "later" once it is older; a lookup with prekeys of an account nobody has is "later", never
+/// "not on Yo", without a majority.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_certificate_and_a_claims_account_read_do_not_wait_for_the_leader() {
+    let cluster = MurmCluster::start(false).await;
+    cluster.three_voters().await;
+    let leader = cluster.leader().await;
+    let follower = (leader + 1) % 3;
+    let url = cluster.urls[follower].clone();
+    let phone = Phone::register_with_prekeys(&cluster.urls[leader], "ottilie", [81; 16], 1).await;
+    wait_for("the device on the follower", Duration::from_secs(10), || {
+        let db = cluster.db(follower, "app");
+        db.query_row("SELECT count(*) FROM account_device WHERE id=?1", [&phone.device[..]], |r| r.get::<_, i64>(0))
+            .unwrap()
+            == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let others = [leader, (leader + 2) % 3];
+    for i in others {
+        cluster.signal(i, "-STOP");
+    }
+    let started = std::time::Instant::now();
+    let certificate = phone.signed(&url, reqwest::Method::GET, api::CERTIFICATE, vec![]).await.status().as_u16();
+    let took = started.elapsed();
+    let nobody = oyip::encode(&api::Lookup {
+        handle: Handle::user(&[0xEC; 16]),
+        flags: api::LOOKUP_PREKEYS,
+        except: Vec::new(),
+    });
+    let unknown = phone.signed(&url, reqwest::Method::POST, api::LOOKUP, nobody).await.status().as_u16();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let stale = phone.signed(&url, reqwest::Method::GET, api::CERTIFICATE, vec![]).await.status().as_u16();
+    for i in others {
+        cluster.signal(i, "-CONT");
+    }
+    assert_eq!(certificate, 200, "a certificate at the follower's read point");
+    assert!(took < Duration::from_millis(500), "the certificate waited for the leader: {took:?}");
+    assert_eq!(unknown, 503, "\"not on Yo\" without the leader");
+    assert_eq!(stale, 503, "a read point older than 2 s");
+}
+
 /// A device fetches at the hub it reaches (release-4): that hub answers a short fetch with `split=1` at once with
 /// what it holds (`206`), and `split=2` with what the others add, never one twice. Once the device has fetched
 /// there, its envelopes get a copy there too (and still at its home, which a hub of release-3 reads): a Yo sent

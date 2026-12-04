@@ -1544,9 +1544,15 @@ impl Db {
         if let Some(murm) = &self.murm {
             // Account metadata is read here, after a read barrier: a copy behind the others (a follower lagging,
             // a leader cut off, a hub back from a split) would answer "not on Yo" for a new account, or the old
-            // owner of a name taken again. Bundle requests read the roster with their claims at the leader.
-            murm.fresh().await?;
-            let found = {
+            // owner of a name taken again. Bundle requests read the roster with their claims at the leader, so their
+            // metadata (the account and its name) is read at the hub's read point, at most READ_POINT_AGE old (no
+            // round trip to the leader besides the claim's); "not found" from it waits for a barrier and reads again.
+            let at_read_point = take;
+            match at_read_point {
+                true => murm.fresh_within(crate::mail::READ_POINT_AGE).await?,
+                false => murm.fresh().await?,
+            }
+            let read = || -> rusqlite::Result<_> {
                 // One snapshot: the account, its devices and its name as of one moment, not across a replacement.
                 let mut conn = self.conn();
                 let conn = conn.transaction()?;
@@ -1575,15 +1581,20 @@ impl Db {
                     .map(|found| (user, found)),
                     None => None,
                 };
-                match found {
+                Ok(match found {
                     Some((user, (account_key, bot))) => {
                         let devices = if take { Vec::new() } else { roster_devices(&conn, &user)? };
                         let username = username_of(&conn, &user)?;
                         Some((user, account_key, devices, username, bot))
                     }
                     None => None,
-                }
+                })
             };
+            let mut found = read()?;
+            if found.is_none() && at_read_point {
+                murm.fresh().await?;
+                found = read()?;
+            }
             let Some((user, account_key, roster_devices, username, bot)) = found else { return Ok(None) };
             let (roster_devices, bundles) = if take {
                 let Some(found) = murm.lookup_bundles(&user, except).await? else {

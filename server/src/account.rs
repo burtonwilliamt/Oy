@@ -359,9 +359,17 @@ pub(crate) async fn post_lookup(
 
 /// `GET /v1/certificate` (spec 4.1): a sender certificate for the signing device, good for a day.
 pub(crate) async fn get_certificate(State(hub): Hubs, Auth(device, _): Auth) -> Res<Vec<u8>> {
-    // Good for a day: not for a device retired meanwhile that a copy behind the others still lists.
-    hub.db.fresh().await?;
-    let number = hub.db.device_number(&device.device_id)?.ok_or_else(|| refuse(StatusCode::UNAUTHORIZED))?;
+    // Good for a day: not for a device retired meanwhile that a copy behind the others still lists. Read at the
+    // hub's read point, at most READ_POINT_AGE old (a device retired within it is as if it asked that much sooner);
+    // a device not there waits for a barrier and is read again.
+    hub.db.fresh_within(crate::mail::READ_POINT_AGE).await?;
+    let number = match hub.db.device_number(&device.device_id)? {
+        Some(number) => number,
+        None => {
+            hub.db.fresh().await?;
+            hub.db.device_number(&device.device_id)?.ok_or_else(|| refuse(StatusCode::UNAUTHORIZED))?
+        }
+    };
     let account_key = hub.db.account_key(&device.user_id)?.ok_or_else(|| refuse(StatusCode::UNAUTHORIZED))?;
     device.app.signer.issue(&device.user_id, number, &account_key, hub.clock_ms()).map_err(|error| {
         eprintln!("oy: sender certificate: {error}");

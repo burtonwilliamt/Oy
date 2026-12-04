@@ -351,8 +351,10 @@ impl axum::extract::FromRequest<std::sync::Arc<Hub>> for GroupAsk {
             .map_err(|_| refuse(StatusCode::PAYLOAD_TOO_LARGE))?;
         // Every group request reads this hub's copy: the signing device, the group and its members, a user's profile
         // key commitment. A copy behind the others would answer "no such group" for a new one, show a member list
-        // from before a change, or vouch for a device retired meanwhile: a read barrier first ("later" without one).
-        hub.db.fresh().await?;
+        // from before a change, or vouch for a device retired meanwhile. Read at the hub's read point, at most
+        // READ_POINT_AGE old; what writes or issues (a new group, a change, a credential) and every "no such group" or
+        // "not a member" waits for a read barrier ("later" without one): see the handlers.
+        hub.db.fresh_within(crate::mail::READ_POINT_AGE).await?;
         let app = match parts.headers.contains_key(oyip::net::request::HEADER_DEVICE) {
             true => hub.authenticate(&parts.method, &parts.uri, &parts.headers, &body)?.app,
             // Anonymous: limited by its address, as every unsigned request (spec 4.1).
@@ -364,18 +366,32 @@ impl axum::extract::FromRequest<std::sync::Arc<Hub>> for GroupAsk {
 
 /// `POST /v1/group-credential`: a profile key credential for a user whose key the asker holds.
 pub(crate) async fn post_group_credential(State(hub): Hubs, ask: GroupAsk) -> Res<Vec<u8>> {
+    hub.db.fresh().await?;
     hub.profile_credential(&ask.app, &decode(&ask.body)?)
 }
 
 /// `PUT /v1/groups/{id}`: a new group, while the database's disk has room.
 pub(crate) async fn put_group(State(hub): Hubs, Path(id): Path<String>, ask: GroupAsk) -> Res<Vec<u8>> {
     hub.db_room()?;
+    hub.db.fresh().await?;
     Ok(encode(&hub.create_group(&ask.app, &path_id(&id)?, &decode(&ask.body)?).await?))
 }
 
 /// `POST /v1/groups/{id}`: a member's request (`GroupRequest`).
+/// A member's fetch (no actions) is answered at the read point; a change, and "no such group" or "not a member",
+/// after a read barrier.
 pub(crate) async fn post_group(State(hub): Hubs, Path(id): Path<String>, ask: GroupAsk) -> Res<Vec<u8>> {
-    Ok(encode(&hub.group_request(&ask.app, &path_id(&id)?, &decode(&ask.body)?).await?))
+    let (id, request): (_, api::GroupRequest) = (path_id(&id)?, decode(&ask.body)?);
+    if !request.actions.is_empty() {
+        hub.db.fresh().await?;
+    }
+    match hub.group_request(&ask.app, &id, &request).await {
+        Err(Refusal(StatusCode::NOT_FOUND | StatusCode::FORBIDDEN, _)) if request.actions.is_empty() => {
+            hub.db.fresh().await?;
+            Ok(encode(&hub.group_request(&ask.app, &id, &request).await?))
+        }
+        answer => Ok(encode(&answer?)),
+    }
 }
 
 fn duplicates(members: &[GroupMember]) -> bool {
