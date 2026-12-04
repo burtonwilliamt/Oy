@@ -221,7 +221,7 @@ def cmd_backup(s: config.Settings, a) -> int:
     if a.action == "status":
         return backup_status(s, nodes, a)
     if a.action == "pull":
-        return backup_pull(s, nodes)
+        return backup_pull(s, nodes, a.dry_run)
     secrets = {}
     if a.action == "install" and s.backup.offsite and not a.dry_run:
         from . import offsite
@@ -235,7 +235,7 @@ def cmd_backup(s: config.Settings, a) -> int:
     return 0
 
 
-def backup_pull(s: config.Settings, nodes: list[config.Node]) -> int:
+def backup_pull(s: config.Settings, nodes: list[config.Node], dry_run: bool = False) -> int:
     """remote = "local": every node's newest backups copied here, each checked (it decrypts), then retention here."""
     from . import pull
     if not s.backup.local:
@@ -243,7 +243,7 @@ def backup_pull(s: config.Settings, nodes: list[config.Node]) -> int:
     ok = True
     for n in nodes:
         try:
-            pull.pull_node(s.backup, n)
+            pull.pull_node(s.backup, n, dry_run=dry_run)
         except pull.Failed as e:
             print(f"oy-deploy backup pull: {e}", file=sys.stderr)
             ok = False

@@ -121,10 +121,12 @@ def private_dir(path: Path) -> None:
     os.chmod(path, 0o700)
 
 
-def pull_node(b: Backup, n: Node, now: datetime.datetime | None = None, say=print) -> dict:
+def pull_node(b: Backup, n: Node, now: datetime.datetime | None = None, say=print, dry_run: bool = False) -> dict:
     now = now or datetime.datetime.now(datetime.UTC)
     if not b.identity:
         raise Failed("[backup] identity (the age private key) is needed to check what is pulled")
+    if dry_run:
+        return plan_node(b, n, now, say)
     identity = str(Path(b.identity).expanduser())
     dest = b.pulled(n)
     private_dir(dest.parent)
@@ -164,6 +166,25 @@ def pull_node(b: Backup, n: Node, now: datetime.datetime | None = None, say=prin
              "copies": len(have), "bytes": sum((dest / x).stat().st_size for x in have)}
     (dest / "last-pull.json").write_text(json.dumps(state) + "\n")
     return state
+
+
+def plan_node(b: Backup, n: Node, now: datetime.datetime, say=print) -> dict:
+    """--dry-run: what a pull would copy and delete, said and returned; the node is only listed (read only), nothing
+    here is created, copied, deleted or written."""
+    dest = b.pulled(n)
+    have = {p.name: p.stat().st_size for p in dest.iterdir()} if dest.is_dir() else {}
+    would_pull = []
+    for size, name in listing(n, b.out(n)):
+        if have.get(name) == size or name in expired([name], now, b.keep_hours, b.keep_days):
+            continue
+        would_pull.append(name)
+        say(f"{n.id}: {name} would be pulled ({size >> 20} MiB) (dry run)")
+    would_delete = expired(list(have), now, b.keep_hours, b.keep_days)
+    for name in would_delete:
+        say(f"{n.id}: {name} would be deleted here (retention) (dry run)")
+    if not would_pull and not would_delete:
+        say(f"{n.id}: nothing to pull or delete (dry run)")
+    return {"node": n.id, "dry_run": True, "pull": would_pull, "delete": would_delete}
 
 
 def local_state(b: Backup, n: Node, now: datetime.datetime | None = None) -> dict:

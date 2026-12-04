@@ -1,7 +1,8 @@
 # ~/.config/systemd/user/oy-backup-pull.service on the operator's machine ([backup] remote = "local"): the nodes'
 # newest backups pulled over SSH (the user's ssh config and control masters), each checked to decrypt, kept by
 # retention. One `oy-deploy backup pull` per oy-deploy config listed (each with [backup]); a failure of one does not
-# skip the next.
+# skip the next. A listed config that is not there fails the run (an error in the journal), never skipped: a moved
+# file would otherwise stop the pulls without a word.
 [Unit]
 Description=Pull the Oy backups from the nodes (oy-deploy backup pull)
 Wants=network-online.target
@@ -11,7 +12,7 @@ After=network-online.target
 Type=oneshot
 # age, zstd, rsync and oy-deploy (uv tool install ./ops/deploy)
 Environment=PATH=%h/.local/share/oy-deploy/bin:%h/.local/bin:/usr/local/bin:/usr/bin
-ExecStart=/bin/sh -c 'r=0; for c in %h/.config/oy-deploy/config.toml; do [ -f "$$c" ] || continue; oy-deploy --config "$$c" backup pull hub-1 || r=1; done; exit $$r'
+ExecStart=/bin/sh -c 'r=0; for c in %h/.config/oy-deploy/config.toml; do if [ ! -f "$$c" ]; then echo "<3>oy-backup-pull: $$c: no such config, nothing pulled from it" >&2; r=1; continue; fi; oy-deploy --config "$$c" backup pull hub-1 || r=1; done; exit $$r'
 Nice=10
 IOSchedulingClass=idle
 TimeoutStartSec=2h

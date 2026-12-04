@@ -85,6 +85,32 @@ def archive(tmp_path, out, stamp, manifest=None, broken=False):
     return name
 
 
+def test_a_dry_run_pull_says_what_it_would_do_and_does_nothing(tmp_path, capsys):
+    path = setup(tmp_path)
+    s = config.load(path)
+    out = Path(s.backup.out(s.node("hub-1")))
+    out.mkdir(parents=True)
+    now = datetime.datetime.now(datetime.UTC)
+    new = f"oy-hub-1-{now - datetime.timedelta(hours=1):%Y%m%dT%H%M%SZ}.tar.zst.age"
+    (out / new).write_bytes(b"x" * 10)
+    # Nothing here yet: nothing is created.
+    assert cli.main(["--config", path, "backup", "pull", "--dry-run"]) == 0
+    assert f"{new} would be pulled" in capsys.readouterr().out
+    assert not (tmp_path / "here").exists()
+    # A copy here past retention and one already pulled: listed, none touched, no last-pull.json.
+    here = tmp_path / "here" / "hub-1"
+    here.mkdir(parents=True)
+    old = f"oy-hub-1-{now - datetime.timedelta(days=30):%Y%m%dT%H%M%SZ}.tar.zst.age"
+    (here / old).write_bytes(b"old")
+    (here / new).write_bytes(b"x" * 10)
+    before = sorted((p.name, p.read_bytes()) for p in here.iterdir())
+    assert cli.main(["--config", path, "backup", "pull", "--dry-run"]) == 0
+    said = capsys.readouterr().out
+    assert f"{old} would be deleted here (retention)" in said and "would be pulled" not in said
+    assert sorted((p.name, p.read_bytes()) for p in here.iterdir()) == before
+    assert list((out).iterdir()) == [out / new]
+
+
 @needs_tools
 def test_pull_copies_checks_keeps_and_reports(tmp_path, capsys):
     path = setup(tmp_path)

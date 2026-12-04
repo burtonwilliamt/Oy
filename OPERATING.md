@@ -288,6 +288,8 @@ and `etc/` in it. Only then is it moved to `local_dir/<node id>/` (0700 director
 check is deleted and the pull fails (exit 1, in the journal). Retention there: every copy of the last `keep_hours`
 (24) hours, the newest of each day for `keep_days` (14). A pull stops before the disk here would have less than
 `min_free_gb` (20) free. `backup status` shows the newest checked copy here and its age (stale: over 2 h).
+`backup pull --dry-run` lists each node (read only) and says what it would copy and delete; it copies, deletes and
+writes nothing. The unit fails (exit 1, an error in the journal) when a config it lists is not there.
 
 ```sh
 uv tool install --force ./ops/deploy                                # oy-deploy in ~/.local/bin
