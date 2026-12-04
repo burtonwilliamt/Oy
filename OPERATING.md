@@ -23,10 +23,11 @@ oy-deploy update --all --dry-run                 # blocked without --dry-run
 `--config`, else `$OY_DEPLOY_CONFIG`, `./oy-deploy.toml`, `~/.config/oy-deploy/config.toml`. It holds the nodes
 (id, zone, SSH login, mesh address), the hub's `[limits]` and module switches; see
 [oy-deploy.example.toml](ops/deploy/oy-deploy.example.toml). Hostnames, addresses and tailnet names live there only, never in
-the repo. `--config` may name a directory: its `network.toml` (one network per directory in an operator's private
-repo, e.g. `networks/NAME/`). Relative paths in the config (`tables`, each `[[app]]`'s `section` and `keys`) are
-relative to the config file's directory. An `[[app]]`'s `section` may be a list, merged in order: the app repo's
-section first, then the network's own values (a later file wins, sub-tables key by key). Secrets live nowhere: the Tailscale auth key comes from `OY_DEPLOY_TS_AUTHKEY` / `TS_AUTHKEY` or is typed
+the repo. One file per network or service (e.g. `yo.toml` in an operator's private repo) holds everything:
+relative paths in it (`tables`, each `[[app]]`'s `section` and `keys`) are relative to that file; `[apps.NAME]` in it
+is this network's values for an app, merged over the `[[app]]`'s section files (the app repo's defaults; a list is
+merged in order, sub-tables key by key) and used only with an `[[app]]` of that name; `[secrets.*]` may list where
+each secret lives (references, never values), which oy-deploy does not read. Secrets live nowhere: the Tailscale auth key comes from `OY_DEPLOY_TS_AUTHKEY` / `TS_AUTHKEY` or is typed
 into the TUI and goes to the server over SSH stdin; the hub's keys go from the existing node to the new one
 through memory; the operator key never leaves this machine (below).
 

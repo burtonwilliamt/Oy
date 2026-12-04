@@ -97,23 +97,44 @@ def test_config_lookup(tmp_path, monkeypatch):
         config.load("missing.toml")
 
 
-def test_a_networks_directory_and_paths_relative_to_its_config(tmp_path, monkeypatch):
-    net = tmp_path / "hub" / "networks" / "yo"
-    (net / "apps").mkdir(parents=True)
-    (net / "network.toml").write_text('tables = "murmur-tables.toml"\n[[node]]\nid = "hub-1"\nzone = "eu"\n'
-                                      'ssh = "local"\n[[app]]\nname = "yo"\n'
-                                      'section = ["../../../yo/oy-app.yo.toml", "apps/yo.toml"]\nkeys = "keys/yo"\n'
-                                      '[[app]]\nname = "todo"\nsection = "/abs/todo.toml"\nkeys = "~/k"\n')
-    monkeypatch.chdir(tmp_path)  # anywhere but the network's directory
+def test_paths_are_relative_to_the_config_file(tmp_path, monkeypatch):
+    hub = tmp_path / "oy-hub"
+    hub.mkdir()
+    (hub / "yo.toml").write_text('tables = "murmur-tables.toml"\n[[node]]\nid = "hub-1"\nzone = "eu"\n'
+                                 'ssh = "local"\n[[app]]\nname = "yo"\n'
+                                 'section = ["../yo/oy-app.yo.toml", "extra.toml"]\nkeys = "keys/yo"\n'
+                                 '[[app]]\nname = "todo"\nsection = "/abs/todo.toml"\nkeys = "~/k"\n')
+    monkeypatch.chdir(tmp_path)  # anywhere but the config's directory
     monkeypatch.setenv("HOME", str(tmp_path))
-    s = config.load(str(net))
+    s = config.load(str(hub / "yo.toml"))
     assert s.nodes[0].id == "hub-1"
-    assert s.tables == str(net / "murmur-tables.toml")
-    assert s.apps[0].sections() == [str(net / "../../../yo/oy-app.yo.toml"), str(net / "apps/yo.toml")]
-    assert s.apps[0].keys == str(net / "keys/yo")
+    assert s.tables == str(hub / "murmur-tables.toml")
+    assert s.apps[0].sections() == [str(hub / "../yo/oy-app.yo.toml"), str(hub / "extra.toml")]
+    assert s.apps[0].keys == str(hub / "keys/yo")
     assert s.apps[1].section == "/abs/todo.toml" and s.apps[1].keys == str(tmp_path / "k")
     with pytest.raises(SystemExit):
-        config.load(str(tmp_path))  # a directory without network.toml
+        config.load(str(hub))  # a directory is no config
+
+
+def test_one_file_holds_the_apps_values_and_the_secrets_references(tmp_path):
+    (tmp_path / "oy-app.yo.toml").write_text('[apps.yo]\nlink = false\nmin_build = []\n[apps.yo.push]\n'
+                                             'enabled = true\nalert = "Hi"\n')
+    (tmp_path / "yo.toml").write_text(
+        'mesh_name = "yo"\n[[node]]\nid = "hub-1"\nzone = "eu"\nssh = "local"\n'
+        '[[app]]\nname = "yo"\nsection = "oy-app.yo.toml"\nkeys = "k"\n'
+        '[apps.yo]\nlink = true\n[apps.yo.push]\napns_topic = "app.example"\n'
+        '[apps.todo]\nlink = true\n'  # no [[app]] todo: not served, not rendered
+        '[secrets.operator_key]\nop = "document X, vault Private"\n')
+    s = config.load(str(tmp_path / "yo.toml"))
+    assert [a.name for a in s.apps] == ["yo"]
+    assert s.apps[0].table() == {"link": True, "min_build": [],
+                                 "push": {"enabled": True, "alert": "Hi", "apns_topic": "app.example"}}
+    hub = tomllib.loads(config.hub_toml(s, s.nodes[0]))
+    assert list(hub["apps"]) == ["yo"] and hub["apps"]["yo"]["push"]["apns_topic"] == "app.example"
+    # Without any [[app]], [apps.*] changes nothing: the legacy path's hub.toml.
+    (tmp_path / "plain.toml").write_text('[[node]]\nid = "hub-1"\nzone = "eu"\nssh = "local"\n[apps.yo]\nlink = true\n')
+    plain = config.load(str(tmp_path / "plain.toml"))
+    assert plain.apps == [] and "apps" not in tomllib.loads(config.hub_toml(plain, plain.nodes[0]))
 
 
 def test_an_apps_sections_merge_in_order(tmp_path):

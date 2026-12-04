@@ -5,6 +5,7 @@ Lookup: --config, $OY_DEPLOY_CONFIG, ./oy-deploy.toml, ~/.config/oy-deploy/confi
 
 from __future__ import annotations
 
+import copy
 import os
 import re
 import tomllib
@@ -63,17 +64,19 @@ class App:
     """An app the network serves: its section (the body of `[apps.NAME]`, from the app's repo: no secrets) and the
     local directory with its key files (never in a repo; sent to the nodes over SSH stdin)."""
     name: str
-    # The app's section file, e.g. ../yo/oy-app.yo.toml; or a list of them, merged in order (a later file's values
-    # win, sub-tables key by key): the app repo's defaults, then the network's own values.
+    # The app's section file (the app repo's defaults), e.g. ../yo/oy-app.yo.toml; or a list of them, merged in
+    # order (a later file's values win, sub-tables key by key).
     section: str | list
     keys: str  # local directory: server.cert, zk.params and the files the section names
+    # This network's values for the app: the config's own [apps.NAME], merged over the section files last.
+    values: dict = field(default_factory=dict)
 
     def sections(self) -> list[str]:
         return [self.section] if isinstance(self.section, str) else list(self.section)
 
     def table(self) -> dict:
         """The section: each file the body of `[apps.NAME]`, or the table itself (`[apps.NAME]`, as an app repo keeps
-        it to append to an oy.toml), merged in order."""
+        it to append to an oy.toml), merged in order; then the config's [apps.NAME]."""
         merged: dict = {}
         for path in self.sections():
             table = tomllib.loads(Path(path).expanduser().read_text())
@@ -83,7 +86,7 @@ class App:
                                      f"not [apps.{self.name}] alone")
                 table = table["apps"][self.name]
             merge(merged, table)
-        return merged
+        return merge(merged, copy.deepcopy(self.values))
 
     def files(self) -> list[str]:
         """The key files this app's nodes need, relative to its key directory."""
@@ -281,21 +284,12 @@ VALID = re.compile(r"^[1-9][0-9]*[smhd]$")
 HHMM = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
 
 
-# A network's directory (e.g. networks/yo in an operator's private repo) holds its config under this name.
-NETWORK_FILE = "network.toml"
-
-
 def config_path(arg: str | None) -> Path | None:
-    """The config file: --config (a file, or a network's directory with network.toml), else the lookup order."""
-    for p in ([arg] if arg else [os.environ.get("OY_DEPLOY_CONFIG"), "oy-deploy.toml",
-                                 "~/.config/oy-deploy/config.toml"]):
-        if not p:
-            continue
-        path = Path(p).expanduser()
-        if path.is_dir():
-            path = path / NETWORK_FILE
-        if path.is_file():
-            return path
+    if arg:
+        return Path(arg).expanduser() if Path(arg).expanduser().is_file() else None
+    for p in (os.environ.get("OY_DEPLOY_CONFIG"), "oy-deploy.toml", "~/.config/oy-deploy/config.toml"):
+        if p and Path(p).expanduser().is_file():
+            return Path(p).expanduser()
     return None
 
 
@@ -324,15 +318,19 @@ def relative(raw: dict, base: Path) -> dict:
 def load(arg: str | None = None) -> Settings:
     path = config_path(arg)
     if arg and not path:
-        raise SystemExit(f"oy-deploy: {arg}: not found (a config file, or a directory with {NETWORK_FILE})")
+        raise SystemExit(f"oy-deploy: {arg}: not found")
     return parse(relative(tomllib.loads(path.read_text()), path.resolve().parent) if path else {})
 
 
 def parse(raw: dict) -> Settings:
     from .provider import Provider
     raw = dict(raw)
+    # [secrets.*]: where each secret lives (references for the operator, never values); oy-deploy reads none of it.
+    raw.pop("secrets", None)
+    # [apps.NAME]: this network's values for an app, over its [[app]] section; only with an [[app]] of that name.
+    values = raw.pop("apps", {})
     nodes = [Node(**n) for n in raw.pop("node", [])]
-    apps = [App(**a) for a in raw.pop("app", [])]
+    apps = [App(**a, values=values.get(a.get("name"), {})) for a in raw.pop("app", [])]
     backup = Backup(**raw.pop("backup")) if "backup" in raw else None
     providers = {name: Provider(name=name, **p) for name, p in raw.pop("provider", {}).items()}
     ingress = Ingress(**raw.pop("ingress")) if "ingress" in raw else None
