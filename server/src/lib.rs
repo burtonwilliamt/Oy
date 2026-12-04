@@ -534,6 +534,15 @@ impl Hub {
     ) -> std::io::Result<()> {
         let pruner = tokio::spawn(self.clone().every_minute());
         let watcher = self.db.murm.is_some().then(|| tokio::spawn(self.clone().watch_node()));
+        // A recent read point for the deliveries (`mail::READ_POINT_AGE`): no round trip to the leader in a send.
+        let keeper = self.db.murm.is_some().then(|| {
+            let hub = self.clone();
+            tokio::spawn(async move {
+                if let Some(store) = &hub.db.murm {
+                    store.keep_read_point(mail::READ_POINT_EVERY).await;
+                }
+            })
+        });
         let app = self.router().into_make_service_with_connect_info::<SocketAddr>();
         let hub = self.clone();
         let mut halted = self.closing.subscribe();
@@ -559,8 +568,8 @@ impl Hub {
             }
         };
         pruner.abort();
-        if let Some(watcher) = watcher {
-            watcher.abort();
+        for task in [watcher, keeper].into_iter().flatten() {
+            task.abort();
         }
         match self.halted.get() {
             Some(fault) => Err(std::io::Error::new(fault.kind(), fault.to_string())),

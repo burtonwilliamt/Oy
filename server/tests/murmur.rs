@@ -1426,6 +1426,55 @@ async fn a_hub_back_from_a_split_never_stores_for_a_replaced_device() {
     assert_eq!(settled, 409, "the new roster");
 }
 
+/// A Yo through a follower does not wait for the leader: it is read at the follower's own read point, which the
+/// hub keeps at most 2 s old (`mail::READ_POINT_AGE`). With the leader and the other follower frozen (no majority
+/// for the follower), a Yo through it is taken at once and arrives, exactly once; "no such recipient" is still never
+/// said without the leader ("later", not 404); and once the read point is older than that, a Yo is "later" too,
+/// until the others are back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_yo_through_a_follower_does_not_wait_for_the_leader() {
+    let cluster = MurmCluster::start(false).await;
+    cluster.three_voters().await;
+    let leader = cluster.leader().await;
+    let follower = (leader + 1) % 3;
+    let url = cluster.urls[follower].clone();
+    // Homed at the leader: its home holds every envelope it gets.
+    let phone = Phone::register_with_prekeys(&cluster.urls[leader], "ines", [78; 16], 1).await;
+    wait_for("the account on the follower", Duration::from_secs(10), || {
+        let db = cluster.db(follower, "app");
+        db.query_row("SELECT count(*) FROM account WHERE id=?1", [&phone.user], |r| r.get::<_, i64>(0)).unwrap() == 1
+    })
+    .await;
+    // A read point of the follower's own (it keeps one every second).
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let others = [leader, (leader + 2) % 3];
+    for i in others {
+        cluster.signal(i, "-STOP");
+    }
+    let started = std::time::Instant::now();
+    Phone::deliver_to(&url, &phone, 0x31).await;
+    let taken = started.elapsed();
+    let made_up = deliver_status(&url, &[0xED; 16], &phone.hash).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let stale = deliver_status(&url, &phone.user, &phone.hash).await;
+    for i in others {
+        cluster.signal(i, "-CONT");
+    }
+    assert!(taken < Duration::from_millis(500), "the Yo waited for the leader: {taken:?}");
+    assert_eq!(made_up, 503, "\"not on Yo\" without the leader");
+    assert_eq!(stale, 503, "a read point older than 2 s");
+    let mut got = vec![];
+    for _ in 0..40 {
+        got.extend(phone.inbox(&cluster.urls[leader], 1).await.items);
+        if !got.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(got.iter().map(|item| item.envelope.as_slice()[1]).collect::<Vec<_>>(), [0x31]);
+    phone.ack(&cluster.urls[leader], got.iter().map(|item| item.id).collect()).await;
+    assert!(phone.inbox(&url, 0).await.items.is_empty(), "once");
+}
+
 /// A registration sent again after its first try was taken (its answer lost, or "later" and committed after all)
 /// answers as the first time did, also when that device took the account's last place.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

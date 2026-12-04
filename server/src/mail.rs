@@ -21,6 +21,13 @@ use tokio::sync::Notify;
 /// Inbox requests of one device at once (app, extension, share): more is `429`, not the hub's memory and connections.
 pub const INBOX_AT_ONCE: u32 = 4;
 
+/// How old the read point a delivery reads the directory at may be (`post_envelope`): a device replaced or an
+/// account made within it may still be read as it was, as by a request that reached the hub that much sooner. Kept
+/// fresher than that, every READ_POINT_EVERY, while the leader answers; once it is older (the leader out of reach),
+/// a delivery waits for a read barrier as before, "later" without one.
+pub(crate) const READ_POINT_AGE: Duration = Duration::from_secs(2);
+pub(crate) const READ_POINT_EVERY: Duration = Duration::from_secs(1);
+
 /// The most deliveries a writer takes at once.
 const BATCH: usize = 512;
 
@@ -471,23 +478,33 @@ pub(crate) async fn post_envelope(
     // What follows reads this hub's copy of the directory: whether the recipient exists, its contact key, the roster
     // its devices hash is checked against (`Db::deliver`). A copy behind the others (a follower lagging, a leader cut
     // off, a hub back from a split) would answer "not on Yo" for a new account, or store an envelope for a device
-    // replaced meanwhile, which then never arrives. A read barrier first, else "later": the envelope stays with its
-    // sender.
-    hub.db.fresh().await?;
-    // Another app's account is none to this one: `404`, as for an id nobody has.
-    let recipient_app = hub.blocking(move |hub| hub.db.app_of_user(&user)).await??;
-    if recipient_app.as_deref().is_some_and(|name| name != app.name()) {
-        return Err(refuse(StatusCode::NOT_FOUND));
-    }
-    let request = if endorsed || from.is_some() {
-        None
-    } else {
-        match hub.blocking(move |hub| hub.db.admit(&user, shown, sender.as_ref())).await?? {
-            db::Admission::Contact => None,
-            db::Admission::Request => sender,
-            db::Admission::Closed => return Err(refuse(StatusCode::FORBIDDEN)),
-            db::Admission::Unknown => return Err(refuse(StatusCode::NOT_FOUND)),
+    // replaced meanwhile, which then never arrives. So the copy is read as of a read point (else "later": the
+    // envelope stays with its sender), one at most READ_POINT_AGE old, which this hub keeps without a request waiting
+    // for it: the same as if the request had reached the hub that much sooner, no round trip to the leader in a send.
+    // A "no" is never said from that: no such recipient, or not its contact key, waits for a read barrier now.
+    hub.db.fresh_within(READ_POINT_AGE).await?;
+    let admit = async || -> Res<Option<UserId>> {
+        // Another app's account is none to this one: `404`, as for an id nobody has.
+        let recipient_app = hub.blocking(move |hub| hub.db.app_of_user(&user)).await??;
+        if recipient_app.as_deref().is_some_and(|name| name != app.name()) {
+            return Err(refuse(StatusCode::NOT_FOUND));
         }
+        if endorsed || from.is_some() {
+            return Ok(None);
+        }
+        match hub.blocking(move |hub| hub.db.admit(&user, shown, sender.as_ref())).await?? {
+            db::Admission::Contact => Ok(None),
+            db::Admission::Request => Ok(sender),
+            db::Admission::Closed => Err(refuse(StatusCode::FORBIDDEN)),
+            db::Admission::Unknown => Err(refuse(StatusCode::NOT_FOUND)),
+        }
+    };
+    let request = match admit().await {
+        Err(Refusal(StatusCode::NOT_FOUND | StatusCode::FORBIDDEN, _)) => {
+            hub.db.fresh().await?;
+            admit().await?
+        }
+        admitted => admitted?,
     };
     // A request past its buckets waits, for this recipient only (`429` with `Retry-After`); a bot account's never.
     let request = request.filter(|sender| hub.bot(sender).is_none());

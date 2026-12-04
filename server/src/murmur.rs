@@ -204,6 +204,8 @@ pub(crate) struct Store {
     /// Why the last read barrier failed and when (`fresh`): no leader, leader unreachable, no read point, no majority,
     /// applying behind (Murmur names it; the kind stays NotConnected/TimedOut, so the answer stays 503).
     barrier_failure: std::sync::Mutex<Option<(String, std::time::Instant)>>,
+    /// When the newest read barrier that passed was asked for (`read_point_age`).
+    read_point: std::sync::Mutex<Option<std::time::Instant>>,
     pub(crate) node_tag: u64,
     runtime: Option<tokio::runtime::Runtime>,
 }
@@ -331,6 +333,7 @@ impl Store {
                 clock: 0.into(),
                 clock_limit: 0.into(),
                 barrier_failure: std::sync::Mutex::new(None),
+                read_point: std::sync::Mutex::new(None),
                 runtime: Some(rt),
             }),
             Err(error) => {
@@ -391,10 +394,66 @@ impl Store {
     /// lagging follower, a leader cut off from the others, a node back from a split). One heartbeat round of the
     /// leader to a majority, no log entry; calls under way share a round. Fails, "later", when no majority answers.
     pub(crate) async fn fresh(&self) -> rusqlite::Result<()> {
-        self.handle.read_barrier().await.map_err(|e| {
+        self.barrier().await.map_err(|e| {
             self.barrier_failed(&e);
             sql_err(e)
         })
+    }
+
+    /// A read barrier, and when it was asked for noted once it passed (`read_point_age`). Any failure is "later"
+    /// (`NotConnected`, 503): a barrier writes nothing, and asking again, through any hub, is always right. Murmur
+    /// gives a leader that dies during the round as a transport error of kind `Other`, which was a 500.
+    async fn barrier(&self) -> std::io::Result<()> {
+        let asked = std::time::Instant::now();
+        self.handle.read_barrier().await.map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotConnected | std::io::ErrorKind::TimedOut => e,
+            _ => std::io::Error::new(std::io::ErrorKind::NotConnected, e.to_string()),
+        })?;
+        let mut point = self.read_point.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if point.is_none_or(|at| at < asked) {
+            *point = Some(asked);
+        }
+        Ok(())
+    }
+
+    /// How long ago the newest read barrier that passed was asked for: this copy has applied everything the mesh had
+    /// confirmed then. `None`: none passed since the start.
+    pub(crate) fn read_point_age(&self) -> Option<Duration> {
+        let point = self.read_point.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        point.map(|at| at.elapsed())
+    }
+
+    /// `fresh`, unless a read barrier asked for at most `age` ago passed: then what this hub reads is as current as
+    /// the mesh was then, which is what a read barrier now would give a request that reached the hub `age` sooner.
+    /// No round trip to the leader for it (`keep_read_point` keeps one that recent).
+    pub(crate) async fn fresh_within(&self, age: Duration) -> rusqlite::Result<()> {
+        match self.read_point_age() {
+            Some(since) if since <= age => Ok(()),
+            _ => self.fresh().await,
+        }
+    }
+
+    /// Keeps a read point at most `every` old while the leader answers (`fresh_within`): a read barrier whenever the
+    /// newest is older, from this task. Its failures are noted for `oy status` and logged once until one passes again
+    /// (the requests that need a barrier meanwhile log their own).
+    pub(crate) async fn keep_read_point(&self, every: Duration) {
+        let mut failing = false;
+        loop {
+            tokio::time::sleep(every / 4).await;
+            if self.read_point_age().is_some_and(|since| since < every) {
+                continue;
+            }
+            match self.barrier().await {
+                Ok(()) => failing = false,
+                Err(error) => {
+                    if !failing {
+                        self.barrier_failed(&error);
+                    }
+                    failing = true;
+                    tokio::time::sleep(every).await;
+                }
+            }
+        }
     }
 
     pub(crate) async fn execute(&self, (sql, args): Statement) -> rusqlite::Result<murmur::WriteResult> {

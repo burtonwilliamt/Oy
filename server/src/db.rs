@@ -1471,6 +1471,14 @@ impl Db {
         }
     }
 
+    /// `fresh`, or a read barrier that passed at most `age` ago (`Store::fresh_within`).
+    pub async fn fresh_within(&self, age: std::time::Duration) -> rusqlite::Result<()> {
+        match &self.murm {
+            Some(murm) => murm.fresh_within(age).await,
+            None => Ok(()),
+        }
+    }
+
     /// Whether a username (by its skeleton) belongs to anyone in `app` or is reserved there: what registration would
     /// find taken.
     pub fn username_taken(&self, app: &str, skeleton: &[u8]) -> rusqlite::Result<bool> {
@@ -2583,7 +2591,7 @@ impl Db {
                             Targets::Skip(outcome) => return Ok(outcome),
                             Targets::Devices(devices) => devices,
                         };
-                        let Incoming { from, copies, .. } = item;
+                        let Incoming { copies, .. } = item;
                         let mut full = most == 0;
                         for (_, device) in &mut devices {
                             if full {
@@ -2599,10 +2607,10 @@ impl Db {
                         if full {
                             return Ok(Delivered::Full);
                         }
-                        let from_node = from
-                            .map(|d| murm.home(&d, &conn))
-                            .transpose()?
-                            .unwrap_or_else(|| murm.node_id().to_owned());
+                        // Its first copy here, the hub that takes it (Murmur confirms a stray row once its first
+                        // holder has it), its second at the recipient's home: not first at a signed sender's home,
+                        // a round trip to another hub in the send.
+                        let from_node = murm.node_id().to_owned();
                         let mut pending = Vec::new();
                         for (number, device) in &mut devices {
                             let envelope = match copies {
