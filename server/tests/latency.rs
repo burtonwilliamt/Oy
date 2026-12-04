@@ -1045,6 +1045,55 @@ async fn fetching(voters: u64) {
     assert_eq!((lost, twice), (0, 0));
 }
 
+/// What a Yo's rarer requests cost at each hub: the sender certificate (about daily) and a lookup with prekeys (the
+/// first Yo to a new contact; a new one each time, so a claim each time). Medians of 7. `OY_BIN` = another release.
+async fn session_costs(voters: u64) {
+    let mesh = Mesh::start(voters).await;
+    let urls = &mesh.urls;
+    mesh.wait_roles("roles", 60, |r| {
+        r.iter().filter(|r| *r == "leader").count() == 1 && !r.iter().any(|r| r.is_empty())
+    })
+    .await;
+    let pid = std::process::id() % 10000;
+    let mut certificate = vec![];
+    let mut lookup = vec![];
+    for (i, url) in urls.iter().enumerate() {
+        let (phone, _) = Phone::register(url, &format!("sc{i}x{pid}")).await;
+        let mut targets = vec![];
+        for n in 0..7 {
+            targets.push(Phone::register(&urls[0], &format!("st{i}{n}x{pid}")).await.0);
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let (mut certs, mut lookups) = (vec![], vec![]);
+        for target in &targets {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let (status, took, _) = timed(phone.signed(url, reqwest::Method::GET, api::CERTIFICATE, vec![])).await;
+            assert_eq!(status, 200);
+            certs.push(took);
+            let body = oyip::encode(&api::Lookup {
+                handle: Handle::user(&target.user),
+                flags: api::LOOKUP_PREKEYS,
+                except: Vec::new(),
+            });
+            let (status, took, _) = timed(phone.signed(url, reqwest::Method::POST, api::LOOKUP, body)).await;
+            assert_eq!(status, 200);
+            lookups.push(took);
+        }
+        certificate.push(median(certs));
+        lookup.push(median(lookups));
+    }
+    eprintln!("\n== voters = {voters}: a session's requests\n{:<40} | {}", "", names());
+    eprintln!("{:<40} | {}", "sender certificate", row(&certificate));
+    eprintln!("{:<40} | {}", "lookup with prekeys (a claim)", row(&lookup));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn session_costs_three_voters() {
+    if netem() {
+        session_costs(3).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn fetch_where_the_device_is_one_voter() {
     if netem() {
