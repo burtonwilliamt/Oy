@@ -305,7 +305,8 @@ pub fn access_check(access_key: &[u8; ACCESS_KEY_LEN]) -> [u8; 32] {
     hash.finalize().into()
 }
 
-/// Claims a username for the signing device's account, replacing its old one; `None` gives it up.
+/// The body of the former `PUT /v1/username`. No hub serves it: a username is set once, in `Register` (spec 2.2).
+/// Kept so clients can check that the old route stays gone.
 #[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserializeBytes, TlsSize)]
 pub struct SetUsername {
     pub username: Option<VLBytes>,

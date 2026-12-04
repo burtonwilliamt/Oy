@@ -448,7 +448,6 @@ Pinned clients MUST send `Yo-Nonce` and reject unverified answers (`Protocol`). 
 | `GET /storage` | signed | – | `Storage { version, data }`; `404` before the first write | §4.3 |
 | `PUT /storage` | signed | `Storage` | `204`; `409` + current `Storage` | §4.3 |
 | `GET /username/{name}` | – | – | `204` free, `409` taken, reserved or refused by a name rule, `400` no username | §2.2 |
-| `PUT /username` | signed | `SetUsername` | `204` | §2.2 |
 | `GET /.well-known/yo-hub-key` | – | – | hub public key, 32 bytes | §4.1 |
 | `GET /.well-known/yo-trust-root` | – | – | `🔐 trust root` public key, 32 bytes | §4.1 |
 | `GET /.well-known/yo-zk-params` | – | – | hub `ServerPublicParams` | §3.4 |
