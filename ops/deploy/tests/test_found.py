@@ -134,6 +134,10 @@ def test_a_learner_is_online():
     assert not run.done("online", learner, obs, voters=4)  # still to be made a voter
     assert not run.done("online", learner, obs)
     assert not run.done("online", {"healthy": True, "status": {"role": "candidate"}}, obs, voters=3)
+    # signed as a learner: online as one with seats free (a single voter and voters = 3)
+    alone = {"healthy": True, "status": {"role": "learner", "members": [1, 2]}}
+    assert run.done("online", alone, obs, voters=3, learner=True)
+    assert not run.done("online", alone, obs, voters=3)
 
 
 def test_found_needs_the_mesh_name_and_the_operator_keys(tmp_path):

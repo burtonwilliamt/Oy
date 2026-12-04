@@ -259,12 +259,13 @@ printf '%s=%s\\n' {q(src.mesh)} "$k"
 
 def sign(s: Settings, n: Node) -> str:
     """On the operator's machine: a join authorization for the new node's key, signed with the operator key (stdin's
-    first line; then the node's key id and the contact). `--pin`: only an operator key the mesh pins signs."""
+    first line; then the node's key id and the contact). `--pin`: only an operator key the mesh pins signs. `--role`:
+    the node's role, signed into its member record (Murmur never makes a learner a voter)."""
     oy = q(s.local_binary or s.binary)
     pins = "".join(f" --pin {q(p)}" for p in s.operator_keys)
     return f"""IFS= read -r op; IFS= read -r node; IFS= read -r via
 printf '%s\\n' "$op" | {oy} authorize --operator-key - --node-pub "$node" --name {q(n.id)} --mesh {q(s.mesh_name)} \\
-  --via "$via" --valid {q(s.authorization_valid)}{pins}
+  --via "$via" --role {q(n.role)} --valid {q(s.authorization_valid)}{pins}
 """
 
 
@@ -895,20 +896,6 @@ def socketed(text: str, n: Node) -> str:
 
 
 VOTERS = json_field('len(s.get("members") or [])')
-
-
-def learner_guard(src: Node, n: Node) -> Step:
-    """A learner joins only when the mesh's voter seats are taken: Murmur makes the first `voters` live members voters
-    (no per-node pin in this Murmur). Refused while the mesh has fewer members than its leader's `voters`."""
-    return Step("join", f"{n.id} stays a learner (the mesh's voter seats are taken)", src, f"""s=$({mesh_cmd(src, "status", "--json")}) || {{ echo {q("refused: no status from " + src.id)} >&2; exit 1; }}
-members=$(printf '%s' "$s" | {VOTERS})
-voters=$(sed -n 's/^voters *= *\\([0-9]*\\).*/\\1/p' {q(src.etc + '/murmur.toml')} | head -1)
-echo "members $members, voters $voters"
-if [ "$members" -lt "$voters" ]; then
-  echo "refused: {n.id} would become a voter: the mesh has $members member(s) and voters = $voters (Murmur makes the first $voters live members voters; a learner can only be added once they are there, or with voters lowered on every member)" >&2
-  exit 1
-fi
-""")
 
 
 ROLE = json_field('s.get("role")')

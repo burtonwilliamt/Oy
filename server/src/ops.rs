@@ -121,7 +121,8 @@ pub fn operator_key_command(args: &[&str]) -> io::Result<String> {
 }
 
 const AUTHORIZE: &str = "usage: oy authorize --operator-key FILE|- --node-pub KEYID|FILE --name NODE --mesh MESH \
-     --via HOST:PORT=KEYID [--via ...] [--valid 1h] [--pin PIN ...] [--out FILE]";
+     --via HOST:PORT=KEYID [--via ...] [--role auto|voter|learner] [--marker LABEL ...] [--valid 1h] [--pin PIN ...] \
+     [--out FILE]";
 
 /// Seconds of "90s", "30m", "1h", "2d".
 fn duration(text: &str) -> io::Result<u64> {
@@ -151,12 +152,14 @@ fn key_id(text: &str) -> io::Result<Vec<u8>> {
 /// KEYID may join mesh MESH as NODE until now + `--valid` (1 h by default), through the members `--via` names (their
 /// address and key id, `oy status --json`'s `addr` and `key_id`; the joiner pins them). `--pin`: refuse unless the
 /// operator key is one of these (the mesh's `operator_keys`), so a wrong key from the password manager signs nothing.
+/// `--role`: `learner` never becomes a voter, `voter` takes a free seat before `auto` (Murmur's default).
 /// Returns the authorization's text, for `YO_MURMUR_JOIN` (or a file for `YO_MURMUR_JOIN_FILE`) on the new node;
 /// nothing with `--out FILE`, a new file it writes instead.
 pub fn authorize(args: &[&str]) -> io::Result<String> {
     let usage = || io::Error::new(ErrorKind::InvalidInput, AUTHORIZE);
     let (mut operator, mut node, mut name, mut mesh, mut out) = (None, None, None, None, None);
     let (mut valid, mut via, mut pins) = (3600, Vec::new(), Vec::new());
+    let (mut role, mut markers) = (murmur::Role::Auto, Vec::new());
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let value = *it.next().ok_or_else(usage)?;
@@ -168,6 +171,8 @@ pub fn authorize(args: &[&str]) -> io::Result<String> {
             "--valid" => valid = duration(value)?,
             "--out" => out = Some(value.to_owned()),
             "--pin" => pins.push(value.trim().to_ascii_lowercase()),
+            "--role" => role = value.parse()?,
+            "--marker" => markers.push(value.to_owned()),
             "--via" => {
                 let (addr, key) = value.rsplit_once('=').ok_or_else(usage)?;
                 via.push(murmur::Contact { addr: addr.to_owned(), key: key_id(key)? });
@@ -188,7 +193,12 @@ pub fn authorize(args: &[&str]) -> io::Result<String> {
         ));
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?;
-    let grant = murmur::Grant { mesh, node, name, expires: now.as_secs() + valid, via };
+    markers.sort();
+    markers.dedup();
+    murmur::check_markers(&markers)?;
+    // The role (and markers) go into the node's member record as signed; `issued` orders later grants for it.
+    let grant =
+        murmur::Grant { mesh, node, name, expires: now.as_secs() + valid, via, role, markers, issued: now.as_secs() };
     let text = operator.authorize(&grant)?.to_text()?;
     if let Some(file) = out {
         use std::io::Write;

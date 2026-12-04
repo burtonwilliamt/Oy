@@ -66,8 +66,8 @@ def test_the_plan_upgrades_joins_as_learner_then_ingress_then_checks():
     assert one[-1].capture == "tailscale-ip"
     phases = [st.phase for st in two]
     titles = [st.title for st in two]
-    assert titles[0] == "hub-4 stays a learner (the mesh's voter seats are taken)"
-    assert two[0].node.id == "hub-1"
+    # no seat check before: the role is signed into the authorization, and Murmur never makes a learner a voter
+    assert not any("stays a learner" in t for t in titles)
     # the role is checked once the node is online, before sync, backups and long before any tunnel traffic
     assert titles.index("bring online") < titles.index("hub-4 is a learner") < titles.index("main sync")
     assert phases.index("ingress") > phases.index("media") > phases.index("sync")
@@ -154,7 +154,7 @@ def test_no_secret_on_a_command_line():
             assert "cat" in st.script or "$(cat)" in st.script or "read" in st.script
 
 
-def test_a_voter_node_has_no_learner_guard_and_checks_for_follower():
+def test_a_voter_node_checks_for_follower():
     s = network()
     s.node("hub-4").role = "voter"
     a, _, two = add_plan(s)

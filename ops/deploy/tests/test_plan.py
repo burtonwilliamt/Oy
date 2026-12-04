@@ -273,7 +273,7 @@ def test_the_authorization_is_signed_locally_with_the_key_on_stdin(tmp_path):
     args, stdin = done.stdout.splitlines()
     assert stdin == f"stdin: {OPERATOR_KEY}" and OPERATOR_KEY not in args
     assert args == (f"args: authorize --operator-key - --node-pub {node} --name hub-3 --mesh test --via {via} "
-                    f"--valid 1h --pin {PIN}")
+                    f"--role voter --valid 1h --pin {PIN}")
 
 
 @pytest.mark.skipif(not os.environ.get("OY_DEPLOY_TEST_OY"), reason="OY_DEPLOY_TEST_OY: an oy binary to sign with")

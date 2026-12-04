@@ -575,6 +575,9 @@ mod tests {
             name: "hub-2".into(),
             expires: u64::MAX,
             via: vec![murmur::Contact { addr: "127.0.0.1:7400".into(), key: vec![9; 32] }],
+            role: murmur::Role::Learner,
+            markers: vec![],
+            issued: 1,
         };
         let text = operator.authorize(&grant).unwrap().to_text().unwrap();
         let read = super::authorization(&format!("{text}\n")).unwrap();

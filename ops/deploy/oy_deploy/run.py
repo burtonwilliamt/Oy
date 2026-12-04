@@ -147,7 +147,7 @@ class Runner:
             return self.wait_ssh(step.node, end)
         while True:
             st = probe(step.node)
-            if done(step.wait, st, self.obs, self.voters):
+            if done(step.wait, st, self.obs, self.voters, learner=step.node.role == "learner"):
                 return
             if time.monotonic() > end:
                 raise Failed(f"{step.node.id}: not {step.wait} after {self.timeout:g} s")
@@ -173,15 +173,16 @@ class Runner:
             time.sleep(self.poll * 2)
 
 
-def done(kind: str, st: dict, obs, voters: int | None = None) -> bool:
+def done(kind: str, st: dict, obs, voters: int | None = None, learner: bool = False) -> bool:
     """Whether a wait is over, given a probe; reports progress on the way."""
     hub = st.get("status") or {}
     if kind == "online":
         # A new member is a learner until Murmur makes it a voter; one beyond the mesh's `voters` stays a learner
-        # (the first `voters` members vote): online as such once there are more members than voters.
+        # (the first `voters` members vote): online as such once there are more members than voters. A node signed
+        # as a learner (its role in the authorization) stays one whatever the seats: online as a learner at once.
         role = hub.get("role", "follower")
         beyond = voters is not None and len(hub.get("members", [])) > voters
-        return bool(st.get("healthy")) and (role in ("leader", "follower") or (role == "learner" and beyond))
+        return bool(st.get("healthy")) and (role in ("leader", "follower") or (role == "learner" and (beyond or learner)))
     if kind == "sync":
         sync = hub.get("sync")
         if sync is None:  # a hub without the counters: its lag is all there is

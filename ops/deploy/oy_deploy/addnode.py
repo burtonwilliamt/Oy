@@ -174,8 +174,6 @@ class Add:
         s, n, src = self.s, self.n, self.src
         peers = [p for p in s.nodes if p.id != n.id and not p.planned] + [n]
         plan: list[steps.Step] = []
-        if n.role == "learner":
-            plan.append(steps.learner_guard(src, n))
         plan += steps.node_files_from(s, src, n, peers, self.binary)
         plan += steps.keys(src, n) + steps.app_keys(s, src, n) + steps.server_files(s, src, n)
         if not s.tailscale:
@@ -198,8 +196,6 @@ class Add:
     def run(self) -> config.Node:
         self.preflight()
         r = self.runner()
-        if self.n.role == "learner":  # before a server is bought: would it stay a learner?
-            r.run([steps.learner_guard(self.src, self.n)])
         self.provision()
         r.run(self.stage1())
         self.mesh_address(r)

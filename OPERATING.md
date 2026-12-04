@@ -72,7 +72,7 @@ Once done, oy-deploy prints the `[[node]]` entry to add to your config.
 
 | Step | What |
 |---|---|
-| preflight (here) | the binary's SHA-256 against `binary_sha256`; the operator key, the Tailscale auth key (`tailscale_auth_key_command`, `$OY_DEPLOY_TS_AUTHKEY` or a prompt), the tunnel token (`[ingress] token_command`): read into memory only; for a learner: the mesh's voter seats are taken (else refused before a server is bought) |
+| preflight (here) | the binary's SHA-256 against `binary_sha256`; the operator key, the Tailscale auth key (`tailscale_auth_key_command`, `$OY_DEPLOY_TS_AUTHKEY` or a prompt), the tunnel token (`[ingress] token_command`): read into memory only |
 | server | `provider = "vultr"`, `region`, `plan`: created through the API with cloud-init (the operator's SSH keys from `ssh-add -L`, no password login, ufw, unattended-upgrades, NTP, swap, sysctl), label `<label_prefix><id>`, the provider's `tags` (never the test tag `load-test`); found again by its label on a re-run. Without a provider: the server at `ssh` is adopted |
 | stage 1 | `base` (as for every node), a full upgrade and a reboot if one is required, Tailscale; then the node's mesh address (its tailnet address, or the provider's) |
 | stage 2 | the pinned binary (checksum checked again on the node), `hub.toml` and the mesh's tables from the source node, `oy.socket` + `oy.service`, keys, `oy.env` and credentials from the source node (through memory), the operator-signed join, **the role checked** (a learner that came up a voter fails here, before any traffic), sync, media, backups |
@@ -83,9 +83,9 @@ Every step is idempotent: run the same command again after fixing a failure. `re
 rotation, `oy remove` on a member, the hub off, the source's forwarding for it gone, the server deleted at the provider
 (`--keep-server` to keep it).
 
-**Learners stay learners only while the voter seats are taken.** Murmur (58fccc4) makes the first `voters` live
-members voters and has no per-node pin; `add` refuses a learner while the mesh has fewer members than its leader's
-`voters`, and fails it if it came up a voter anyway.
+**A learner stays a learner.** The node's `role` is signed into its join authorization (`oy authorize --role`) and
+Murmur keeps it in the member record: a `learner` never gets a voter seat (not among the first members, not when a
+voter is removed or leaves); a `voter` takes a free seat. `add` still checks the role once the node is online.
 
 ### A lost or restored node never comes back
 
@@ -239,7 +239,7 @@ oy-deploy talks to the running hub as user `yo` with `YO_CONFIG` and `MURMUR_CON
 - `YO_MURMUR_JOIN=<authorization>` at start (or `YO_MURMUR_JOIN_FILE`); a hub that is a member already starts as
   that member with it still set
 - on this machine: `oy authorize --operator-key - --node-pub KEYID --name NODE --mesh MESH --via HOST:PORT=KEYID
-  [--valid 1h] [--pin PIN ...]` and `oy operator-key new|public`
+  [--role auto|voter|learner] [--marker LABEL ...] [--valid 1h] [--pin PIN ...]` and `oy operator-key new|public`
 
 ### Try it locally
 
