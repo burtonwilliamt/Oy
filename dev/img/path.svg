@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 946 242" width="946" height="242" font-family="Inter, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="A message's path. 1: the sender's app seals it and wraps the request to the hub's OHTTP key. 2: the Cloudflare edge sees IP, time and padded size only. 3: through the Cloudflare Tunnel to the nearest hub, which unwraps and checks it and sees the inbox, time and size. 4: Murmur stores the sealed envelope at that hub, the recipient's inbox hub and its home hub. 5: the recipient's long poll or push wakes, its app fetches and decrypts.">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" class="fa"/></marker></defs>
+<style>
+.app{fill:#efe6fa;stroke:#8a5cc4;stroke-width:2} .mur{fill:#eef3f8;stroke:#3f7cab;stroke-width:2}
+.syn{fill:#f8ecd6;stroke:#c58a2c;stroke-width:2} .db{fill:#ffffff;stroke:#c9c2d6;stroke-width:2}
+.h{font-size:15px;font-weight:700;fill:#1d1824} .s{font-size:12.5px;fill:#4a4258} .n{font-size:12px;font-weight:700;fill:#6a6178}
+.see{font-size:12px;fill:#6a6178} .seeb{font-size:12px;font-weight:700;fill:#1d1824}
+.arr{stroke:#c58a2c;stroke-width:2.5} .fa{fill:#c58a2c} .lab{font-size:11.5px;font-weight:700;fill:#c58a2c}
+.sep{stroke:#c9c2d6;stroke-width:1;stroke-dasharray:4 4}
+@media (prefers-color-scheme: dark) {
+.app{fill:#2b2238;stroke:#c79bf0} .mur{fill:#1f2a38;stroke:#6fa8d0} .syn{fill:#3b2e1c;stroke:#e3a84c} .db{fill:#241e2e;stroke:#5a5070}
+.h,.seeb{fill:#ece6f3} .s{fill:#bdb3cc} .n,.see{fill:#a89eb8} .arr{stroke:#e3a84c} .fa,.lab{fill:#e3a84c} .sep{stroke:#3d3550} }
+</style>
+<text class="n" x="12" y="22">1 · SENDER</text><text class="n" x="204" y="22">2 · EDGE</text><text class="n" x="396" y="22">3 · NEAREST HUB</text><text class="n" x="588" y="22">4 · MESH</text><text class="n" x="780" y="22">5 · RECIPIENT</text>
+
+<rect class="app" x="12" y="32" width="154" height="92" rx="10"/><text class="h" x="26" y="56">App</text>
+<text class="s" x="26" y="78">seals the message,</text><text class="s" x="26" y="96">wraps the request</text><text class="s" x="26" y="114">in OHTTP</text>
+
+<rect class="db" x="204" y="32" width="154" height="92" rx="10"/><text class="h" x="218" y="56">Cloudflare</text>
+<text class="s" x="218" y="78">TLS proxy at the</text><text class="s" x="218" y="96">nearest edge, passes</text><text class="s" x="218" y="114">it on still wrapped</text>
+
+<rect class="mur" x="396" y="32" width="154" height="92" rx="10"/><text class="h" x="410" y="56">Hub <tspan class="see">oy</tspan></text>
+<text class="s" x="410" y="78">unwraps, checks the</text><text class="s" x="410" y="96">access key,</text><text class="s" x="410" y="114">takes the envelope</text>
+
+<rect class="syn" x="588" y="32" width="154" height="92" rx="10"/><text class="h" x="602" y="56">Murmur</text>
+<text class="s" x="602" y="78">copies at this hub,</text><text class="s" x="602" y="96">the recipient's inbox</text><text class="s" x="602" y="114">hub and its home hub</text>
+
+<rect class="app" x="780" y="32" width="154" height="92" rx="10"/><text class="h" x="794" y="56">App</text>
+<text class="s" x="794" y="78">long poll or push</text><text class="s" x="794" y="96">wakes it; fetches</text><text class="s" x="794" y="114">and decrypts</text>
+
+<line class="arr" x1="166" y1="78" x2="201" y2="78" marker-end="url(#a)"/>
+<line class="arr" x1="358" y1="78" x2="393" y2="78" marker-end="url(#a)"/>
+<line class="arr" x1="550" y1="78" x2="585" y2="78" marker-end="url(#a)"/>
+<line class="arr" x1="742" y1="78" x2="777" y2="78" marker-end="url(#a)"/>
+
+<line class="sep" x1="12" y1="140" x2="934" y2="140"/>
+<text class="seeb" x="12" y="162">sees</text>
+<text class="see" x="12" y="182">everything: it is</text><text class="see" x="12" y="200">the sender</text>
+<text class="see" x="204" y="162">IP, time and padded</text><text class="see" x="204" y="180">size only, not what</text><text class="see" x="204" y="198">the request is</text>
+<text class="see" x="396" y="162">IP, inbox, time, size;</text><text class="see" x="396" y="180">not the content, not</text><text class="see" x="396" y="198">who sent it (sealed)</text>
+<text class="see" x="588" y="162">a sealed envelope for</text><text class="see" x="588" y="180">a device; held until</text><text class="see" x="588" y="198">acked, at most 30 days</text>
+<text class="see" x="780" y="162">content and sender,</text><text class="see" x="780" y="180">after libsignal</text><text class="see" x="780" y="198">decrypts it</text>
+<text class="see" x="12" y="230">Photos and videos go by a one-time ticket, directly, outside OHTTP. Synced writes (accounts, names, prekeys) go to Murmur's leader instead.</text>
+</svg>

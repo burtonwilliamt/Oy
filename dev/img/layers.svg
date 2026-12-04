@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 946 372" width="946" height="372" font-family="Inter, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="On a device: the app (Yo, a bot, the demo) on the client core oy-client on OyIP's seal part. It talks HTTPS with OHTTP to a server: the hub oy on OyIP's net part on Murmur, which links over mutual TLS to the other hubs.">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="fa"/></marker>
+<marker id="d" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" class="fd"/></marker></defs>
+<style>
+.frame{fill:#f6f8fa;stroke:#c9c2d6;stroke-width:1.5;stroke-dasharray:6 5} .fl{font-size:12px;font-weight:700;fill:#6a6178;letter-spacing:.06em}
+.app{fill:#efe6fa;stroke:#8a5cc4;stroke-width:2} .mur{fill:#eef3f8;stroke:#3f7cab;stroke-width:2}
+.syn{fill:#f8ecd6;stroke:#c58a2c;stroke-width:2} .db{fill:#ffffff;stroke:#c9c2d6;stroke-width:2}
+.nn{fill:#f8ecd6;stroke:#c58a2c;stroke-width:1.6;stroke-dasharray:5 4} .nt{font-size:13px;font-weight:700;fill:#1d1824}
+.h{font-size:15px;font-weight:700;fill:#1d1824} .s{font-size:13px;fill:#4a4258} .star{fill:#2d7a4f;font-weight:700}
+.ln{stroke:#6a6178;stroke-width:1.5} .fd{fill:#6a6178} .arr{stroke:#c58a2c;stroke-width:2.5} .fa{fill:#c58a2c}
+.lab{font-size:12.5px;font-weight:700;fill:#c58a2c} .code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;fill:#6a6178}
+@media (prefers-color-scheme: dark) {
+.frame{fill:#0d1117;stroke:#3d3550} .fl{fill:#a89eb8}
+.app{fill:#2b2238;stroke:#c79bf0} .mur{fill:#1f2a38;stroke:#6fa8d0} .syn,.nn{fill:#3b2e1c;stroke:#e3a84c} .db{fill:#241e2e;stroke:#5a5070}
+.h,.nt{fill:#ece6f3} .s{fill:#bdb3cc} .star{fill:#6cc28e} .ln{stroke:#a89eb8} .fd{fill:#a89eb8} .arr{stroke:#e3a84c} .fa,.lab{fill:#e3a84c} .code{fill:#a89eb8} }
+</style>
+<rect class="frame" x="12" y="12" width="408" height="262" rx="14"/><text class="fl" x="28" y="34">on a device</text>
+<rect class="app" x="28" y="46" width="376" height="60" rx="10"/><text class="h" x="44" y="70">App</text><text class="code" x="388" y="70" text-anchor="end">Yo, a bot, demo</text><text class="s" x="44" y="92">UI, keystore, push: what a message means</text>
+<line class="ln" x1="216" y1="106" x2="216" y2="125" marker-end="url(#d)"/>
+<rect class="mur" x="28" y="128" width="376" height="60" rx="10"/><text class="h" x="44" y="152">Client core</text><text class="code" x="388" y="152" text-anchor="end">client/ · oy-client</text><text class="s" x="44" y="174">accounts, sessions, groups, inbox, store <tspan class="star">★</tspan> libsignal</text>
+<line class="ln" x1="216" y1="188" x2="216" y2="207" marker-end="url(#d)"/>
+<rect class="syn" x="28" y="210" width="376" height="52" rx="10"/><text class="h" x="44" y="233">OyIP <tspan class="code">seal/</tspan></text><text class="code" x="388" y="233" text-anchor="end">protocol/ · oyip</text><text class="s" x="44" y="252">end to end: envelopes, media, backups</text>
+
+<line class="arr" x1="426" y1="158" x2="520" y2="158" marker-start="url(#a)" marker-end="url(#a)"/>
+<text class="lab" x="473" y="146" text-anchor="middle">HTTPS</text><text class="lab" x="473" y="178" text-anchor="middle">OHTTP</text>
+
+<rect class="frame" x="526" y="12" width="408" height="262" rx="14"/><text class="fl" x="542" y="34">on a server</text>
+<rect class="mur" x="542" y="46" width="376" height="60" rx="10"/><text class="h" x="558" y="70">Hub</text><text class="code" x="902" y="70" text-anchor="end">server/ · oy</text><text class="s" x="558" y="92">mailboxes, prekeys, groups, blobs, push <tspan class="star">★</tspan> axum</text>
+<line class="ln" x1="730" y1="106" x2="730" y2="125" marker-end="url(#d)"/>
+<rect class="syn" x="542" y="128" width="376" height="60" rx="10"/><text class="h" x="558" y="152">OyIP <tspan class="code">net/</tspan></text><text class="code" x="902" y="152" text-anchor="end">protocol/ · oyip</text><text class="s" x="558" y="174">routes, requests, limits: verifies, no I/O</text>
+<line class="ln" x1="730" y1="188" x2="730" y2="207" marker-end="url(#d)"/>
+<rect class="db" x="542" y="210" width="376" height="52" rx="10"/><text class="h" x="558" y="233">Murmur</text><text class="code" x="902" y="233" text-anchor="end">synced · stray · local</text><text class="s" x="558" y="252">SQLite meshed across the hubs <tspan class="star">★</tspan> rusqlite</text>
+
+<line class="arr" x1="730" y1="262" x2="730" y2="300" marker-end="url(#a)"/><text class="lab" x="740" y="288">mTLS</text>
+<rect class="nn" x="582" y="304" width="88" height="40" rx="8"/><text class="nt" x="626" y="329" text-anchor="middle">hub</text>
+<rect class="nn" x="686" y="304" width="88" height="40" rx="8"/><text class="nt" x="730" y="329" text-anchor="middle">hub</text>
+<rect class="nn" x="790" y="304" width="88" height="40" rx="8"/><text class="nt" x="834" y="329" text-anchor="middle">…</text>
+<line class="ln" x1="670" y1="324" x2="686" y2="324"/><line class="ln" x1="774" y1="324" x2="790" y2="324"/>
+<text class="s" x="28" y="306">One network serves several apps: each its own accounts,</text>
+<text class="s" x="28" y="326">told apart by configuration, never by code.</text>
+<text class="s" x="28" y="352"><tspan class="star">★</tspan> = existing, maintained library</text>
+</svg>
