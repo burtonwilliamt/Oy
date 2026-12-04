@@ -1351,10 +1351,11 @@ body.dash { --gap: 16px; --inset: 16px; --caption: 13px; max-width: 2400px; padd
 .mesh-series .mesh-share { font-variant-numeric: tabular-nums; }
 .mesh-graphs .mesh-series .spark { grid-column: 3; height: 16px; width: 100%; max-width: none; }
 .mesh-series small { display: block; }
-#mesh-users .mesh-series { grid-template-columns: 118px 52px minmax(0, 1fr); }
+#mesh-users .mesh-series { grid-template-columns: 136px 52px minmax(0, 1fr); }
 #mesh-users .mesh-node-head { margin: 8px 0 1px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; }
 #mesh-users .mesh-node-head small { color: var(--muted); font-weight: 400; font-variant-numeric: tabular-nums; }
 #mesh-users .mesh-node-head small.warn { color: var(--warn); }
+#mesh-users .mesh-node-head small.mesh-zone-id { font-size: 10px; margin-left: -5px; letter-spacing: .04em; }
 #mesh-users .mesh-node-head .dot { align-self: center; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
 #mesh-users .mesh-node-head .dot.ok { background: var(--ok); } #mesh-users .mesh-node-head .dot.bad { background: var(--bad); }
 .mesh-trace circle { fill: #5dade2; }
@@ -1365,10 +1366,11 @@ body.dash { --gap: 16px; --inset: 16px; --caption: 13px; max-width: 2400px; padd
 .spark .gap-mark { fill: var(--warn); }
 #mesh-n { margin-left: auto; font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; }
 #t-mesh .ok { color: var(--ok); } #t-mesh .bad { color: var(--bad); }
-#mesh-svg { display: block; width: 100%; height: 170px; }
+#mesh-svg { display: block; width: 100%; height: 200px; }
 .mesh-line { stroke: #35313d; stroke-width: 2.5; } .mesh-line.ok { stroke: var(--ok); } .mesh-line.bad { stroke: var(--bad); stroke-dasharray: 4 4; }
 .mesh-node { fill: var(--bg); stroke: #35313d; stroke-width: 3; } .mesh-node.ok { stroke: var(--ok); } .mesh-node.bad { stroke: var(--bad); }
 .mesh-label { fill: var(--text); font: 700 11px var(--font); text-anchor: middle; }
+.mesh-zone { fill: var(--muted); font: 500 8px var(--font); text-anchor: middle; letter-spacing: .04em; }
 .mesh-rtt { fill: var(--muted); font: 600 12px var(--font); text-anchor: middle; font-variant-numeric: tabular-nums; paint-order: stroke; stroke: var(--card); stroke-width: 4; }
 .mesh-hit { stroke: transparent; stroke-width: 18; }
 #mesh-loss .spark rect { stroke: none; }

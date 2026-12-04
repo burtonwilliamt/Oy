@@ -138,7 +138,7 @@ def node(id, zone, role, hour, counts, mesh=None, at=None):
 class ViewTests(unittest.TestCase):
     def view(self, nodes, now):
         source = (HERE / "app.js").read_text()
-        fn = source[source.index("// <mesh-history-view>"):source.index("// </node-stats-view>")]
+        fn = source[source.index("// <mesh-view>"):source.index("// </node-stats-view>")]
         script = fn + "\nconst c = JSON.parse(process.argv[1]);\nconsole.log(JSON.stringify(nodeStatsView(c.nodes, c.now)));\n"
         out = subprocess.run(["node", "-e", script, json.dumps({"nodes": nodes, "now": now})], capture_output=True, text=True, check=True)
         return json.loads(out.stdout)
@@ -160,9 +160,9 @@ class ViewTests(unittest.TestCase):
         eu = next(r for r in v["regions"] if r["region"] == "eu")
         self.assertEqual((eu["reports"], eu["share"]), (10, 90))
         fsn, nrt, ord_ = v["nodes"]
-        self.assertEqual((fsn["label"], fsn["requests"], fsn["e5xx"], fsn["mesh"]), ("FSN1", 240, 1, None))
+        self.assertEqual((fsn["label"], fsn["requests"], fsn["e5xx"], fsn["mesh"]), ("Falkenstein", 240, 1, None))
         self.assertEqual([r["region"] for r in fsn["regions"]], ["eu", "as"])
-        self.assertEqual((nrt["label"], nrt["requests"], nrt["mesh"]["to"], nrt["mesh"]["last"]), ("NRT", 23, "FSN1", 248))
+        self.assertEqual((nrt["label"], nrt["requests"], nrt["mesh"]["to"], nrt["mesh"]["last"]), ("Tokyo", 23, "Falkenstein", 248))
         self.assertEqual((nrt["mesh"]["slots"], nrt["mesh"]["fails"]), ([250, None, 248], 2))
         self.assertEqual((nrt["edge"]["last"], nrt["edge"]["slots"], nrt["edge"]["fails"]), (18, [20, None, 18], 1))
         self.assertTrue(nrt["stale"] is False)

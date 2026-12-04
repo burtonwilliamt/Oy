@@ -43,8 +43,19 @@ const reportGroups = ({ reports, users = [], isDone = () => false }) => {
 // heartbeat to the other servers, with each peer's own view of its peers, rewritten every second) as three nodes and
 // the lines between them: each line the round trip of both directions, green when both answer, red when one does
 // not, grey when nothing is known. A status older than 10 s: yo-mesh here is down, all red.
-const MESH_SHORT = { "yo-falkenstein": "FSN", "yo-ohio": "OHIO", "yo-tokyo": "TYO" };
-const meshShort = (n) => MESH_SHORT[n] || n.replace(/^yo-/, "").slice(0, 4).toUpperCase();
+// A node is labelled by its city (its zone small under it); an unknown zone by the zone itself, upper-cased.
+const ZONE_CITY = { fsn1: "Falkenstein", nbg1: "Nuremberg", hel1: "Helsinki", ash: "Ashburn", hil: "Hillsboro",
+  sin: "Singapore", nrt: "Tokyo", ord: "Chicago", fra: "Frankfurt", ams: "Amsterdam", lax: "Los Angeles",
+  ewr: "New Jersey", sjc: "Silicon Valley", syd: "Sydney", lhr: "London", cdg: "Paris", icn: "Seoul", bom: "Mumbai" };
+// "fsn1" or "fsn1/hub-2" (a zone with two members): the city, and the zone as given.
+const zoneCity = (zone) => {
+  const z = String(zone || "?"), [head, ...rest] = z.split("/"), city = ZONE_CITY[head.toLowerCase()];
+  return city ? city + (rest.length ? " " + rest.join("/") : "") : z.toUpperCase();
+};
+// The legacy yo-mesh's names (its history and sites), by city too.
+const MESH_SHORT = { "yo-falkenstein": "Falkenstein", "yo-ohio": "Ohio", "yo-tokyo": "Tokyo" };
+const meshShort = (n) => MESH_SHORT[n] || zoneCity(n.replace(/^yo-/, ""));
+const meshZone = (n) => (MESH_SHORT[n] ? "" : n.replace(/^yo-/, "").toLowerCase());
 const meshView = (m, now) => {
   if (!m) return null;
   const fresh = now - (m.at_ms || 0) < 10000;
@@ -60,7 +71,7 @@ const meshView = (m, now) => {
     edges.push({ a, b, ab, ba, rtt: rtts.length ? Math.round(rtts.reduce((x, y) => x + y) / rtts.length) : null,
       state: states.includes("bad") ? "bad" : states.every((x) => x === "ok") ? "ok" : states.includes("ok") ? "ok" : "unknown" });
   }));
-  const nodes = names.map((n) => ({ name: n, label: meshShort(n), state: !fresh ? "bad" : n === m.node || names.some((o) => seen[o]?.[n]?.online) ? "ok" : "bad" }));
+  const nodes = names.map((n) => ({ name: n, label: meshShort(n), zone: meshZone(n), state: !fresh ? "bad" : n === m.node || names.some((o) => seen[o]?.[n]?.online) ? "ok" : "bad" }));
   const ago = (ms) => (ms ? `${Math.max(0, Math.round((now - ms) / 1000))} s ago` : "never");
   const rows = [], dirs = [], written = ago(m.at_ms), version = m.version || "–";
   for (const e of edges) for (const [from, to, d] of [[e.a, e.b, e.ab], [e.b, e.a, e.ba]]) {
@@ -119,7 +130,7 @@ const meshHistoryView = history => {
 };
 // Per site: the hub's own counts (hub_stat_minute, 144 ten-minute slots over 24 h, oldest first) summed into 24 hourly
 // bars as on the other cards; only sites with data.
-const HUB_SITES = [["falkenstein", "FSN"], ["ohio", "OHIO"], ["tokyo", "TYO"]];
+const HUB_SITES = [["falkenstein", "Falkenstein"], ["ohio", "Ohio"], ["tokyo", "Tokyo"]];
 const hubSitesView = (hubs, now) => {
   const start = Math.floor(now / 60000) - 1439;
   return HUB_SITES.map(([name, label]) => {
@@ -136,7 +147,7 @@ const hubSitesView = (hubs, now) => {
 // (ops/admin/test_nodes.py runs it in node): the app-reported round trips per continent over all nodes and per node,
 // each as 24 hourly shares under 100 ms (the running hour last), with the node's requests, 5xx, app errors and lag,
 // and its probes: through Cloudflare to the public name, and over the mesh to the leader (ten-minute slots).
-const nodeLabel = (n) => String(n.zone || n.id || n.name || "?").toUpperCase();
+const nodeLabel = (n) => (n.zone ? zoneCity(n.zone) : String(n.id || n.name || "?").toUpperCase());
 const nodeStatsView = (nodes, now) => {
   const list = (nodes || []).filter(Boolean);
   if (!list.length) return null;
@@ -156,7 +167,7 @@ const nodeStatsView = (nodes, now) => {
     const p = n.probe || {}, toLeader = leader && leader !== n ? p.mesh?.[leader.id] : null;
     const slots = (s) => (s || []).map((x) => x?.[0] ?? null);
     const fails = (s) => sum((s || []).map((x) => x?.[1] || 0));
-    return { id: n.id || n.name, label: nodeLabel(n), role: n.role || null, unreachable: n.unreachable || null,
+    return { id: n.id || n.name, label: nodeLabel(n), zone: n.zone || null, role: n.role || null, unreachable: n.unreachable || null,
       stale: !n.unreachable && now - (n.at_ms || 0) > 180000, at: n.at_ms || null,
       requests: sum(hourly(n, "http")), e5xx: sum(hourly(n, "http-5xx")), e4xx: sum(hourly(n, "http-4xx")), appErrors: sum(hourly(n, "error")),
       lag: n.lag ?? null, heard: n.leader_heard_ms ?? null, errors: n.errors || {},
@@ -394,7 +405,7 @@ if (document.body.classList.contains("login")) {
     svcInfo.cli = { parts: [["YoGPT", y]] };
   }
   let meshNow = null, meshPending = false;
-  const MESH_AT = [[120, 23], [36, 118], [204, 118]];
+  const MESH_AT = [[150, 50], [56, 150], [244, 150]];
   const renderMesh = () => {
     meshPending = false;
     const face = $("mesh-svg"), count = $("mesh-n"), v = meshNow;
@@ -412,12 +423,20 @@ if (document.body.classList.contains("login")) {
       edge.append(t);
       face.append(hint(edge, e.tip));
     }
+    // Each node a circle around its city (the zone small under it), as wide as the name needs.
     for (const n of v.nodes) {
-      const [x, y] = at[n.name];
-      face.append(svg("circle", { cx: x, cy: y, r: 18, class: `mesh-node ${n.state}` }));
-      const t = svg("text", { x, y: y + 4, class: "mesh-label" });
+      const [x, y] = at[n.name], circle = svg("circle", { cx: x, cy: y, r: 20, class: `mesh-node ${n.state}` });
+      const t = svg("text", { x, y: n.zone ? y + 1 : y + 4, class: "mesh-label" });
       t.textContent = n.label;
-      face.append(t);
+      face.append(circle, t);
+      let width = 0;
+      try { width = t.getComputedTextLength(); } catch { width = 0; }
+      if (n.zone) {
+        const z = svg("text", { x, y: y + 12, class: "mesh-zone" });
+        z.textContent = n.zone;
+        face.append(z);
+      }
+      circle.setAttribute("r", Math.max(20, (width || n.label.length * 6.6) / 2 + 7).toFixed(1));
     }
   };
   const drawMesh = (m) => {
@@ -2961,10 +2980,12 @@ if (document.body.classList.contains("login")) {
     for (const n of v.nodes) {
       const head = el("h3", "mesh-node-head");
       const bad = n.unreachable || n.stale || n.e5xx > n.requests / 1000 || (n.lag ?? 0) > 100;
-      head.append(el("span", `dot ${n.unreachable || n.stale ? "bad" : "ok"}`), ` ${n.label}${n.role ? " · " + n.role : ""}`);
+      head.append(el("span", `dot ${n.unreachable || n.stale ? "bad" : "ok"}`), ` ${n.label}`);
+      if (n.zone) head.append(el("small", "mesh-zone-id", n.zone));
+      if (n.role) head.append(` · ${n.role}`);
       const facts = n.unreachable ? `not reachable: ${n.unreachable}` : `${num(n.requests)} requests · ${num(n.e5xx)} 5xx · ${num(n.appErrors)} app errors · lag ${n.lag ?? "–"}`;
       head.append(el("small", bad ? "warn" : "", facts));
-      out.push(hint(head, { head: `${n.label} (${n.id}) · 24 h`, rows: [{ label: "Role", value: n.role || "–" },
+      out.push(hint(head, { head: `${n.label} (${[n.zone, n.id].filter(Boolean).join(", ")}) · 24 h`, rows: [{ label: "Role", value: n.role || "–" },
         { label: "Requests", value: num(n.requests) }, { label: "4xx", value: num(n.e4xx) }, { label: "5xx", value: num(n.e5xx), cls: n.e5xx ? "bad" : "" },
         { label: "App error reports", value: num(n.appErrors) }, { label: "Lag", value: n.lag ?? "–" },
         { label: "Leader heard", value: n.heard == null ? "–" : `${num(n.heard)} ms ago` },

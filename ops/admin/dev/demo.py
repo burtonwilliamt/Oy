@@ -515,7 +515,7 @@ class FakeServer:
         import admin
         now = int(time.time() * 1000)
         end = now // 60000
-        nodes = ("yo-falkenstein", "yo-ohio", "yo-tokyo")
+        nodes = ("fsn1", "nrt", "ord")  # as oy_status.py names an Oy mesh's members: by zone
         if getattr(self, "mesh_end", None) != end:
             links = {}
             for i, source in enumerate(nodes):
@@ -523,7 +523,7 @@ class FakeServer:
                     if i == j:
                         continue
                     rtt, ok, fail = [], [], []
-                    base = {(0, 1): 106, (0, 2): 252, (1, 2): 155}[tuple(sorted((i, j)))]
+                    base = {(0, 1): 252, (0, 2): 108, (1, 2): 139}[tuple(sorted((i, j)))]
                     for m in range(end - 1439, end + 1):
                         age = end - m
                         gap = age >= 180 or 64 <= age < 68
