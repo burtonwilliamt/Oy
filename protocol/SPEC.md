@@ -5,7 +5,7 @@ Status: draft. Code beside this file: `net/` holds what client and hub exchange 
 | | |
 |---|---|
 | **[1. Overview](#1-overview)** | [1.1 Goals](#11-goals) · [1.2 Threat model](#12-threat-model) · [1.3 Definitions](#13-definitions) |
-| **[2. Identity](#2-identity)** | [2.1 Account and devices](#21-account-and-devices) · [2.2 Username](#22-username) · [2.3 Verification](#23-verification) · [2.4 Recovery](#24-recovery) |
+| **[2. Identity](#2-identity)** | [2.1 Account and devices](#21-account-and-devices) · [2.2 Username](#22-username) · [2.3 Verification](#23-verification) · [2.4 Recovery](#24-recovery) · [2.5 Linking](#25-linking-a-device) · [2.6 Vault and doors](#26-vault-and-doors) |
 | **[3. Session](#3-session)** | [3.1 Sessions](#31-sessions) · [3.2 Messages](#32-messages) · [3.3 Contacts](#33-contacts) · [3.4 Groups](#34-groups) · [3.5 Services](#35-services) |
 | **[4. Net](#4-net)** | [4.1 Transport](#41-transport) · [4.2 Accounts](#42-accounts) · [4.3 Storage](#43-storage) · [4.4 Apps](#44-apps) |
 | **[5. Considerations](#5-considerations)** | [5.1 Known limits](#51-known-limits) · [5.2 Planned](#52-planned) · [5.3 References](#53-references) |
@@ -143,6 +143,53 @@ A signed-in device adds a new one by camera; no secret is ever shown, and nothin
 4. The hub sees only link id, time and ciphertext. It keeps links in memory only (≤ 10 000 open, else `503`). It MUST delete the bundle on fetch or expiry, MUST NOT log link ids and limits `/v1/link` per IP.
 
 Without an old device, recovery (§2.4) remains. A device without a camera path (CLI) shows the `yo-link:` text to paste.
+
+### 2.6 Vault and doors
+Status: behind the app's `vault` setting (`[apps.NAME] vault`, default off). A hub serves the routes below, and changes registration for an account with a vault, only for an app with it on; elsewhere they are `404` and nothing of this section applies. Apps migrate only once `/.well-known/yo-hub` names `"vault": true`.
+
+The account has one root that never changes, its **identity**: an ML-DSA-87 key pair (FIPS 204), bound to the libsignal `🔐 account key`, which stays as libsignal designs it. A random **🔑 vault key** seals the identity's private keys and the account's own data at the hub. **Doors** open the vault: the `🔑 recovery key`, an optional `🔐 passkey`, the synced keychain; each door's secret derives an ML-KEM-1024 key pair (FIPS 203), whose public half is a **mailbox** at the hub holding the vault key sealed to it. Each signed-in device has a mailbox too. The identity signs the **roster**: which devices and doors the account has, with a serial.
+
+| Key | What | Kept |
+|---|---|---|
+| 🔐 identity | ML-DSA-87, seed ξ (32 random bytes) | inside the vault; the public key in the binding |
+| 🔑 vault key | 32 random bytes; new on suspicion, on every recovery key change, on every device taken out, and when a device comes in through a door | devices (state), sealed to every mailbox |
+| 🔑 storage key | HKDF(vault key, "yo storage v2"), §4.3 | derived |
+| 🔐 door mailbox | ML-KEM-1024 from HKDF(door secret, "yo door v1 mailbox KIND"), 64-byte seed (d ‖ z) | derived when needed |
+| 🔑 door token | HKDF(door secret, "yo door v1 token KIND"); the hub keeps SHA-256 of it (the verifier) | derived |
+| 🪪 door id | HKDF(door secret, "yo door v1 id KIND"), 16 bytes | derived; the hub's |
+| 🔐 device mailbox | ML-KEM-1024, 64 random bytes | device state |
+| 🔑 hub password | 32 random bytes per device; the hub keeps its SHA-256 | device state |
+
+KIND is `recovery key` (secret: libsignal `BackupKey` of the `AccountEntropyPool`), `passkey` (the WebAuthn PRF output, salt as §2.4) or `keychain` (32 random bytes of its own in the synced keychain item, never the identity). Mailbox kinds: 0 device (id: its device key), 1 recovery key, 2 passkey, 3 keychain (id: the door id).
+```
+sealed_key = ML-KEM-1024 ciphertext[1568] || nonce[12] || ChaCha20-Poly1305(k, vault key) [48]
+             k   = HKDF(shared secret, "yo mailbox v1" || SHA-256(mailbox public key))
+             aad = "yo mailbox v1" || user id || mailbox id
+Vault    { uint64 serial; opaque data<V>; }      // data: pad(JSON) under the vault key, aad "yo vault v1" || user id || serial
+JSON     = { "format": 1, "account_secret", "identity_seed", "username", "recovery_key", "doors": [{ kind, id, created_ms, confirmed }] }
+           // other fields are kept as unknown fields (§4.1): new per-account data is a new field, never a new key
+Binding  { uint8 format = 1; UserId user_id; opaque account_key[32]; opaque identity_key<V>; uint64 created_ms; }
+BoundIdentity { opaque binding<V>; opaque by_account_key<V>; opaque by_identity<V>; }   // both over "yo identity v1" || binding
+Roster   { uint8 format = 1; UserId user_id; uint64 serial;
+           RosterDevice { opaque device_key[32]; opaque mailbox[32]; } devices<V>;          // mailbox: SHA-256 of its key, zeros: none yet
+           RosterDoor { uint8 kind; opaque id[16]; opaque mailbox[32]; } doors<V>; }
+SignedRoster { opaque roster<V>; opaque signature<V>; }                                     // ML-DSA-87 over "yo roster v1" || roster
+Mailbox  { uint8 kind; opaque id<V>; opaque public_key<V>; opaque sealed_key<V>; opaque verifier<V>; }   // verifier: doors only
+VaultWrite { uint64 replaces; Vault vault; SignedRoster roster; optional<BoundIdentity> identity; Mailbox mailboxes<V>; optional<uint8> remove; }
+VaultState { UserId user_id; Vault vault; SignedRoster roster; BoundIdentity identity; Mailbox mailboxes<V>; PendingMailbox pending<V>; }
+PendingMailbox { opaque device_key[32]; opaque public_key<V>; }
+DoorOpen { opaque username<V>; VaultState state; }
+```
+- ML-DSA-87 is pure (empty context) and hedged; ML-KEM-1024 encapsulation keys MUST pass FIPS 203's modulus check. Nothing here is hybrid: Oy owns both ends.
+- **Writes.** A write replaces the vault and its whole mailbox set when the stored serial is `replaces` (0: none), else `409` with the current `VaultState`; two devices migrating at once make one vault. The hub MUST check: the first write's `BoundIdentity` (both signatures, this user, this account's `🔐 account key`), kept for good and never replaced; every roster's signature by it, its user, `serial = replaces + 1 = vault.serial`; that the roster lists the account's devices as they are (without `remove`), else `409 devices`; that the mailboxes are exactly the roster's doors and the devices with a mailbox; door ids unique within the app (`409`). `remove` takes that device out in the same write and the hub removes it (§4.2); `DELETE /devices/{n}` is `409 vault` for an account with a vault.
+- **Devices check** every `VaultState` before using it: the binding against the pinned `🔐 account key`, the roster's signature, its serial equal to the vault's and not below the highest they saw (an older hub copy cannot bring back a removed device or door), and the mailboxes against the roster.
+- **Registration.** For an account with a vault the hub takes a device (§4.2) only with `Yo-Door: ID.TOKEN` of one of its doors or `Yo-Admit: TOKEN` (an admit token a signed-in device opened, one use, 10 minutes); the account key alone is `403`. `Yo-Password` sets the new device's hub password. A device in through a door then writes the vault under a new vault key with itself in the roster.
+- **Hub password.** Inside OHTTP a device MAY send `Yo-Device` and `Yo-Password` instead of `Yo-Time` and `Yo-Signature` (§4.1); the hub compares SHA-256 in constant time. Never outside OHTTP (`401`). The device auth key stays until the cutoff (§5.2).
+- **Siblings and linking.** A device without the vault key offers its mailbox key (`PUT /vault/mailbox`). A device holding the vault seals the key to it only if the signed roster lists that device without a mailbox (a sibling from before the vault), or the device is not listed and this device opened an admit token within 10 minutes (linking, §2.5).
+- **Door fetch.** `GET /door/{id}` with `Yo-Door-Token`: anonymous, a failure `404` whatever failed, and it spends the address's expensive limit (§4.1).
+- **Backup status.** The vault notes its doors. A recovery key counts as safe once confirmed (typed back or its code saved), a passkey once made; the keychain door only "probably" (a cloud account signed in), confirmed once it opened the vault on another device.
+
+**Migration** (one time, at app start, only where the hub names `vault`): the device makes the identity, the vault key, the keychain door's secret and, if it holds it, the recovery key's door; writes the vault with the binding; checks at the hub that it is there and opens through the keychain door; sets its hub password; only then the app replaces the synced keychain item's identity with the keychain door's secret. A failure changes nothing and the next start tries again. The storage (§4.3) is sealed under the storage key from the next write; readers take the account-key one until then. The account key, as before, stays the libsignal identity.
 
 ## 3. Session
 ### 3.1 Sessions
@@ -448,6 +495,12 @@ Pinned clients MUST send `Yo-Nonce` and reject unverified answers (`Protocol`). 
 | `GET /storage` | signed | – | `Storage { version, data }`; `404` before the first write | §4.3 |
 | `PUT /storage` | signed | `Storage` | `204`; `409` + current `Storage` | §4.3 |
 | `GET /username/{name}` | – | – | `204` free, `409` taken, reserved or refused by a name rule, `400` no username | §2.2 |
+| `GET /vault` | signed | – | `VaultState`; `204` none yet; `404` off | §2.6 |
+| `PUT /vault` | signed (≤ 256 KiB) | `VaultWrite` | `204`; `409` + `VaultState`, `409 devices`, `400` | §2.6 |
+| `PUT /vault/mailbox` | signed | ML-KEM-1024 public key | `204` | §2.6 |
+| `POST /vault/admit` | signed | SHA-256 of an admit token | `204`; `409` no vault | §2.6 |
+| `PUT /vault/password` | signed | 32 bytes | `204` | §2.6 |
+| `GET /door/{id}` | `Yo-Door-Token` | – | `DoorOpen`, else `404` | §2.6 |
 | `GET /.well-known/yo-hub-key` | – | – | hub public key, 32 bytes | §4.1 |
 | `GET /.well-known/yo-trust-root` | – | – | `🔐 trust root` public key, 32 bytes | §4.1 |
 | `GET /.well-known/yo-zk-params` | – | – | hub `ServerPublicParams` | §3.4 |
@@ -578,6 +631,7 @@ sequenceDiagram
 ```
 ```
 key  = HKDF(private part of the 🔐 account key, "yo storage v1")
+       // an account with a vault (§2.6): HKDF(🔑 vault key, "yo storage v2"); readers take the v1 key until rewritten
 data = nonce[12] || ChaCha20-Poly1305(key, nonce, pad(JSON), aad = "yo storage v1" || user id)
        // pad to 1, 4, 16 or 60 KiB minus 28 bytes so encrypted data fills the bucket
 JSON = { "version": n,
@@ -610,7 +664,8 @@ One network of hubs serves several apps. Each app has accounts of its own; apps 
 - Strangers cannot lock out contacts. No rate limit applies solely by recipient across both delivery classes (§4.1). Forged decryption errors can only repeat content (§3.2).
 ### 5.2 Planned
 - Accounts and groups: additional devices (phase 2), username changes or releases, group admins and invite links.
-- Backup v4: bind version, door and user id as AAD, and commit to `K`.
+- Backup v4: bind version, door and user id as AAD, and commit to `K`. With the vault (§2.6) its doors replace backup v3's.
+- Vault cutoff (§2.6): once the apps with it on are past their minimum builds, device auth keys, signed requests and backup v3 go; the hub password and the doors remain.
 - Oblivious HTTP (§4.1) for every client; the direct endpoints end at 80 % adoption (#8).
 - Privacy: cover traffic, key transparency and private contact discovery.
 - Abuse: attestation at registration if accounts are made in bulk.
