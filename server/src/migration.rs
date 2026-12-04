@@ -77,8 +77,7 @@ pub fn migrate(source: &Path, node_config: &Path, blob_dir: &Path) -> Result<()>
         store.wait(store.store_envelope(
             row.get(0)?,
             &row.get(1)?,
-            home,
-            home,
+            (home, home, home),
             row.get(3)?,
             &row.get::<_, Vec<u8>>(2)?,
         ))?;

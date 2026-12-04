@@ -248,6 +248,8 @@ pub struct Hub {
     links: link::Links,
     /// Long polls waiting for mail, by device.
     waiting: Mutex<HashMap<DeviceId, Arc<Notify>>>,
+    /// What each device's last `split=1` fetch handed out, and when: its `split=2` leaves those out (`mail::Handed`).
+    handed: Mutex<HashMap<DeviceId, (std::time::Instant, std::collections::HashSet<u64>)>>,
     /// Inbox requests under way, by device (`INBOX_AT_ONCE`).
     fetching: Arc<Places>,
     challenges: Mutex<attest::Challenges>,
@@ -368,6 +370,7 @@ impl Hub {
             halted: std::sync::OnceLock::new(),
             pushes: Mutex::default(),
             waiting: Mutex::default(),
+            handed: Mutex::default(),
             links: link::Links::default(),
             fetching: Arc::default(),
             challenges: Mutex::default(),

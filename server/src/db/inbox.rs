@@ -16,6 +16,10 @@ impl Store {
             .ok_or_else(|| sql_err("expected unique node id hub-0 through hub-1023"))
     }
 }
+/// How often a node notes at most that a device fetches there (`Store::note_inbox`).
+const INBOX_NOTE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a fetch waits for the other members' part (`Store::fetch_elsewhere`; spec 4.2: 5 s).
+const ELSEWHERE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const EPOCH_50US: u64 = 1_767_225_600 * 20_000;
 const SEQ_BITS: u32 = 4;
 const NODE_BITS: u32 = 10;
@@ -45,44 +49,122 @@ impl Store {
         ro.query_row("SELECT home_node FROM account_device WHERE id=?", [device], |r| r.get(0))
     }
 
+    /// Where a device fetches, which gets a copy of its envelopes (besides the hub that takes each and its home):
+    /// the node it last fetched at (`note_inbox`), its home until it fetched at a node of release-4 or later
+    /// (`account_device.inbox_node`, none before).
+    pub(crate) fn inbox_node(&self, device: &DeviceId, ro: &Connection) -> rusqlite::Result<String> {
+        ro.query_row("SELECT coalesce(inbox_node, home_node) FROM account_device WHERE id=?", [device], |r| r.get(0))
+    }
+
+    /// The device fetches here: its envelopes from now on get a copy here too (`inbox_node`), so the next fetch here
+    /// finds them without asking the others. A synced write, only when it changes, at most once a minute per device
+    /// from this node (a device that alternates between nodes), and never waited for: the fetch does not need it.
+    pub(crate) fn note_inbox(&self, device: DeviceId, ro: &Connection) {
+        if self.inbox_node(&device, ro).is_ok_and(|node| node == self.node_id()) {
+            return;
+        }
+        {
+            let now = std::time::Instant::now();
+            let mut noted = self.inbox_noted.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if noted.get(&device).is_some_and(|at| now.duration_since(*at) < INBOX_NOTE_EVERY) {
+                return;
+            }
+            if noted.len() >= 4096 {
+                noted.retain(|_, at| now.duration_since(*at) < INBOX_NOTE_EVERY);
+            }
+            noted.insert(device, now);
+        }
+        let (node, here) = (self.handle.clone(), self.node_id().to_owned());
+        self.spawn(async move {
+            let sql =
+                "UPDATE account_device SET inbox_node=?2 WHERE id=?1 AND coalesce(inbox_node, home_node) IS NOT ?2";
+            let args = [murmur::Value::Blob(device.to_vec()), murmur::Value::Text(here)];
+            if let Err(error) = node.execute_synced(sql, &args).await {
+                eprintln!("oy: noting where a device fetches: {error}");
+            }
+        });
+    }
+
+    /// The device's envelopes this node holds, oldest first: no other node asked.
+    pub(crate) fn fetch_here(
+        &self,
+        device: &DeviceId,
+        most: usize,
+        ro: &Connection,
+    ) -> rusqlite::Result<Vec<(u64, Vec<u8>, u64)>> {
+        let mut stmt = ro.prepare_cached(
+            "SELECT id, envelope, received_at FROM stray.message WHERE device=? ORDER BY CAST(id AS INTEGER) LIMIT ?",
+        )?;
+        let rows = stmt
+            .query_map(rusqlite::params![hex(device), most as i64], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)? as u64))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|(id, envelope, at)| Ok((id.parse().map_err(sql_err)?, oyip::unb64(&envelope).map_err(sql_err)?, at)))
+            .collect()
+    }
+
+    /// The device's envelopes the others hold and `here` does not have, oldest first: asked at its home, which holds
+    /// every envelope of the device (`store_envelope`), so one round trip, and Murmur checks a single holder's page
+    /// against no others; every reachable member only when the home does not answer (as before release-4). Answered
+    /// within `ELSEWHERE_WAIT`, else without them: what was left out comes with a later fetch.
+    pub(crate) async fn fetch_elsewhere(
+        &self,
+        device: &DeviceId,
+        most: usize,
+        here: &std::collections::HashSet<u64>,
+        home: &str,
+    ) -> rusqlite::Result<Vec<(u64, Vec<u8>, u64)>> {
+        let params = [hex(device).into()];
+        let query = async |hints: &[&str]| {
+            self.handle
+                .query_stray("message", "device=?", &params, "CAST(id AS INTEGER)", most + here.len(), hints)
+                .await
+                .map_err(sql_err)
+        };
+        let asked = async {
+            let page = query(&[home]).await?;
+            if page.complete {
+                Ok(page.rows)
+            } else {
+                query(&[]).await.map(|page| page.rows)
+            }
+        };
+        let rows = match tokio::time::timeout(ELSEWHERE_WAIT, asked).await {
+            Ok(rows) => rows?,
+            Err(_) => return Ok(Vec::new()),
+        };
+        let mut found = Vec::new();
+        for row in rows {
+            let id: u64 = row.id.parse().map_err(sql_err)?;
+            if here.contains(&id) {
+                continue;
+            }
+            let meta: Message = serde_json::from_str(&row.value).map_err(sql_err)?;
+            found.push((id, oyip::unb64(&meta.envelope).map_err(sql_err)?, meta.received_at));
+        }
+        found.truncate(most);
+        Ok(found)
+    }
+
+    /// Stores an envelope: its first copy at `from` (the hub that takes it: Murmur confirms once it has it), then at
+    /// `inbox` (where the device fetches, `inbox_node`) and at `to`, the device's home, which holds every envelope
+    /// of the device as before release-4 (a hub of release-3 reads them there; Murmur gives every named live node a
+    /// copy). `to` is the row's `to_node`.
     pub(crate) async fn store_envelope(
         &self,
         id: u64,
         device: &DeviceId,
-        from: &str,
-        to: &str,
+        (from, inbox, to): (&str, &str, &str),
         received_at: u64,
         envelope: &[u8],
     ) -> rusqlite::Result<()> {
         let value = serde_json::json!({"from_node":from,"to_node":to,"device":hex(device),"received_at":received_at,"envelope":oyip::b64(envelope)});
         self.handle
-            .put_stray("message", Row { id: id.to_string(), value: value.to_string(), blob: None }, &[from, to])
+            .put_stray("message", Row { id: id.to_string(), value: value.to_string(), blob: None }, &[from, inbox, to])
             .await
             .map_err(sql_err)
-    }
-
-    pub(crate) async fn fetch_messages(
-        &self,
-        device: &DeviceId,
-        most: usize,
-        home: String,
-    ) -> rusqlite::Result<Vec<(u64, Vec<u8>, u64)>> {
-        let params = [home.clone().into(), hex(device).into()];
-        let fetch = async |hints: &[&str]| {
-            self.handle
-                .query_stray("message", "to_node=? AND device=?", &params, "CAST(id AS INTEGER)", most, hints)
-                .await
-                .map_err(sql_err)
-        };
-        let page = fetch(&[&home]).await?;
-        // The sender or a parity holder can still serve mail while the inbox home is down.
-        let rows = if page.complete { page.rows } else { fetch(&[]).await?.rows };
-        rows.into_iter()
-            .map(|row| {
-                let meta: Message = serde_json::from_str(&row.value).map_err(sql_err)?;
-                Ok((row.id.parse().map_err(sql_err)?, oyip::unb64(&meta.envelope).map_err(sql_err)?, meta.received_at))
-            })
-            .collect()
     }
 
     pub(crate) fn message_count(&self, d: &DeviceId, most: u32, ro: &Connection) -> rusqlite::Result<u32> {
@@ -218,7 +300,12 @@ impl super::Db {
         device: &DeviceId,
         ids: &[u64],
     ) -> rusqlite::Result<Vec<u64>> {
-        let home = store.home(device, &self.conn())?;
+        // Where its envelopes are: each at the hub that took it and where the device fetched then (its inbox node
+        // now, an earlier one, or its home before release-4): found by device and id wherever they are.
+        let (home, inbox) = {
+            let conn = self.conn();
+            (store.home(device, &conn)?, store.inbox_node(device, &conn)?)
+        };
         let device_hex = hex(device);
         let members = store.handle.members();
         let mut times = Vec::with_capacity(ids.len());
@@ -228,11 +315,11 @@ impl super::Db {
             let mut missing: std::collections::BTreeSet<u64> = page.iter().copied().collect();
             let filter = |ids: &[u64]| {
                 let markers = vec!["?"; ids.len()].join(",");
-                let mut args = vec![home.clone().into(), device_hex.clone().into()];
+                let mut args = vec![device_hex.clone().into()];
                 args.extend(ids.iter().map(|id| murmur::Value::Text(id.to_string())));
-                (format!("to_node=? AND device=? AND id IN ({markers})"), args)
+                (format!("device=? AND id IN ({markers})"), args)
             };
-            // The usual ACK is at home, or at a hub that holds the rows: read only the routing columns there.
+            // The usual ACK is where the device fetches, which holds the rows: read only the routing columns there.
             let mut rows: Vec<(String, AckRow)> = {
                 let (predicate, args) = filter(page);
                 let conn = self.conn();
@@ -277,16 +364,17 @@ impl super::Db {
                 if unsure && !missing.is_empty() {
                     // A query that left out a member cannot tell absent from out of reach. A point read can: it
                     // finds the row or its tombstone wherever one is held, and says so when it cannot.
-                    let home = home.as_str();
+                    let hints = [inbox.as_str(), home.as_str()];
+                    let hints = &hints;
                     let reads = missing.iter().map(|id| async move {
-                        (id, store.handle.get_stray_from("message", &id.to_string(), &[home]).await)
+                        (id, store.handle.get_stray_from("message", &id.to_string(), hints).await)
                     });
                     for (id, read) in futures_util::future::join_all(reads).await {
                         match read {
                             Ok(Some(row)) => {
                                 let meta: AckRow = serde_json::from_str(&row.value).map_err(sql_err)?;
                                 // Another device's envelope is not this device's to delete: done here.
-                                if meta.to_node == home && meta.device == device_hex {
+                                if meta.device == device_hex {
                                     rows.push((id.to_string(), meta));
                                 }
                             }
@@ -304,7 +392,9 @@ impl super::Db {
             }
             let holders: Vec<_> = members
                 .iter()
-                .filter(|m| rows.iter().any(|(_, meta)| m.name == meta.to_node || m.name == meta.from_node))
+                .filter(|m| {
+                    m.name == inbox || rows.iter().any(|(_, meta)| m.name == meta.to_node || m.name == meta.from_node)
+                })
                 .map(|m| m.id)
                 .collect();
             let ids: Vec<_> = rows.iter().map(|(id, _)| id.as_str()).collect();
@@ -417,7 +507,7 @@ mod tests {
         // An envelope a lagging hub took after the device went, or one on a holder its clear did not reach.
         for device in [gone, gone, kept] {
             let id = store.next_id(&store.read().unwrap()).unwrap();
-            store.wait(store.store_envelope(id, &device, "hub-0", "hub-0", now, b"yo")).unwrap();
+            store.wait(store.store_envelope(id, &device, ("hub-0", "hub-0", "hub-0"), now, b"yo")).unwrap();
         }
         let retire = crate::murmur::statement("INSERT INTO account_device_gone VALUES(?1,?2)", &[&&gone[..], &now]);
         store.wait(store.execute(retire.unwrap())).unwrap();
@@ -427,7 +517,7 @@ mod tests {
         // Past the cutoff, every page goes, not only the first.
         for _ in 0..3 {
             let id = store.next_id(&store.read().unwrap()).unwrap();
-            store.wait(store.store_envelope(id, &kept, "hub-0", "hub-0", now, b"yo")).unwrap();
+            store.wait(store.store_envelope(id, &kept, ("hub-0", "hub-0", "hub-0"), now, b"yo")).unwrap();
         }
         assert_eq!(store.wait(store.prune_local_messages(&[], now + 1)).unwrap(), 4);
         assert!(devices_left(&store).is_empty());

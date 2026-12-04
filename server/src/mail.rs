@@ -13,7 +13,7 @@ use oyip::net::api::{self, HEADER_DEVICES};
 use oyip::net::limits::{self, MAX_INBOX_FETCH};
 use oyip::net::request::HEADER_DEVICE;
 use oyip::{decode, encode, DeviceId, UserId};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, PoisonError, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -27,6 +27,9 @@ pub const INBOX_AT_ONCE: u32 = 4;
 /// a delivery waits for a read barrier as before, "later" without one.
 pub(crate) const READ_POINT_AGE: Duration = Duration::from_secs(2);
 pub(crate) const READ_POINT_EVERY: Duration = Duration::from_secs(1);
+
+/// How long a `split=1` fetch's part is remembered for the `split=2` that follows it at once.
+const HANDED_FOR: Duration = Duration::from_secs(60);
 
 /// The most deliveries a writer takes at once.
 const BATCH: usize = 512;
@@ -176,6 +179,26 @@ impl Hub {
     /// A place for one more inbox request of a device, if it has fewer than `INBOX_AT_ONCE` under way.
     pub(crate) fn fetching(&self, device: DeviceId) -> Option<Place> {
         limiter::take_place(&self.fetching, device, INBOX_AT_ONCE, None)
+    }
+
+    /// Notes what a `split=1` fetch handed out to `device` (`handed`).
+    fn hand(&self, device: DeviceId, ids: HashSet<u64>) {
+        let now = Instant::now();
+        let mut handed = self.handed.lock().unwrap_or_else(PoisonError::into_inner);
+        if handed.len() >= 4096 {
+            handed.retain(|_, (at, _)| now.duration_since(*at) < HANDED_FOR);
+        }
+        handed.insert(device, (now, ids));
+    }
+
+    /// What the device's `split=1` fetch handed out, if within `HANDED_FOR`: its `split=2` leaves those out. A
+    /// `split=2` at another node (the device's route changed in between) knows none, and hands out all.
+    fn handed(&self, device: &DeviceId) -> HashSet<u64> {
+        let mut handed = self.handed.lock().unwrap_or_else(PoisonError::into_inner);
+        match handed.remove(device) {
+            Some((at, ids)) if at.elapsed() < HANDED_FOR => ids,
+            _ => HashSet::new(),
+        }
     }
 
     /// A long poll's wait for mail to `device`; the entry goes with its last waiter, also when cut off.
@@ -347,26 +370,55 @@ fn inbox_items(rows: Vec<(u64, Vec<u8>, u64)>) -> Vec<api::InboxItem> {
 }
 
 /// `GET /v1/inbox?wait=s`: the device's envelopes, oldest first, waiting up to `wait` seconds for one.
+///
+/// Fetched at the node the device reaches (spec 4.2): what this node holds itself at once, then what its home adds.
+/// A device's envelopes get a copy where it last fetched (`Store::inbox_node`), so this node's part is all of them
+/// but for one taken elsewhere a moment ago or before the device fetched here; its home holds every one. At its home
+/// one answer. Elsewhere a short fetch with `split=1` is answered `206` with this node's part at once, `split=2` with
+/// what the home adds; without it, with both. A long poll answers with this node's part; with none, it asks the home
+/// once, then waits: an envelope for the device comes here and wakes it.
 pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, headers: HeaderMap) -> Res<Response> {
     let wait_s = query::<u64>(&uri, "wait").unwrap_or(0).min(limits::MAX_WAIT_S);
+    let split = query::<u8>(&uri, "split");
     let device = hub.blocking(move |hub| hub.authenticate(&method, &uri, &headers, &[])).await??;
     let fetching = hub.fetching(device.device_id).ok_or_else(|| refuse(StatusCode::TOO_MANY_REQUESTS))?;
     let id = device.device_id;
-    let read = async || {
-        if hub.db.murm.is_some() {
-            Ok(hub.db.fetch(&id, MAX_INBOX_FETCH).await?)
-        } else {
-            hub.blocking(move |hub| hub.db.fetch_local(&id, MAX_INBOX_FETCH)).await?.map_err(Refusal::from)
+    // At the device's home (or a standalone hub) this node's part is all: one answer, as before release-4.
+    let mesh = !hub.blocking(move |hub| hub.db.holds_all(&id)).await??;
+    let here = async || hub.blocking(move |hub| hub.db.fetch_here(&id, MAX_INBOX_FETCH)).await?.map_err(Refusal::from);
+    // The others' part, but for `known`; oldest first with `items`, at most a page.
+    let with_elsewhere = async |mut items: Vec<(u64, Vec<u8>, u64)>, known: HashSet<u64>| -> Res<_> {
+        if mesh {
+            items.extend(hub.db.fetch_elsewhere(&id, MAX_INBOX_FETCH, &known).await?);
+            items.sort_by_key(|(id, _, _)| *id);
+            items.truncate(MAX_INBOX_FETCH);
         }
+        Ok(items)
     };
-    let mut items = read().await?;
-    if items.is_empty() && wait_s > 0 {
+    let mut items = here().await?;
+    let mut status = StatusCode::OK;
+    if wait_s == 0 {
+        match split {
+            Some(1) if mesh => {
+                hub.hand(id, items.iter().map(|(id, _, _)| *id).collect());
+                status = StatusCode::PARTIAL_CONTENT;
+            }
+            // All but what `split=1` handed out (this node's part then: one that came here since is in this one).
+            _ => {
+                let handed = if split == Some(2) { hub.handed(&id) } else { HashSet::new() };
+                items.retain(|(id, _, _)| !handed.contains(id));
+                let mut known = handed;
+                known.extend(items.iter().map(|(id, _, _)| *id));
+                items = with_elsewhere(items, known).await?;
+            }
+        }
+    } else if items.is_empty() {
         let waiter = hub.waiter(id);
         let notified = waiter.notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        // Mail that came between the first fetch and `enable` is found here.
-        items = read().await?;
+        // Mail that came between the first fetch and `enable` is found here, and the others' part once.
+        items = with_elsewhere(here().await?, HashSet::new()).await?;
         if items.is_empty() {
             // A stopping hub answers at once: the client asks again and reaches the next process. So does one that
             // leaves the mesh or whose node stopped (`Hub::halt`): "later", its copy no longer follows the others.
@@ -385,11 +437,13 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
             if gone() {
                 return Err(refuse(StatusCode::SERVICE_UNAVAILABLE));
             }
-            items = read().await?;
+            items = here().await?;
         }
     }
     let prekeys_left = hub.blocking(move |hub| hub.db.prekeys_left(&id)).await??;
-    Ok(held(encode(&api::Inbox { prekeys_left, items: inbox_items(items) }), fetching))
+    let mut response = held(encode(&api::Inbox { prekeys_left, items: inbox_items(items) }), fetching);
+    *response.status_mut() = status;
+    Ok(response)
 }
 
 /// `POST /v1/inbox/ack`: the envelopes the device has stored.

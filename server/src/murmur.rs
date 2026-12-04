@@ -206,6 +206,8 @@ pub(crate) struct Store {
     barrier_failure: std::sync::Mutex<Option<(String, std::time::Instant)>>,
     /// When the newest read barrier that passed was asked for (`read_point_age`).
     read_point: std::sync::Mutex<Option<std::time::Instant>>,
+    /// When this node last noted that a device fetches here (`note_inbox`).
+    pub(crate) inbox_noted: std::sync::Mutex<std::collections::HashMap<oyip::DeviceId, std::time::Instant>>,
     pub(crate) node_tag: u64,
     runtime: Option<tokio::runtime::Runtime>,
 }
@@ -334,6 +336,7 @@ impl Store {
                 clock_limit: 0.into(),
                 barrier_failure: std::sync::Mutex::new(None),
                 read_point: std::sync::Mutex::new(None),
+                inbox_noted: Default::default(),
                 runtime: Some(rt),
             }),
             Err(error) => {

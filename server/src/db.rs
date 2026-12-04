@@ -687,6 +687,10 @@ pub(crate) const SLOT_KEPT_MS: u64 = 10 * 60 * 1000;
 /// mesh), and a hub from before keeps reading and writing the table as it did.
 const RESERVED_KIND: &str = "ALTER TABLE name_reserved ADD COLUMN kind TEXT NOT NULL DEFAULT 'exact'";
 
+/// Where a device fetches (`Store::inbox_node`): none until it fetched at a node of release-4 or later. Added as
+/// `name_reserved.kind`, once for the mesh by the first hub that knows it, through the leader.
+const INBOX_NODE: &str = "ALTER TABLE account_device ADD COLUMN inbox_node TEXT";
+
 /// Name rules written per transaction (`Db::add_name_rules`): an import of thousands is many small log entries.
 const RULES_PER_BATCH: usize = 200;
 
@@ -753,24 +757,29 @@ pub(crate) fn initialize(store: &crate::murmur::Store) -> rusqlite::Result<()> {
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            // `name_reserved.kind`, once for the mesh: another node may add it first (the leader then refuses this
-            // one), so what counts is that it is here before the hub serves.
-            let has_kind = |db: &rusqlite::Connection| {
-                db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('name_reserved', 'synchronized') WHERE name='kind')",
-                    [],
-                    |r| r.get::<_, bool>(0),
-                )
-                .map_err(std::io::Error::other)
-            };
-            if !has_kind(&db)? {
-                if let Err(error) = node.execute_synced(RESERVED_KIND, &[]).await {
-                    eprintln!("oy: adding name_reserved.kind: {error} (another node may have added it)");
+            // Columns added since the tables were made, once for the mesh: another node may add one first (the
+            // leader then refuses this one), so what counts is that it is here before the hub serves.
+            for (table, column, add) in
+                [("name_reserved", "kind", RESERVED_KIND), ("account_device", "inbox_node", INBOX_NODE)]
+            {
+                let has = |db: &rusqlite::Connection| {
+                    db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1, 'synchronized') WHERE name=?2)",
+                        [table, column],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .map_err(std::io::Error::other)
+                };
+                if has(&db)? {
+                    continue;
+                }
+                if let Err(error) = node.execute_synced(add, &[]).await {
+                    eprintln!("oy: adding {table}.{column}: {error} (another node may have added it)");
                 }
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-                while !has_kind(&db)? {
+                while !has(&db)? {
                     if tokio::time::Instant::now() >= deadline {
-                        return Err(std::io::Error::other("waiting for name_reserved.kind"));
+                        return Err(std::io::Error::other(format!("waiting for {table}.{column}")));
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
@@ -823,7 +832,7 @@ impl Db {
                 d.auth_key,d.push_platform,d.push_token,d.created_at,coalesce(a.last_seen_at,d.last_seen_at) AS last_seen_at,
                 coalesce(a.app,d.app) AS app,d.registration_id,d.number,d.prekey_max,
                 CASE WHEN a.app IS NULL THEN d.version ELSE a.version END AS version,
-                coalesce(a.ohttp_at,d.ohttp_at) AS ohttp_at FROM synchronized.account_device d LEFT JOIN local.device_activity a ON a.id=d.id")?;
+                coalesce(a.ohttp_at,d.ohttp_at) AS ohttp_at,d.inbox_node FROM synchronized.account_device d LEFT JOIN local.device_activity a ON a.id=d.id")?;
             return Ok(Db {
                 murm: Some(store),
                 conn: Mutex::new(conn),
@@ -2608,8 +2617,9 @@ impl Db {
                             return Ok(Delivered::Full);
                         }
                         // Its first copy here, the hub that takes it (Murmur confirms a stray row once its first
-                        // holder has it), its second at the recipient's home: not first at a signed sender's home,
-                        // a round trip to another hub in the send.
+                        // holder has it), then where the recipient's device fetches (`Store::inbox_node`) and at
+                        // its home (`Store::store_envelope`): not first at a signed sender's home, a round trip to
+                        // another hub in the send.
                         let from_node = murm.node_id().to_owned();
                         let mut pending = Vec::new();
                         for (number, device) in &mut devices {
@@ -2623,8 +2633,11 @@ impl Db {
                                 index,
                                 device.device_id,
                                 murm.next_id(&conn)?,
-                                from_node.clone(),
-                                murm.home(&device.device_id, &conn)?,
+                                (
+                                    from_node.clone(),
+                                    murm.inbox_node(&device.device_id, &conn)?,
+                                    murm.home(&device.device_id, &conn)?,
+                                ),
                                 envelope,
                             );
                             pending.push(row);
@@ -2638,8 +2651,8 @@ impl Db {
                     outcomes.push(prepare().unwrap_or_else(Delivered::Failed));
                 }
             }
-            let writes = to_put.into_iter().map(|(index, device, id, from, to, envelope)| async move {
-                (index, id, murm.store_envelope(id, &device, &from, &to, now, envelope).await)
+            let writes = to_put.into_iter().map(|(index, device, id, (from, inbox, to), envelope)| async move {
+                (index, id, murm.store_envelope(id, &device, (&from, &inbox, &to), now, envelope).await)
             });
             let mut stored = Vec::new();
             let mut failed = false;
@@ -2697,12 +2710,53 @@ impl Db {
     }
 
     /// A device's envelopes, oldest first: id, envelope, when it came (ms).
+    /// The device's envelopes wherever they are, oldest first: this hub's, then what the others add.
     pub async fn fetch(&self, device: &DeviceId, most: usize) -> rusqlite::Result<Vec<(u64, Vec<u8>, u64)>> {
-        if let Some(murm) = &self.murm {
-            let home = murm.home(device, &self.conn())?;
-            return murm.fetch_messages(device, most, home).await;
+        let mut items = self.fetch_here(device, most)?;
+        let here = items.iter().map(|(id, _, _)| *id).collect();
+        items.extend(self.fetch_elsewhere(device, most, &here).await?);
+        items.sort_by_key(|(id, _, _)| *id);
+        items.truncate(most);
+        Ok(items)
+    }
+
+    /// Whether this hub's own envelopes of the device are all of them: a standalone hub, or the device's home in a
+    /// mesh (its home holds every one, `Store::store_envelope`).
+    pub fn holds_all(&self, device: &DeviceId) -> rusqlite::Result<bool> {
+        match &self.murm {
+            Some(murm) => Ok(murm.home(device, &self.conn())? == murm.node_id()),
+            None => Ok(true),
         }
-        self.fetch_local(device, most)
+    }
+
+    /// The device's envelopes this hub holds itself, oldest first (`Store::fetch_here`); the standalone hub's all.
+    /// Notes that the device fetches here: its next envelopes get a copy here too (`Store::note_inbox`).
+    pub fn fetch_here(&self, device: &DeviceId, most: usize) -> rusqlite::Result<Vec<(u64, Vec<u8>, u64)>> {
+        match &self.murm {
+            Some(murm) => {
+                let conn = self.conn();
+                murm.note_inbox(*device, &conn);
+                murm.fetch_here(device, most, &conn)
+            }
+            None => self.fetch_local(device, most),
+        }
+    }
+
+    /// The device's envelopes the other members hold, but for those of `here` (`Store::fetch_elsewhere`): none for
+    /// a standalone hub.
+    pub async fn fetch_elsewhere(
+        &self,
+        device: &DeviceId,
+        most: usize,
+        here: &std::collections::HashSet<u64>,
+    ) -> rusqlite::Result<Vec<(u64, Vec<u8>, u64)>> {
+        match &self.murm {
+            Some(murm) => {
+                let home = murm.home(device, &self.conn())?;
+                murm.fetch_elsewhere(device, most, here, &home).await
+            }
+            None => Ok(Vec::new()),
+        }
     }
 
     pub(crate) fn fetch_local(&self, device: &DeviceId, most: usize) -> rusqlite::Result<Vec<(u64, Vec<u8>, u64)>> {

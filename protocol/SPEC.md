@@ -541,8 +541,8 @@ flowchart LR
   C[Hub C · Asia]
 ```
 
-- Hubs that take deliveries in several places and sync them in the background MUST answer a short fetch (no `wait`) with what all of them hold for the device, asking the others and answering once all have answered or after 5 s; one that does not answer, or that the hubs' own health check reports down, is left out. A long poll does not ask them: an envelope that arrives wakes it. An ack at one hub removes the envelopes from all, also those not yet synced to it. A push stays a bare wake-up.
-- With `split=1` on a short fetch such a hub answers `206` at once with what it holds itself; the client then sends `split=2` at once, which the hub answers `200` when the others have answered or timed out, with only what they added. Without the parameter clients get one answer.
+- Hubs that take deliveries in several places and sync them in the background MUST answer a short fetch (no `wait`) with what all of them hold for the device, asking the others and answering once they have answered or after 5 s; one that does not answer, or that the hubs' own health check reports down, is left out. Oy keeps every envelope of a device at its home, and a copy at the hub that took it and at the hub the device last fetched at: the home answers alone; any other hub answers with what it holds and asks the home for the rest (every reachable hub when the home does not answer). A long poll answers with what the hub holds, asks the home once when that is nothing, then waits: an envelope for the device comes to the hub it fetches at and wakes it. An ack at one hub removes the envelopes from all, also those not yet synced to it. A push stays a bare wake-up.
+- With `split=1` on a short fetch such a hub answers `206` at once with what it holds itself (the device's home: `200`, all of it); the client then sends `split=2` at once, which the hub answers `200` when the others have answered or timed out, with only what they added. Without the parameter clients get one answer.
 ### 4.3 Storage
 **Blobs.** The 128-bit id inside the encrypted Yo grants access to the media ciphertext. The sender allots one fetch per recipient device.
 ```mermaid

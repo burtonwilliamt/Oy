@@ -1475,6 +1475,68 @@ async fn a_yo_through_a_follower_does_not_wait_for_the_leader() {
     assert!(phone.inbox(&url, 0).await.items.is_empty(), "once");
 }
 
+/// A device fetches at the hub it reaches (release-4): that hub answers a short fetch with `split=1` at once with
+/// what it holds (`206`), and `split=2` with what the others add, never one twice. Once the device has fetched
+/// there, its envelopes get a copy there too (and still at its home, which a hub of release-3 reads): a Yo sent
+/// through another hub is in the first answer. An ACK there removes every copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_fetches_where_it_is_and_its_yos_come_there() {
+    let cluster = MurmCluster::start(false).await;
+    let (home, sender, near) = (0, 1, 2);
+    let phone = Phone::register_with_prekeys(&cluster.urls[home], "noriko", [79; 16], 1).await;
+    let hex = hex(&phone.device);
+    wait_for("the account on every hub", Duration::from_secs(10), || {
+        (0..3).all(|i| {
+            let db = cluster.db(i, "app");
+            db.query_row("SELECT count(*) FROM account WHERE id=?1", [&phone.user], |r| r.get::<_, i64>(0)).unwrap()
+                == 1
+        })
+    })
+    .await;
+    // Before it fetched at `near`: a Yo at the sender and its home only; a short fetch at `near` has it in `split=2`.
+    Phone::deliver_to(&cluster.urls[sender], &phone, 0x41).await;
+    let split = async |n: u8| {
+        let path = format!("{}&split={n}", api::inbox_path(0));
+        let resp = phone.signed(&cluster.urls[near], reqwest::Method::GET, &path, vec![]).await;
+        let status = resp.status().as_u16();
+        let inbox: api::Inbox = oyip::decode(&resp.bytes().await.unwrap()).unwrap();
+        (status, inbox.items.iter().map(|i| (i.id, i.envelope.as_slice()[1])).collect::<Vec<_>>())
+    };
+    let (first, local) = split(1).await;
+    let (second, rest) = split(2).await;
+    assert_eq!((first, second), (206, 200));
+    assert!(local.iter().all(|(id, _)| !rest.iter().any(|(r, _)| r == id)), "one in both answers: {local:?} {rest:?}");
+    let all: Vec<u8> = local.iter().chain(&rest).map(|(_, m)| *m).collect();
+    assert_eq!(all, [0x41]);
+    phone.ack(&cluster.urls[near], local.iter().chain(&rest).map(|(id, _)| *id).collect()).await;
+    // The fetch noted `near` as where the device fetches: the next Yo through the sender gets a copy there.
+    let device = phone.device;
+    wait_for("the device's inbox node on every hub", Duration::from_secs(10), || {
+        (0..3).all(|i| {
+            let db = cluster.db(i, "app");
+            db.query_row("SELECT inbox_node FROM account_device WHERE id=?1", [&device[..]], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .unwrap()
+                == Some(format!("hub-{near}"))
+        })
+    })
+    .await;
+    Phone::deliver_to(&cluster.urls[sender], &phone, 0x42).await;
+    wait_for("its copies at the sender, near and home", Duration::from_secs(10), || {
+        (0..3).all(|i| {
+            let db = cluster.db(i, "stray");
+            db.query_row("SELECT count(*) FROM message WHERE device=?1", [&hex], |r| r.get::<_, i64>(0)).unwrap() == 1
+        })
+    })
+    .await;
+    let (first, local) = split(1).await;
+    let (_, rest) = split(2).await;
+    assert_eq!((first, local.iter().map(|(_, m)| *m).collect::<Vec<_>>(), rest), (206, vec![0x42], vec![]));
+    phone.ack(&cluster.urls[near], vec![local[0].0]).await;
+    assert_eq!(cluster.stray_rows(WAITING, &hex), 0, "an ACK where it fetches removes every copy");
+}
+
 /// A registration sent again after its first try was taken (its answer lost, or "later" and committed after all)
 /// answers as the first time did, also when that device took the account's last place.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
