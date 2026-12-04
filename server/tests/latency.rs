@@ -152,6 +152,8 @@ struct Mesh {
     mesh: String,
     /// Whether its hubs measure attestation and let it decide the name minimum (`[attestation]`, `YO_NAME_ATTEST`).
     attest: bool,
+    /// The hub binary its nodes start from (`oy()`, or another release's for an upgrade).
+    bin: String,
 }
 
 impl Drop for Mesh {
@@ -175,13 +177,17 @@ impl Mesh {
 
     /// `start`, the hubs measuring attestation (`attest`).
     async fn start_with(voters: u64, attest: bool) -> Self {
+        Self::start_from(voters, attest, oy()).await
+    }
+
+    /// `start_with`, the hubs started from `bin`.
+    async fn start_from(voters: u64, attest: bool, bin: String) -> Self {
         let root = std::env::temp_dir().join(format!("oy-latency-{}-{voters}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        let bin = oy();
-        assert!(Command::new(bin).env_clear().arg("test-keys").arg(root.join("keys")).status().unwrap().success());
+        assert!(Command::new(&bin).env_clear().arg("test-keys").arg(root.join("keys")).status().unwrap().success());
         let mesh_name = format!("latency-{}", std::process::id());
-        let mut mesh = Self { root, hubs: vec![], urls: vec![], mesh: mesh_name, attest };
+        let mut mesh = Self { root, hubs: vec![], urls: vec![], mesh: mesh_name, attest, bin };
         let pin = mesh.run(None, &["operator-key", "new", mesh.root.join("operator.key").to_str().unwrap()]);
         for i in 0..NODES.len() {
             mesh.configure(i, pin.trim(), voters);
@@ -224,7 +230,7 @@ impl Mesh {
 
     /// `oy ARGS` (with node `i`'s config): its stdout.
     fn run(&self, i: Option<usize>, args: &[&str]) -> String {
-        let mut cmd = Command::new(oy());
+        let mut cmd = Command::new(&self.bin);
         cmd.env_clear().env("TOKIO_WORKER_THREADS", "1").args(args);
         if let Some(i) = i {
             cmd.arg("--config").arg(self.root.join(format!("config-{}", NODES[i].0)));
@@ -275,7 +281,7 @@ impl Mesh {
             addr(i)
         );
         let mut cmd = Command::new("unshare");
-        cmd.args(["--net", "sh", "-c", &setup, &oy()]);
+        cmd.args(["--net", "sh", "-c", &setup, &self.bin]);
         cmd.env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .current_dir(&self.root)
@@ -708,6 +714,8 @@ async fn writes(mesh: &Mesh, label: &str) {
 /// again); every one taken must arrive exactly once. Recipients poll and ACK at their own hubs.
 struct Load {
     sent: Arc<std::sync::Mutex<BTreeMap<u64, u32>>>,
+    /// When each Yo was taken (202).
+    taken_at: Arc<std::sync::Mutex<Vec<Instant>>>,
     received: Arc<std::sync::Mutex<BTreeMap<u64, std::collections::BTreeSet<u64>>>>,
     refused: Arc<AtomicU64>,
     stop: Arc<std::sync::atomic::AtomicBool>,
@@ -719,6 +727,7 @@ impl Load {
     fn start(urls: Vec<String>, through: Vec<usize>, to: Vec<(Arc<Phone>, usize)>) -> Self {
         let load = Load {
             sent: Arc::default(),
+            taken_at: Arc::default(),
             received: Arc::default(),
             refused: Arc::default(),
             stop: Arc::default(),
@@ -767,6 +776,7 @@ impl Load {
             for (recipient, _) in &to {
                 let (url, to) = (urls[i].clone(), recipient.clone());
                 let (sent, refused, stop) = (load.sent.clone(), load.refused.clone(), load.stop.clone());
+                let taken_at = load.taken_at.clone();
                 tasks.push(tokio::spawn(async move {
                     while !stop.load(Ordering::Relaxed) {
                         let marker = MARKER.fetch_add(1, Ordering::Relaxed);
@@ -774,6 +784,7 @@ impl Load {
                             let (status, _) = send(&url, &to, marker).await;
                             if status == 202 {
                                 *sent.lock().unwrap().entry(marker).or_default() += 1;
+                                taken_at.lock().unwrap().push(Instant::now());
                                 break;
                             }
                             refused.fetch_add(1, Ordering::Relaxed);
@@ -785,6 +796,17 @@ impl Load {
             }
         }
         Load { tasks, ..load }
+    }
+
+    /// The longest time no Yo was taken between two taken ones, from 1 s before `at` to 30 s after it.
+    fn gap(&self, at: Instant) -> Duration {
+        let mut taken = self.taken_at.lock().unwrap().clone();
+        taken.sort();
+        let window: Vec<Instant> = taken
+            .into_iter()
+            .filter(|t| *t + Duration::from_secs(1) >= at && *t <= at + Duration::from_secs(30))
+            .collect();
+        window.windows(2).map(|w| w[1] - w[0]).max().expect("no Yos taken around the switch")
     }
 
     /// Stops sending, waits until the recipients are quiet: (taken, lost, twice, refused attempts).
@@ -1199,4 +1221,62 @@ async fn an_attestation_challenge_is_the_meshs() {
         let way = format!("{} → {}", NODES[issuer].0, NODES[user].0);
         eprintln!("{way:<16} {:>9} {:>11} {:>8}", ms(issued), ms(checked), ms(signed_up));
     }
+}
+
+/// Murmur 0.1 → 0.2 in place (golive/R22-REBUILD.md): a mesh of three voters on `OY_BIN_OLD` (an Oy on Murmur 0.1)
+/// under load through all three hubs; every hub stopped (SIGTERM, as `systemctl stop`), then every hub started on this
+/// build with its data dir as it is. The longest time no hub took a Yo, nothing lost or twice, the same voters.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn upgrade_in_place() {
+    if !netem() {
+        return;
+    }
+    let Ok(old) = std::env::var("OY_BIN_OLD") else {
+        eprintln!("upgrade_in_place: OY_BIN_OLD (an Oy on Murmur 0.1) not set; skipped");
+        return;
+    };
+    let mut mesh = Mesh::start_from(3, false, old).await;
+    mesh.wait_roles("three voters", 60, |r| r.iter().filter(|r| *r == "follower").count() == 2).await;
+    let mut phones = vec![];
+    for i in 0..NODES.len() {
+        let (phone, _) = Phone::register(&mesh.urls[i], &format!("up{i}x{}", std::process::id() % 10000)).await;
+        phones.push((Arc::new(phone), i));
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let load = Load::start(mesh.urls.clone(), vec![0, 1, 2], phones.clone());
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let ids: Vec<String> = (0..NODES.len()).map(|i| mesh.status(i)["member_id"].to_string()).collect();
+    let switched = Instant::now();
+    // As the operator's `ssh … systemctl stop oy` on the three at once: every hub gets SIGTERM, then they are awaited.
+    let hubs: Vec<_> = mesh.hubs.iter_mut().map(|h| h.take().unwrap()).collect();
+    for hub in &hubs {
+        let _ = Command::new("kill").arg(hub.id().to_string()).status();
+    }
+    for mut hub in hubs {
+        let _ = hub.wait();
+    }
+    let stopped = switched.elapsed();
+    mesh.bin = oy();
+    for i in 0..NODES.len() {
+        mesh.launch(i, None);
+    }
+    for i in 0..NODES.len() {
+        mesh.wait_serving(i).await;
+    }
+    let serving = switched.elapsed();
+    let roles = mesh.wait_roles("three voters again", 60, |r| r.iter().filter(|r| *r == "follower").count() == 2).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let gap = load.gap(switched);
+    let (taken, lost, twice, refused) = load.finish().await;
+    eprintln!(
+        "upgrade in place: stopped in {} ms, all serving {} ms after the stop began, roles {roles:?}; no Yo taken for \
+         {} ms; {taken} Yos taken, {lost} lost, {twice} twice, {refused} refused",
+        ms(stopped),
+        ms(serving),
+        ms(gap),
+    );
+    assert_eq!((lost, twice), (0, 0));
+    let after: Vec<String> = (0..NODES.len()).map(|i| mesh.status(i)["member_id"].to_string()).collect();
+    assert_eq!(ids, after, "the members changed");
+    assert!(gap < Duration::from_secs(8), "no Yo taken for {gap:?}");
 }
