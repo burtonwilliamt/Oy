@@ -20,6 +20,9 @@ tempfile = "=3.27.0"
 oyip = { path = "../protocol" }
 curve25519-dalek = { workspace = true }
 sha2 = { workspace = true }
+# The service seed's keys (service_keys.rs): HKDF-SHA256, the seed wiped after use.
+hkdf = "=0.13.0"
+zeroize = { workspace = true }
 getrandom = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

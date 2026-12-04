@@ -3,10 +3,15 @@
 //! one-time ticket asked for inside OHTTP. Anonymous and signed requests keep their separate connections: each goes
 //! over its own inner transport (`signed`, `anonymous`), which must never share a connection pool.
 //! A failing OHTTP path never falls back to direct requests, and a wrapped request is never sent twice by itself.
+//!
+//! Two kinds of key (issue #20): ML-KEM-1024 (`oyip::net::ohttp`, pure post-quantum) and X25519 (the `ohttp` crate's,
+//! until the cutoff). Pinned ML-KEM keys go first; a hub that does not hold one answers `422` (nothing processed) and
+//! the next pin is tried, so a new app works with an old hub. Once a hub answered under an ML-KEM key, this transport
+//! never wraps to an X25519 key again: a `422` from whoever sits in between cannot downgrade it.
 
 use crate::net::{Response, Transport};
 use oyip::net::{api, limits};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -29,14 +34,55 @@ pub const PINNED: &[(&str, [&str; 2])] = &[
     ),
 ];
 
-/// The pinned configs of a hub's host, decoded; none for a hub not listed.
+/// The ML-KEM-1024 OHTTP key configs apps pin, per hub: the service seed's (key id 3) and the spare seed's (key id 4),
+/// as `oy service-keys public SEED_FILE [--spare]` prints them. Pinned here once the operator made the seeds and the
+/// hubs hold the key (`YO_OHTTP_PQ_KEY_FILE`); until then the X25519 pins above serve alone.
+pub const PINNED_PQ: &[(&str, &[&str])] = &[];
+
+/// The pinned configs of a hub's host, decoded, ML-KEM-1024 first; none for a hub not listed.
 pub fn pinned(host: &str) -> Vec<Vec<u8>> {
     let host = host.trim_start_matches("https://").trim_start_matches("http://").split(['/', ':']).next().unwrap_or("");
-    PINNED
-        .iter()
-        .filter(|(h, _)| *h == host)
-        .flat_map(|(_, configs)| configs.iter().filter_map(|c| oyip::unb64(c).ok()))
-        .collect()
+    let pq = PINNED_PQ.iter().filter(|(h, _)| *h == host).flat_map(|(_, configs)| configs.iter());
+    let x25519 = PINNED.iter().filter(|(h, _)| *h == host).flat_map(|(_, configs)| configs.iter());
+    pq.chain(x25519).filter_map(|c| oyip::unb64(c).ok()).collect()
+}
+
+/// A pinned key config, by its KEM.
+enum Pin {
+    MlKem(Box<oyip::net::ohttp::Config>),
+    /// X25519 (or a config that does not decode: its request fails as before).
+    X25519(Vec<u8>),
+}
+
+impl Pin {
+    fn new(config: Vec<u8>) -> Pin {
+        match oyip::net::ohttp::kem_of(&config) {
+            Some(oyip::net::ohttp::KEM_MLKEM1024) => match oyip::net::ohttp::Config::decode(&config) {
+                Ok(config) => Pin::MlKem(Box::new(config)),
+                Err(_) => Pin::X25519(config),
+            },
+            _ => Pin::X25519(config),
+        }
+    }
+}
+
+/// How long a pin a hub answered `422` to (a key it does not hold) is skipped while another remains.
+const REFUSED_FOR: Duration = Duration::from_secs(3600);
+
+/// What opens one answer, by the kind of key its request went to.
+enum Opener {
+    MlKem(oyip::net::ohttp::ClientResponse),
+    X25519(::ohttp::ClientResponse),
+}
+
+impl Opener {
+    fn decapsulate(self, answer: &[u8]) -> Result<Vec<u8>, String> {
+        let opened = match self {
+            Opener::MlKem(opener) => opener.decapsulate(answer).ok(),
+            Opener::X25519(opener) => opener.decapsulate(answer).ok(),
+        };
+        opened.ok_or_else(|| "ohttp: the answer does not open".to_owned())
+    }
 }
 
 /// A round trip's bucket (spec 4.1, round trip): 0 < 50 ms, 1 < 100, 2 < 200, 3 < 400, 4 beyond.
@@ -73,15 +119,42 @@ pub struct Ohttp {
     rtt: Mutex<Rtt>,
     signed: Arc<dyn Transport>,
     anonymous: Arc<dyn Transport>,
-    /// Pinned key configs (`application/ohttp-keys` items), current first.
-    configs: Vec<Vec<u8>>,
+    /// Pinned key configs (`application/ohttp-keys` items): ML-KEM-1024 first, each kind in the order given.
+    configs: Vec<Pin>,
+    /// When the hub last answered `422` to each pin (it does not hold that key).
+    refused: Mutex<Vec<Option<Instant>>>,
+    /// The hub answered under an ML-KEM key: no X25519 key from now on.
+    pq_answered: AtomicBool,
     /// How far the hub's clock is from this device's (ms), as its last `503 clock` told: the `Date` is the hub's time.
     offset_ms: AtomicI64,
 }
 
 impl Ohttp {
     pub fn new(signed: Arc<dyn Transport>, anonymous: Arc<dyn Transport>, configs: Vec<Vec<u8>>) -> Ohttp {
-        Ohttp { signed, anonymous, configs, rtt: Mutex::default(), offset_ms: AtomicI64::new(0) }
+        let mut configs: Vec<Pin> = configs.into_iter().map(Pin::new).collect();
+        configs.sort_by_key(|pin| matches!(pin, Pin::X25519(_)));
+        Ohttp {
+            signed,
+            anonymous,
+            refused: Mutex::new(vec![None; configs.len()]),
+            configs,
+            pq_answered: AtomicBool::new(false),
+            rtt: Mutex::default(),
+            offset_ms: AtomicI64::new(0),
+        }
+    }
+
+    /// The pins to try now, in order: ML-KEM first; none of X25519 once an ML-KEM key answered; one the hub refused
+    /// within the hour only if nothing else is left.
+    fn order(&self, now: Instant) -> Vec<usize> {
+        let pq_answered = self.pq_answered.load(Ordering::Relaxed);
+        let usable: Vec<usize> =
+            (0..self.configs.len()).filter(|&i| !(pq_answered && matches!(self.configs[i], Pin::X25519(_)))).collect();
+        let refused = self.refused.lock().unwrap();
+        let fresh = |i: &usize| refused[*i].is_none_or(|at| now.duration_since(at) >= REFUSED_FOR);
+        let (mut order, later): (Vec<usize>, Vec<usize>) = usable.into_iter().partition(fresh);
+        order.extend(later);
+        order
     }
 
     /// One request wrapped, sent and its answer unwrapped. Dated outside the hub's window (one of the clocks off, Oy#2)
@@ -119,11 +192,26 @@ impl Ohttp {
             return Err("no OHTTP key pinned for this hub".into());
         }
         let started = Instant::now();
-        let plain = encode_request(method, path, headers, body, self.date())?;
+        let message = encode_message(method, path, headers, body, self.date())?;
         let outer = [("content-type".to_owned(), api::OHTTP_REQUEST_TYPE.to_owned())];
-        for config in &self.configs {
-            let client = ::ohttp::ClientRequest::from_encoded_config(config).map_err(|e| format!("ohttp: {e}"))?;
-            let (request, opener) = client.encapsulate(&plain).map_err(|e| format!("ohttp: {e}"))?;
+        for i in self.order(started) {
+            let (request, opener) = match &self.configs[i] {
+                Pin::MlKem(config) => {
+                    let mut plain = message.clone();
+                    plain.resize(limits::ohttp_pq_request_padded(plain.len()).ok_or("request too large")?, 0);
+                    let (request, opener) = config.encapsulate(&plain).map_err(|e| e.to_string())?;
+                    (request, Opener::MlKem(opener))
+                }
+                Pin::X25519(config) => {
+                    let mut plain = message.clone();
+                    let padded = limits::ohttp_padded(plain.len(), limits::OHTTP_REQUEST_OVERHEAD);
+                    plain.resize(padded.ok_or("request too large")?, 0);
+                    let client =
+                        ::ohttp::ClientRequest::from_encoded_config(config).map_err(|e| format!("ohttp: {e}"))?;
+                    let (request, opener) = client.encapsulate(&plain).map_err(|e| format!("ohttp: {e}"))?;
+                    (request, Opener::X25519(opener))
+                }
+            };
             let wrapped = started.elapsed();
             let response = line.request("POST", api::OHTTP, &outer, &request)?;
             let answered = started.elapsed();
@@ -133,7 +221,12 @@ impl Ohttp {
                     if !long_poll && request.len() <= 16 * 1024 && response.body.len() <= 16 * 1024 {
                         self.rtt.lock().unwrap().pending = Some(rtt_bucket((answered - wrapped).as_millis()));
                     }
-                    let plain = opener.decapsulate(&response.body).map_err(|_| "ohttp: the answer does not open")?;
+                    let pq = matches!(opener, Opener::MlKem(_));
+                    let plain = opener.decapsulate(&response.body)?;
+                    if pq {
+                        self.pq_answered.store(true, Ordering::Relaxed);
+                    }
+                    self.refused.lock().unwrap()[i] = None;
                     if crate::timing::on() {
                         crate::timing::note(&format!(
                             "ohttp {method} {} wrap {:?} http {:?} unwrap {:?} out {} in {}",
@@ -147,7 +240,10 @@ impl Ohttp {
                     }
                     return decode_response(&plain);
                 }
-                422 => continue,
+                422 => {
+                    self.refused.lock().unwrap()[i] = Some(Instant::now());
+                    continue;
+                }
                 // Refused before it was unwrapped: the proxy's or the hub's limits, a broken request.
                 _ => return Ok((response, Vec::new())),
             }
@@ -165,8 +261,23 @@ pub fn clock_told(response: &Response) -> Option<u64> {
     (response.status == 503).then(|| oyip::net::request::clock_of(&response.body)).flatten()
 }
 
-/// A request as Binary HTTP with its `Date` (spec 4.1: replay), zero padded so that wrapped it fills a bucket.
+/// A request as Binary HTTP with its `Date` (spec 4.1: replay), zero padded so that wrapped to an X25519 key it fills
+/// a bucket.
 pub fn encode_request(
+    method: &str,
+    path: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    date: SystemTime,
+) -> Result<Vec<u8>, String> {
+    let mut out = encode_message(method, path, headers, body, date)?;
+    let padded = limits::ohttp_padded(out.len(), limits::OHTTP_REQUEST_OVERHEAD).ok_or("request too large")?;
+    out.resize(padded, 0);
+    Ok(out)
+}
+
+/// A request as Binary HTTP with its `Date`, not yet padded.
+fn encode_message(
     method: &str,
     path: &str,
     headers: &[(String, String)],
@@ -181,8 +292,6 @@ pub fn encode_request(
     message.write_content(body);
     let mut out = Vec::new();
     message.write_bhttp(::bhttp::Mode::KnownLength, &mut out).map_err(|e| format!("bhttp: {e}"))?;
-    let padded = limits::ohttp_padded(out.len(), limits::OHTTP_REQUEST_OVERHEAD).ok_or("request too large")?;
-    out.resize(padded, 0);
     Ok(out)
 }
 

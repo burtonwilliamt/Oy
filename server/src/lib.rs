@@ -29,6 +29,7 @@ pub mod ohttp;
 pub mod ops;
 pub mod push;
 mod request;
+pub mod service_keys;
 mod support;
 mod vault;
 
@@ -351,7 +352,7 @@ impl Hub {
         let writers = if db.murm.is_some() { 4 } else { 1 };
         let (deliveries, queues): (Vec<_>, Vec<_>) =
             (0..writers).map(|_| std::sync::mpsc::sync_channel(mail::QUEUED / writers)).unzip();
-        let gateway = ohttp::Gateway::new(&config.ohttp_keys)?;
+        let gateway = ohttp::Gateway::new(&config.ohttp_keys, &config.ohttp_pq_keys)?;
         let hub = Arc::new(Hub {
             ohttp: gateway,
             db,
@@ -532,6 +533,23 @@ impl Hub {
             router = router.layer(axum::middleware::from_fn(killswitch::admit));
         }
         router
+    }
+
+    /// The admin routes for the local admin socket (`Config::admin_socket`): no admin token, every other path `404`.
+    /// Who may connect is the socket's file permissions' business; the requests count as from this machine.
+    pub fn admin_socket_router(self: &Arc<Self>) -> Router {
+        async fn only_admin(
+            mut request: axum::extract::Request,
+            next: axum::middleware::Next,
+        ) -> axum::response::Response {
+            if !request.uri().path().starts_with("/v1/admin/") {
+                return axum::http::StatusCode::NOT_FOUND.into_response();
+            }
+            request.extensions_mut().insert(admin::Socket);
+            request.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))));
+            next.run(request).await
+        }
+        self.router().layer(axum::middleware::from_fn(only_admin))
     }
 
     /// Serves until `shutdown` resolves; cleans up meanwhile.
@@ -896,9 +914,12 @@ impl Hub {
 
 // ---- the keys apps pin: for tools, apps ship their own copies ----
 
-/// `GET /.well-known/yo-hub-key` (spec 4.1).
-async fn hub_key(State(hub): Hubs) -> Vec<u8> {
-    config::hub_public_key(&hub.config.hub_key).to_vec()
+/// `GET /.well-known/yo-hub-key` (spec 4.1); `404` on a hub without one (after the cutoff).
+async fn hub_key(State(hub): Hubs) -> axum::response::Response {
+    match &hub.config.hub_key {
+        Some(key) => config::hub_public_key(key).to_vec().into_response(),
+        None => axum::http::StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 /// `GET /.well-known/yo-trust-root` (spec 4.1): the network's, one for every app.
@@ -1090,6 +1111,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// The local admin socket's routes (`YO_ADMIN_SOCKET`): the admin routes without a token, even with none
+    /// configured and behind Cloudflare; nothing else. The token's routes stay as they were.
+    #[tokio::test]
+    async fn the_admin_socket_serves_admin_routes_alone_without_the_token() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let config = Config { admin_token: None, trust_cloudflare: true, ..Config::for_tests() };
+        let hub = Hub::new(config, Arc::new(push::Recorder::default())).unwrap();
+        let get = |path: &str| Request::get(path).body(Body::empty()).unwrap();
+        let socket = hub.admin_socket_router();
+        assert_eq!(socket.clone().oneshot(get("/v1/admin/reserved")).await.unwrap().status(), StatusCode::OK);
+        for path in ["/v1/username/Somebody", "/v1/ohttp", api::OHTTP_KEYS_PATH, "/"] {
+            assert_eq!(socket.clone().oneshot(get(path)).await.unwrap().status(), StatusCode::NOT_FOUND, "{path}");
+        }
+        let mut direct = get("/v1/admin/reserved");
+        direct.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1))));
+        assert_eq!(hub.router().oneshot(direct).await.unwrap().status(), StatusCode::NOT_FOUND, "not over TCP");
     }
 
     #[tokio::test]

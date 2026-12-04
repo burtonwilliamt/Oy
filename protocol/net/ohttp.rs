@@ -1,0 +1,312 @@
+//! Oblivious HTTP with ML-KEM-1024 (spec 4.1): RFC 9458's framing, written here because the `ohttp` crate knows only
+//! X25519, P-256 and X-Wing. Pure post-quantum, as both ends are ours: KEM ML-KEM-1024 (FIPS 203, HPKE KEM 0x0042),
+//! KDF HKDF-SHA256 (0x0001), AEAD AES-256-GCM (0x0002), from the `hpke` crate.
+//!
+//! The X25519 suite stays the `ohttp` crate's on both sides until the cutoff; both share `/v1/ohttp`, and the key id
+//! (the first byte of a wrapped request) selects the key. Nothing here keeps a key: the hub hands its key in, a client
+//! a pinned config.
+//!
+//! Request (RFC 9458 4.3): `hdr = key_id(1) ‖ kem(2) ‖ kdf(2) ‖ aead(2)`; `enc, ctx = SetupBaseS(pk, "message/bhttp
+//! request" ‖ 0 ‖ hdr)`; the request is `hdr ‖ enc ‖ ctx.Seal("", bhttp)`.
+//! Answer (4.4): `secret = ctx.Export("message/bhttp response", 32)`; a random 32-byte `response_nonce`;
+//! `prk = Extract(enc ‖ response_nonce, secret)`; key `Expand(prk, "key", 32)`, nonce `Expand(prk, "nonce", 12)`; the
+//! answer is `response_nonce ‖ AES-256-GCM(key, nonce, "", bhttp)`.
+
+use aes_gcm::aead::{Aead, KeyInit};
+use hpke::kem::MlKem1024;
+use hpke::{Deserializable, Kem, OpModeR, OpModeS, Serializable};
+
+/// HPKE ids (RFC 9180; ML-KEM: draft-ietf-hpke-pq).
+pub const KEM_X25519: u16 = 0x0020;
+pub const KEM_MLKEM1024: u16 = 0x0042;
+pub const KDF_HKDF_SHA256: u16 = 0x0001;
+pub const AEAD_AES_256_GCM: u16 = 0x0002;
+/// An ML-KEM-1024 encapsulation key, and the `enc` (ciphertext) of a request.
+pub const PUBLIC_KEY_LEN: usize = 1568;
+pub const ENC_LEN: usize = 1568;
+/// Key id and the three algorithm ids.
+pub const HEADER_LEN: usize = 7;
+/// A key config (`application/ohttp-keys` item): header without the KDF and AEAD, the key, one suite.
+pub const CONFIG_LEN: usize = 1 + 2 + PUBLIC_KEY_LEN + 2 + 4;
+/// What wrapping adds to a request: header, `enc`, tag.
+pub const REQUEST_OVERHEAD: usize = HEADER_LEN + ENC_LEN + TAG_LEN;
+/// What wrapping adds to an answer: its nonce and tag.
+pub const RESPONSE_OVERHEAD: usize = RESPONSE_NONCE_LEN + TAG_LEN;
+
+const TAG_LEN: usize = 16;
+const KEY_LEN: usize = 32;
+const NONCE_LEN: usize = 12;
+/// max(Nn, Nk).
+const RESPONSE_NONCE_LEN: usize = 32;
+const REQUEST_LABEL: &[u8] = b"message/bhttp request";
+const RESPONSE_LABEL: &[u8] = b"message/bhttp response";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum Error {
+    #[error("ohttp: malformed")]
+    Format,
+    #[error("ohttp: another key or suite")]
+    Unsupported,
+    #[error("ohttp: does not open")]
+    Open,
+    #[error("ohttp: no randomness")]
+    Random,
+}
+
+/// The KEM a key config (or a wrapped request) names, if it is long enough to name one.
+pub fn kem_of(bytes: &[u8]) -> Option<u16> {
+    Some(u16::from_be_bytes(bytes.get(1..3)?.try_into().ok()?))
+}
+
+fn header(id: u8) -> [u8; HEADER_LEN] {
+    let [k0, k1] = KEM_MLKEM1024.to_be_bytes();
+    let [d0, d1] = KDF_HKDF_SHA256.to_be_bytes();
+    let [a0, a1] = AEAD_AES_256_GCM.to_be_bytes();
+    [id, k0, k1, d0, d1, a0, a1]
+}
+
+fn info(header: &[u8; HEADER_LEN]) -> Vec<u8> {
+    let mut info = Vec::with_capacity(REQUEST_LABEL.len() + 1 + HEADER_LEN);
+    info.extend_from_slice(REQUEST_LABEL);
+    info.push(0);
+    info.extend_from_slice(header);
+    info
+}
+
+/// The answer's AEAD from the request's exported secret, its `enc` and the answer's nonce.
+fn response_cipher(secret: &[u8; KEY_LEN], enc: &[u8], response_nonce: &[u8]) -> (aes_gcm::Aes256Gcm, [u8; NONCE_LEN]) {
+    let mut salt = Vec::with_capacity(enc.len() + response_nonce.len());
+    salt.extend_from_slice(enc);
+    salt.extend_from_slice(response_nonce);
+    let (_, prk) = hkdf::Hkdf::<sha2::Sha256>::extract(Some(&salt), secret);
+    let (mut key, mut nonce) = ([0u8; KEY_LEN], [0u8; NONCE_LEN]);
+    prk.expand(b"key", &mut key).expect("32 bytes");
+    prk.expand(b"nonce", &mut nonce).expect("12 bytes");
+    let cipher = aes_gcm::Aes256Gcm::new_from_slice(&key).expect("a 32-byte key");
+    zeroize::Zeroize::zeroize(&mut key);
+    (cipher, nonce)
+}
+
+/// A hub's ML-KEM-1024 OHTTP key, derived from 32 bytes of key material (HPKE `DeriveKeyPair`), as the X25519 key
+/// is: the same key file format, so the key is the material and its key id.
+pub struct PrivateKey {
+    id: u8,
+    secret: <MlKem1024 as Kem>::PrivateKey,
+    public: <MlKem1024 as Kem>::PublicKey,
+}
+
+impl PrivateKey {
+    pub fn derive(id: u8, ikm: &[u8; 32]) -> PrivateKey {
+        let (secret, public) = MlKem1024::derive_keypair(ikm);
+        PrivateKey { id, secret, public }
+    }
+
+    pub fn id(&self) -> u8 {
+        self.id
+    }
+
+    /// Its key config, as apps pin it and `/.well-known/yo-ohttp` lists it.
+    pub fn config(&self) -> Vec<u8> {
+        let mut config = Vec::with_capacity(CONFIG_LEN);
+        config.extend_from_slice(&header(self.id)[..3]);
+        config.extend_from_slice(&self.public.to_bytes());
+        config.extend_from_slice(&4u16.to_be_bytes());
+        config.extend_from_slice(&header(self.id)[3..]);
+        config
+    }
+
+    /// Where a request's `enc` lies.
+    pub fn enc(request: &[u8]) -> Option<&[u8]> {
+        request.get(HEADER_LEN..HEADER_LEN + ENC_LEN)
+    }
+
+    /// A wrapped request opened: its Binary HTTP message and the key its answer goes back under.
+    pub fn decapsulate(&self, request: &[u8]) -> Result<(Vec<u8>, ResponseKey), Error> {
+        let hdr = header(self.id);
+        if request.len() < REQUEST_OVERHEAD {
+            return Err(Error::Format);
+        }
+        if request[..HEADER_LEN] != hdr {
+            return Err(Error::Unsupported);
+        }
+        let enc = &request[HEADER_LEN..HEADER_LEN + ENC_LEN];
+        let encapped = <MlKem1024 as Kem>::EncappedKey::from_bytes(enc).map_err(|_| Error::Format)?;
+        let mut context = hpke::setup_receiver::<hpke::aead::AesGcm256, hpke::kdf::HkdfSha256, MlKem1024>(
+            &OpModeR::Base,
+            &self.secret,
+            &encapped,
+            &info(&hdr),
+        )
+        .map_err(|_| Error::Open)?;
+        let plain = context.open(&request[HEADER_LEN + ENC_LEN..], b"").map_err(|_| Error::Open)?;
+        let mut secret = [0u8; KEY_LEN];
+        context.export(RESPONSE_LABEL, &mut secret).map_err(|_| Error::Open)?;
+        Ok((plain, ResponseKey { secret, enc: enc.to_vec() }))
+    }
+}
+
+/// What a hub needs to wrap the answer to one request.
+pub struct ResponseKey {
+    secret: [u8; KEY_LEN],
+    enc: Vec<u8>,
+}
+
+impl Drop for ResponseKey {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.secret);
+    }
+}
+
+impl ResponseKey {
+    /// The answer wrapped: a fresh nonce, then the sealed Binary HTTP message.
+    pub fn encapsulate(&self, answer: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut out = vec![0u8; RESPONSE_NONCE_LEN];
+        getrandom::fill(&mut out).map_err(|_| Error::Random)?;
+        let (cipher, nonce) = response_cipher(&self.secret, &self.enc, &out);
+        out.extend(cipher.encrypt(&nonce.into(), answer).map_err(|_| Error::Open)?);
+        Ok(out)
+    }
+}
+
+/// A key config this side can wrap to: ML-KEM-1024 with HKDF-SHA256 and AES-256-GCM (the only suite listed).
+pub struct Config {
+    id: u8,
+    public: <MlKem1024 as Kem>::PublicKey,
+}
+
+impl Config {
+    pub fn decode(config: &[u8]) -> Result<Config, Error> {
+        if kem_of(config) != Some(KEM_MLKEM1024) {
+            return Err(Error::Unsupported);
+        }
+        if config.len() != CONFIG_LEN {
+            return Err(Error::Format);
+        }
+        let (key, rest) = config[3..].split_at(PUBLIC_KEY_LEN);
+        if rest != [&4u16.to_be_bytes()[..], &header(config[0])[3..]].concat() {
+            return Err(Error::Unsupported);
+        }
+        let public = <MlKem1024 as Kem>::PublicKey::from_bytes(key).map_err(|_| Error::Format)?;
+        Ok(Config { id: config[0], public })
+    }
+
+    pub fn id(&self) -> u8 {
+        self.id
+    }
+
+    /// A request wrapped to this key, and what opens its answer.
+    pub fn encapsulate(&self, plain: &[u8]) -> Result<(Vec<u8>, ClientResponse), Error> {
+        let hdr = header(self.id);
+        let (encapped, mut context) = hpke::setup_sender::<hpke::aead::AesGcm256, hpke::kdf::HkdfSha256, MlKem1024>(
+            &OpModeS::Base,
+            &self.public,
+            &info(&hdr),
+        )
+        .map_err(|_| Error::Random)?;
+        let enc = encapped.to_bytes().to_vec();
+        let sealed = context.seal(plain, b"").map_err(|_| Error::Open)?;
+        let mut secret = [0u8; KEY_LEN];
+        context.export(RESPONSE_LABEL, &mut secret).map_err(|_| Error::Open)?;
+        let mut request = Vec::with_capacity(HEADER_LEN + enc.len() + sealed.len());
+        request.extend_from_slice(&hdr);
+        request.extend_from_slice(&enc);
+        request.extend_from_slice(&sealed);
+        Ok((request, ClientResponse { secret, enc }))
+    }
+}
+
+/// What opens the answer to one wrapped request.
+pub struct ClientResponse {
+    secret: [u8; KEY_LEN],
+    enc: Vec<u8>,
+}
+
+impl Drop for ClientResponse {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.secret);
+    }
+}
+
+impl ClientResponse {
+    pub fn decapsulate(&self, answer: &[u8]) -> Result<Vec<u8>, Error> {
+        if answer.len() < RESPONSE_OVERHEAD {
+            return Err(Error::Format);
+        }
+        let (response_nonce, sealed) = answer.split_at(RESPONSE_NONCE_LEN);
+        let (cipher, nonce) = response_cipher(&self.secret, &self.enc, response_nonce);
+        cipher.decrypt(&nonce.into(), sealed).map_err(|_| Error::Open)
+    }
+}
+
+/// Key configs as `application/ohttp-keys` lists them: each with its length (2 bytes) before it.
+pub fn encode_list(configs: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for config in configs {
+        out.extend_from_slice(&(config.len() as u16).to_be_bytes());
+        out.extend_from_slice(config);
+    }
+    out
+}
+
+/// The configs of an `application/ohttp-keys` list.
+pub fn decode_list(mut list: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
+    let mut configs = Vec::new();
+    while !list.is_empty() {
+        let len = u16::from_be_bytes(list.get(..2).ok_or(Error::Format)?.try_into().expect("2 bytes")) as usize;
+        configs.push(list.get(2..2 + len).ok_or(Error::Format)?.to_vec());
+        list = &list[2 + len..];
+    }
+    Ok(configs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_and_its_answer_round_trip_and_fill_their_sizes() {
+        let key = PrivateKey::derive(3, &[7; 32]);
+        let config = key.config();
+        assert_eq!(config.len(), CONFIG_LEN);
+        assert_eq!((config[0], kem_of(&config)), (3, Some(KEM_MLKEM1024)));
+        // Derived: the same material, the same key.
+        assert_eq!(PrivateKey::derive(3, &[7; 32]).config(), config);
+        assert_ne!(PrivateKey::derive(3, &[8; 32]).config(), config);
+
+        let (request, opener) = Config::decode(&config).unwrap().encapsulate(b"hello").unwrap();
+        assert_eq!(request.len(), 5 + REQUEST_OVERHEAD);
+        assert_eq!(PrivateKey::enc(&request).unwrap().len(), ENC_LEN);
+        let (plain, answer_key) = key.decapsulate(&request).unwrap();
+        assert_eq!(plain, b"hello");
+        let answer = answer_key.encapsulate(b"world").unwrap();
+        assert_eq!(answer.len(), 5 + RESPONSE_OVERHEAD);
+        assert_eq!(opener.decapsulate(&answer).unwrap(), b"world");
+
+        // Another key, a changed byte, an answer to another request: nothing opens.
+        assert!(PrivateKey::derive(3, &[8; 32]).decapsulate(&request).is_err());
+        assert_eq!(PrivateKey::derive(4, &[7; 32]).decapsulate(&request).err(), Some(Error::Unsupported));
+        let mut broken = request.clone();
+        *broken.last_mut().unwrap() ^= 1;
+        assert!(key.decapsulate(&broken).is_err());
+        let (_, other) = Config::decode(&config).unwrap().encapsulate(b"hello").unwrap();
+        assert!(other.decapsulate(&answer).is_err());
+        let mut broken = answer;
+        broken[0] ^= 1;
+        assert!(opener.decapsulate(&broken).is_err());
+    }
+
+    #[test]
+    fn only_the_one_suite_decodes() {
+        let config = PrivateKey::derive(3, &[7; 32]).config();
+        let mut x25519 = config.clone();
+        x25519[1..3].copy_from_slice(&KEM_X25519.to_be_bytes());
+        assert_eq!(Config::decode(&x25519).err(), Some(Error::Unsupported));
+        let mut aes128 = config.clone();
+        *aes128.last_mut().unwrap() = 1;
+        assert_eq!(Config::decode(&aes128).err(), Some(Error::Unsupported));
+        assert_eq!(Config::decode(&config[..100]).err(), Some(Error::Format));
+        let list = encode_list(&[config.clone(), vec![1, 2, 3]]);
+        assert_eq!(decode_list(&list).unwrap(), [config, vec![1, 2, 3]]);
+        assert!(decode_list(&list[..list.len() - 1]).is_err());
+    }
+}

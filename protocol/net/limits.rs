@@ -69,6 +69,23 @@ pub fn ohttp_padded(len: usize, overhead: usize) -> Option<usize> {
     OHTTP_BUCKETS.iter().find(|b| **b >= len + overhead).map(|b| b - overhead)
 }
 
+/// The sizes a request wrapped to an ML-KEM-1024 key can have (spec 4.1): its `enc` alone is 1568 bytes, so the
+/// smallest is 3 KiB (a one-device Yo still fits it); above, `OHTTP_BUCKETS`. Answers keep `OHTTP_BUCKETS`.
+pub const OHTTP_PQ_REQUEST_BUCKETS: [usize; 9] =
+    [3 * 1024, 4096, 8 * 1024, 16 * 1024, 64 * 1024, 256 * 1024, 1024 * 1024, 4 * 1024 * 1024, 16 * 1024 * 1024];
+/// What wrapping adds to a request to an ML-KEM-1024 key: key id and suite (7), `enc` (1568), tag (16).
+pub const OHTTP_PQ_REQUEST_OVERHEAD: usize = crate::net::ohttp::REQUEST_OVERHEAD;
+/// What wrapping adds to its answer: its nonce (32, AES-256-GCM's key length) and tag (16).
+pub const OHTTP_PQ_RESPONSE_OVERHEAD: usize = crate::net::ohttp::RESPONSE_OVERHEAD;
+
+/// `ohttp_padded` for a request to an ML-KEM-1024 key.
+pub fn ohttp_pq_request_padded(len: usize) -> Option<usize> {
+    OHTTP_PQ_REQUEST_BUCKETS
+        .iter()
+        .find(|b| **b >= len + OHTTP_PQ_REQUEST_OVERHEAD)
+        .map(|b| b - OHTTP_PQ_REQUEST_OVERHEAD)
+}
+
 /// A blob ticket's lifetime (spec 4.1): 5 minutes.
 pub const TICKET_MS: u64 = 5 * 60 * 1000;
 /// A wrapped request's inner `Date` may differ from the hub's clock by this much (spec 4.1).

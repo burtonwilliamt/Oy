@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -36,6 +37,39 @@ COOKIE = "__Host-yo_admin"
 HUB_URLS = {"live": os.environ.get("YO_HUB_URL", "http://localhost:8080"),
             "dev": os.environ.get("YO_HUB_DEV_URL", "http://localhost:8090")}
 ADMIN_TOKEN = os.environ.get("YO_ADMIN_TOKEN", "")
+# The hubs' local admin sockets (the hub's YO_ADMIN_SOCKET): with one, that hub's admin routes go through it and need
+# no YO_ADMIN_TOKEN (issue #20: the token goes once every hub has its socket).
+HUB_SOCKETS = {"live": os.environ.get("YO_HUB_SOCKET", ""), "dev": os.environ.get("YO_HUB_DEV_SOCKET", "")}
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    """HTTP over a Unix socket: the hub's admin socket."""
+
+    def __init__(self, path, timeout=5):
+        super().__init__("localhost", timeout=timeout)
+        self.path = path
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self.path)
+        self.sock = sock
+
+
+def hub_socket(hub):
+    """The admin socket of a hub by name, or of the hub at a base URL; "" without one."""
+    if hub in HUB_SOCKETS:
+        return HUB_SOCKETS[hub]
+    return next((HUB_SOCKETS.get(name, "") for name, url in HUB_URLS.items() if url.rstrip("/") == hub), "")
+
+
+def admin_headers(hub, **headers):
+    """The admin token's header when the hub has no socket; refused when it has neither."""
+    if hub_socket(hub):
+        return headers
+    if not ADMIN_TOKEN:
+        raise ValueError("YO_ADMIN_TOKEN is not configured")
+    return {"Yo-Admin-Token": ADMIN_TOKEN, **headers}
 
 
 def b64u(data: str) -> bytes:
@@ -346,8 +380,12 @@ def hub_call(request):
     clients = _hub_clients.connections
     for attempt in range(2):
         if base not in clients:
-            cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
-            clients[base] = cls(url.hostname, url.port, timeout=5)
+            path = hub_socket(base)
+            if path:
+                clients[base] = UnixHTTPConnection(path, timeout=5)
+            else:
+                cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+                clients[base] = cls(url.hostname, url.port, timeout=5)
         conn = clients[base]
         body = io.BytesIO(request.data) if request.data is not None else None
         headers = dict(request.header_items())
@@ -369,11 +407,9 @@ def hub_call(request):
 
 
 def support_request(hub, suffix="", body=None, method=None):
-    if not ADMIN_TOKEN:
-        raise ValueError("YO_ADMIN_TOKEN is not configured")
+    headers = admin_headers(hub, **{"Content-Type": "text/plain; charset=utf-8"})
     request = urllib.request.Request(HUB_URLS[hub].rstrip("/") + "/v1/admin/" + suffix,
-        data=None if body is None else body.encode("utf-8"), method=method,
-        headers={"Yo-Admin-Token": ADMIN_TOKEN, "Content-Type": "text/plain; charset=utf-8"})
+        data=None if body is None else body.encode("utf-8"), method=method, headers=headers)
     payload = hub_call(request)
     return json.loads(payload) if payload else {}
 
@@ -454,8 +490,7 @@ def unit(name: str) -> dict:
 
 
 def reserved_request(hub, method="GET", data=None, name=None, kind=None):
-    if not ADMIN_TOKEN:
-        raise ValueError("YO_ADMIN_TOKEN is not configured")
+    headers = admin_headers(hub, **{"Content-Type": "application/json"})
     from urllib.parse import quote
     url = HUB_URLS[hub].rstrip("/") + "/v1/admin/reserved"
     if name is not None:
@@ -463,8 +498,7 @@ def reserved_request(hub, method="GET", data=None, name=None, kind=None):
     if kind is not None:
         url += "?kind=" + quote(kind, safe="")
     request = urllib.request.Request(url, method=method,
-        data=None if data is None else json.dumps(data).encode(),
-        headers={"Yo-Admin-Token": ADMIN_TOKEN, "Content-Type": "application/json"})
+        data=None if data is None else json.dumps(data).encode(), headers=headers)
     payload = hub_call(request)
     return json.loads(payload) if method != "DELETE" else {}
 
@@ -475,19 +509,18 @@ NAMES_ACTIONS = {"import": ("POST", "import"), "test": ("POST", "test"), "report
 
 
 def names_request(hub, action, body=None):
-    if not ADMIN_TOKEN:
-        raise ValueError("YO_ADMIN_TOKEN is not configured")
     method, path = NAMES_ACTIONS[action]
+    headers = admin_headers(hub, **{"Content-Type": "text/plain" if action == "import" else "application/json"})
     request = urllib.request.Request(HUB_URLS[hub].rstrip("/") + "/v1/admin/names/" + path, method=method,
-        data=None if body is None else body.encode(),
-        headers={"Yo-Admin-Token": ADMIN_TOKEN, "Content-Type": "text/plain" if action == "import" else "application/json"})
+        data=None if body is None else body.encode(), headers=headers)
     return json.loads(hub_call(request))
 
 
 def diagnostics_request(hub, data):
+    headers = {"Content-Type": "application/json"}
+    headers = headers if hub_socket(hub) else {"Yo-Admin-Token": ADMIN_TOKEN, **headers}
     request = urllib.request.Request(HUB_URLS[hub].rstrip("/") + "/v1/admin/diagnostics",
-        method="PUT", data=json.dumps(data).encode(),
-        headers={"Yo-Admin-Token": ADMIN_TOKEN, "Content-Type": "application/json"})
+        method="PUT", data=json.dumps(data).encode(), headers=headers)
     return json.loads(hub_call(request))
 
 
@@ -504,10 +537,17 @@ LIVE_HELLO = b"retry: 2000\n" + LIVE_PING + b"\n"
 
 
 def live_stream(hub: str):
-    if not ADMIN_TOKEN:
-        raise ValueError("YO_ADMIN_TOKEN is not configured")
-    request = urllib.request.Request(HUB_URLS[hub].rstrip("/") + "/v1/admin/live",
-                                     headers={"Yo-Admin-Token": ADMIN_TOKEN, "Accept": "text/event-stream"})
+    headers = admin_headers(hub, Accept="text/event-stream")
+    path = hub_socket(hub)
+    if path:
+        conn = UnixHTTPConnection(path, timeout=LIVE_IDLE)
+        conn.request("GET", "/v1/admin/live", headers=headers)
+        response = conn.getresponse()
+        if response.status >= 400:
+            conn.close()
+            raise urllib.error.HTTPError("/v1/admin/live", response.status, response.reason, response.headers, None)
+        return response
+    request = urllib.request.Request(HUB_URLS[hub].rstrip("/") + "/v1/admin/live", headers=headers)
     return urllib.request.urlopen(request, timeout=LIVE_IDLE)
 
 

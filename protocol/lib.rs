@@ -1,7 +1,8 @@
 //! OyIP v1, the contract between the apps and the server (SPEC.md): what both must read the same way, written once.
 //!
 //! Formats are TLS-encoded (RFC 8446 section 3). This crate verifies signatures but never makes one: it holds no secret
-//! key and does no I/O.
+//! key and does no I/O. Its one piece of encryption is the ML-KEM-1024 OHTTP framing (`net::ohttp`), which both sides
+//! must frame the same way; the key is handed in.
 
 /// Net (spec 4): what client and hub exchange.
 pub mod net {
@@ -11,6 +12,7 @@ pub mod net {
     pub mod handle;
     pub mod hubsig;
     pub mod limits;
+    pub mod ohttp;
     pub mod request;
     pub mod vault;
 }

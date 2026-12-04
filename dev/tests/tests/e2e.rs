@@ -19,11 +19,17 @@ fn hub() -> (String, Vec<u8>) {
 
 /// `hub`, and the hub itself (its clock moved by tests).
 fn hub_handle() -> (String, Vec<u8>, Arc<Hub>) {
+    hub_with(|_| {})
+}
+
+/// `hub_handle` with its configuration changed first.
+fn hub_with(change: impl FnOnce(&mut Config) + Send + 'static) -> (String, Vec<u8>, Arc<Hub>) {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async move {
             let mut config = Config::for_tests();
+            change(&mut config);
             let demo = AppConfig::for_tests("demo");
             let zk = demo.zk_params.clone();
             config.apps = vec![demo, AppConfig::for_tests("alpha")];
@@ -78,6 +84,54 @@ fn ohttp_client(url: &str, name: &str, zk: &[u8]) -> Client {
     let config = oy_hub::ohttp::key_config(oy_hub::config::TEST_OHTTP_KEY_ID, &oy_hub::config::TEST_OHTTP_KEY);
     let ohttp = oy_client::ohttp::Ohttp::new(http(url, "demo"), http(url, "demo"), vec![config.unwrap()]);
     client_over(Arc::new(ohttp), name, zk)
+}
+
+/// The test hubs' ML-KEM-1024 OHTTP key config, as a new app pins it.
+fn pq_config() -> Vec<u8> {
+    oy_hub::ohttp::pq_key_config(oy_hub::config::TEST_OHTTP_PQ_KEY_ID, &oy_hub::config::TEST_OHTTP_PQ_KEY)
+}
+
+/// The line under OHTTP for the OHTTP tests: records each wrapped request's key id, size and outer status; while
+/// `refuse_pq` it answers `422` to a request for an ML-KEM key itself (an old hub, or someone in between).
+struct Recording {
+    inner: Arc<Http>,
+    seen: std::sync::Mutex<Vec<(u8, usize, u16)>>,
+    refuse_pq: std::sync::atomic::AtomicBool,
+}
+
+impl Recording {
+    fn new(url: &str) -> Arc<Recording> {
+        Arc::new(Recording { inner: http(url, "demo"), seen: Default::default(), refuse_pq: Default::default() })
+    }
+
+    fn take(&self) -> Vec<(u8, usize, u16)> {
+        std::mem::take(&mut self.seen.lock().unwrap())
+    }
+}
+
+impl Transport for Recording {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        if path != oyip::net::api::OHTTP {
+            return self.inner.request(method, path, headers, body);
+        }
+        let id = body[0];
+        let status = if id == oy_hub::config::TEST_OHTTP_PQ_KEY_ID
+            && self.refuse_pq.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            Response { status: 422, body: Vec::new() }
+        } else {
+            self.inner.request(method, path, headers, body)?
+        };
+        self.seen.lock().unwrap().push((id, body.len(), status.status));
+        Ok(status)
+    }
+}
+
+/// A client over OHTTP pinning `configs`, its line recorded.
+fn pinned_client(url: &str, name: &str, zk: &[u8], configs: Vec<Vec<u8>>) -> (Client, Arc<Recording>) {
+    let line = Recording::new(url);
+    let ohttp = oy_client::ohttp::Ohttp::new(line.clone(), line.clone(), configs);
+    (client_over(Arc::new(ohttp), name, zk), line)
 }
 
 fn client_over(transport: Arc<dyn Transport>, name: &str, zk: &[u8]) -> Client {
@@ -143,6 +197,59 @@ fn a_yo_through_ohttp_while_the_hub_clock_is_minutes_off_arrives() {
         assert_eq!(a.waiting(), 0, "{shift}: sent at once, dated by the hub's time");
         until(&mut b, |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if *t == text));
     }
+}
+
+/// Issue #20, the OHTTP transition: old and new clients, old and new hubs, on the one endpoint `/v1/ohttp`.
+/// A new client (ML-KEM-1024 and X25519 pinned) uses ML-KEM with a new hub, 3 KiB the smallest request; an old client
+/// (X25519 only) keeps working with it; and a new client with an old hub (X25519 only) is told `422` once and goes
+/// on with X25519 without asking the ML-KEM key again each time.
+#[test]
+fn old_and_new_clients_and_hubs_talk_over_ohttp() {
+    let pq = oy_hub::config::TEST_OHTTP_PQ_KEY_ID;
+    let x25519 = oy_hub::config::TEST_OHTTP_KEY_ID;
+    let classic = oy_hub::ohttp::key_config(x25519, &oy_hub::config::TEST_OHTTP_KEY).unwrap();
+
+    // A new hub: both keys.
+    let (url, zk, _) = hub_handle();
+    let (mut new, new_line) = pinned_client(&url, "NEWNEWNEW", &zk, vec![classic.clone(), pq_config()]);
+    let (mut old, old_line) = pinned_client(&url, "OLDOLDOLD", &zk, vec![classic.clone()]);
+    new.send("OLDOLDOLD", Demo::Text("from new".into())).unwrap();
+    until(&mut old, |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "from new"));
+    old.send("NEWNEWNEW", Demo::Text("from old".into())).unwrap();
+    until(&mut new, |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "from old"));
+    let (new_seen, old_seen) = (new_line.take(), old_line.take());
+    assert!(new_seen.iter().all(|(id, len, status)| *id == pq && *len >= 3 * 1024 && *status == 200), "{new_seen:?}");
+    assert!(new_seen.iter().any(|(_, len, _)| *len == 3 * 1024), "the smallest ML-KEM bucket: {new_seen:?}");
+    assert!(old_seen.iter().all(|(id, _, status)| *id == x25519 && *status == 200), "{old_seen:?}");
+    assert!(old_seen.iter().any(|(_, len, _)| *len == 1024), "the old client's smallest bucket: {old_seen:?}");
+
+    // An old hub: X25519 only. The new client is told 422 for its ML-KEM key once, then uses X25519.
+    let (url, zk, _) = hub_with(|config| config.ohttp_pq_keys.clear());
+    let (mut new, new_line) = pinned_client(&url, "NEWNEWNEW", &zk, vec![pq_config(), classic.clone()]);
+    let (mut other, _) = pinned_client(&url, "OTHEROTHER", &zk, vec![classic.clone()]);
+    new.send("OTHEROTHER", Demo::Text("to an old hub".into())).unwrap();
+    until(&mut other, |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "to an old hub"));
+    let seen = new_line.take();
+    let refused: Vec<_> = seen.iter().filter(|(_, _, status)| *status == 422).collect();
+    assert_eq!(refused.len(), 1, "asked once: {seen:?}");
+    assert_eq!(refused[0].0, pq);
+    assert!(seen.iter().filter(|(_, _, s)| *s == 200).all(|(id, _, _)| *id == x25519), "{seen:?}");
+}
+
+/// Once a hub answered under the ML-KEM key, a `422` to it (from whoever sits in between) never makes the client
+/// wrap to the X25519 key: no downgrade to the key a quantum attacker could open.
+#[test]
+fn a_client_that_had_mlkem_answers_is_never_downgraded_to_x25519() {
+    let classic =
+        oy_hub::ohttp::key_config(oy_hub::config::TEST_OHTTP_KEY_ID, &oy_hub::config::TEST_OHTTP_KEY).unwrap();
+    let (url, zk, _) = hub_handle();
+    let (mut a, line) = pinned_client(&url, "DOWNDOWN", &zk, vec![classic, pq_config()]);
+    a.sync(1).unwrap();
+    line.refuse_pq.store(true, std::sync::atomic::Ordering::Relaxed);
+    line.take();
+    assert!(a.sync(1).is_err(), "refused, not sent to the X25519 key");
+    let seen = line.take();
+    assert!(!seen.is_empty() && seen.iter().all(|(id, _, _)| *id == oy_hub::config::TEST_OHTTP_PQ_KEY_ID), "{seen:?}");
 }
 
 #[test]

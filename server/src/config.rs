@@ -526,12 +526,22 @@ pub struct Config {
     pub blobs: BlobConfig,
     /// The apps this network serves (at least one; `yo` as before apps when the file names none).
     pub apps: Vec<AppConfig>,
-    /// The hub's Curve25519 private key (`YO_HUB_KEY_FILE`): it signs answers handing out keys (spec 4.1).
-    pub hub_key: [u8; 32],
-    /// The OHTTP keys (spec 4.1), current first, then the spare: key id and 32 bytes of key material
+    /// The hub's Curve25519 private key (`YO_HUB_KEY_FILE`): it signs answers handing out keys (spec 4.1) to direct
+    /// clients that ask with a `Yo-Nonce`. Optional only with `direct_gone` (the cutoff): inside OHTTP the answer is
+    /// authenticated by the OHTTP key, so a hub without it signs nothing and `/.well-known/yo-hub-key` is `404`.
+    pub hub_key: Option<[u8; 32]>,
+    /// The X25519 OHTTP keys (spec 4.1), current first, then the spare: key id and 32 bytes of key material
     /// (`YO_OHTTP_KEY_FILE` with `YO_OHTTP_KEY_ID`, default 1; `YO_OHTTP_SPARE_FILE` with `YO_OHTTP_SPARE_KEY_ID`,
-    /// default 2). None: `/v1/ohttp` and `/.well-known/yo-ohttp` answer `404`.
+    /// default 2). Accepted until the cutoff, when `YO_MIN_APP` leaves no app that pins only them.
     pub ohttp_keys: Vec<(u8, [u8; 32])>,
+    /// The ML-KEM-1024 OHTTP keys (spec 4.1), the same way (`YO_OHTTP_PQ_KEY_FILE` with `YO_OHTTP_PQ_KEY_ID`, default
+    /// 3; `YO_OHTTP_PQ_SPARE_FILE` with `YO_OHTTP_PQ_SPARE_KEY_ID`, default 4), from the service seed
+    /// (`oy service-keys`). With neither kind, `/v1/ohttp` and `/.well-known/yo-ohttp` answer `404`.
+    pub ohttp_pq_keys: Vec<(u8, [u8; 32])>,
+    /// `YO_ADMIN_SOCKET`: a Unix socket (mode 0660, its directory's permissions decide who reaches it) serving the
+    /// admin routes without the admin token, for the admin page on the same machine. Beside `admin_token` until the
+    /// admin page uses it everywhere, then instead of it.
+    pub admin_socket: Option<PathBuf>,
     /// `YO_DIRECT_GONE=1`, after the cutoff (spec 4.1, migration): the direct OyIP routes answer `426`, so apps
     /// before OHTTP learn they are outdated; discovery, `/v1/ohttp`, tickets, admin and support stay. Off by default.
     pub direct_gone: bool,
@@ -646,6 +656,9 @@ pub fn app_header(text: &str) -> Option<(Option<&str>, &str, Option<&str>)> {
 /// The OHTTP key material of `Config::for_tests` and its key id: tests pin its config (`ohttp::key_config`).
 pub const TEST_OHTTP_KEY: [u8; 32] = [0x4f; 32];
 pub const TEST_OHTTP_KEY_ID: u8 = 1;
+/// Its ML-KEM-1024 OHTTP key, beside it (`ohttp::pq_key_config`).
+pub const TEST_OHTTP_PQ_KEY: [u8; 32] = [0x50; 32];
+pub const TEST_OHTTP_PQ_KEY_ID: u8 = 3;
 
 /// The hub key of `Config::for_tests`: tests pin its public half.
 pub const TEST_HUB_KEY: [u8; 32] = [0x48; 32];
@@ -698,8 +711,10 @@ impl Config {
             limits: Limits::unlimited(),
             blobs: BlobConfig::for_tests(),
             apps: vec![AppConfig::for_tests(DEFAULT_APP)],
-            hub_key: TEST_HUB_KEY,
+            hub_key: Some(TEST_HUB_KEY),
             ohttp_keys: vec![(TEST_OHTTP_KEY_ID, TEST_OHTTP_KEY)],
+            ohttp_pq_keys: vec![(TEST_OHTTP_PQ_KEY_ID, TEST_OHTTP_PQ_KEY)],
+            admin_socket: None,
             direct_gone: false,
             bots: Vec::new(),
         }

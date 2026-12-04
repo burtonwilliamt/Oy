@@ -329,8 +329,11 @@ impl Hub {
         request: &[u8],
         mut answer: Vec<u8>,
     ) -> Vec<u8> {
+        // Without a hub key (after the cutoff, `Config::hub_key`) nothing is signed: only OHTTP clients are left,
+        // whose answers the OHTTP key authenticates.
+        let Some(hub_key) = self.config.hub_key else { return answer };
         if let Some(nonce) = header(headers, hubsig::NONCE_HEADER).and_then(hubsig::nonce) {
-            let key = libsignal_protocol::PrivateKey::deserialize(&self.config.hub_key).expect("32 bytes");
+            let key = libsignal_protocol::PrivateKey::deserialize(&hub_key).expect("32 bytes");
             let message = hubsig::message(&nonce, path, request, &answer);
             let signature = key.calculate_signature(&message, &mut rand::rng()).expect("a Curve25519 key signs");
             answer.extend_from_slice(&signature);

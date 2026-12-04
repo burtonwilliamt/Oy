@@ -1,6 +1,8 @@
 //! The operator's routes behind `Yo-Admin-Token` (README.md, Routes): support threads, diagnostics, reserved
 //! names, deleting a user, the live strip's stream of Yos. Missing, disabled and incorrect credentials all answer `404`;
 //! behind Cloudflare (`YO_TRUST_CLOUDFLARE`) so does every request but the server's own (`Hub::own_service`).
+//! Through the local admin socket (`YO_ADMIN_SOCKET`, `Hub::admin_socket_router`) no token is asked: the socket's
+//! permissions decide (issue #20: the admin token goes once the admin page uses the socket).
 
 use crate::error::{refuse, Res};
 use crate::request::{bad, Hubs};
@@ -49,8 +51,16 @@ pub(crate) fn live_route(hub: &Arc<Hub>) -> Router<Arc<Hub>> {
         .route_layer(axum::middleware::from_fn_with_state(hub.clone(), admin_only))
 }
 
+/// Marks a request that came through the local admin socket: set by `Hub::admin_socket_router` only, never from the
+/// wire.
+#[derive(Clone, Copy)]
+pub(crate) struct Socket;
+
 async fn admin_only(State(hub): Hubs, request: Request, next: Next) -> Response {
     use subtle::ConstantTimeEq;
+    if request.extensions().get::<Socket>().is_some() {
+        return next.run(request).await;
+    }
     let token = hub.config.admin_token.as_deref().filter(|token| !token.is_empty());
     let supplied = request.headers().get("yo-admin-token").map(|v| v.as_bytes()).unwrap_or_default();
     // Hashed to one length before the constant-time comparison.

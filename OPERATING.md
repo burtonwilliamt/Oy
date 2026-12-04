@@ -154,7 +154,33 @@ repo without secrets), each staged as `FILE.new`, then into place and `oy reload
 not check is refused on the node, which keeps the apps it had, and its files go back to what they were (the next
 start reads what the node serves, never the refused files); a node that does not know an app yet answers its requests "later" meanwhile. Each app's certificate is made
 where the trust root is (`oy trust-root server ROOT KEY_ID NAME/server.cert`, a key id per app), its zk params
-with `oy zk new NAME/zk.params`.
+with `oy zk new NAME/zk.params`; or both from the service seed (below, `--app NAME`).
+
+### The service seed (issue #20)
+
+The service's keys come from one 32-byte seed and a spare seed (protocol/SPEC.md §4.1, hub keys), both kept only in
+the operator's password manager; `oy service-keys` runs on the operator's machine, never on a hub.
+
+```sh
+oy service-keys new seed                 # 32 random bytes (0600); prints the pins: OHTTP config, trust root, zk params
+oy service-keys new spare --spare        # the spare seed: its OHTTP key id is 4; its pins go into the apps too
+# into the password manager, then delete both files
+oy service-keys hub seed out --keep /path/to/todays/keys   # a hub's set, into a new directory
+```
+
+`hub` writes `ohttp-pq.key` (the ML-KEM-1024 OHTTP key, id 3) and, unless `--keep DIR` holds today's file of that
+name, `server.cert` and `zk.params` derived from the seed. **Today's live keys stay:** with `--keep`, `server.cert`,
+`zk.params`, `ohttp.key` and `hub.key` are copied as they are (checked first), so apps keep working on the trust root,
+zk params and X25519 OHTTP key they pin; nothing rotates until the operator chooses (a new version, `--ohttp-version 2`,
+`--root-version 2`, `--zk-version 2`, derives the next key of that kind alone). The seed and the trust root's private
+key are never written.
+
+ML-KEM-1024 OHTTP cutover: copy `ohttp-pq.key` to `/etc/yo/` on every node and add `"ohttp-pq.key"` to
+`credentials` in the oy-deploy config (it becomes `YO_OHTTP_PQ_KEY_FILE`; opt-in, as a credential systemd cannot find
+stops the unit); `oy-deploy update`. Check `/.well-known/yo-ohttp` lists it first. Only then pin the printed OHTTP
+configs (seed and spare) in the apps (`oy_client::ohttp::PINNED_PQ`). Once `YO_MIN_APP` leaves no app that pins only
+X25519, remove `ohttp.key` from every node and erase it everywhere, backups included. The hub key goes with the
+direct routes: with `YO_DIRECT_GONE=1` a hub runs without `hub.key`.
 
 ### admin
 
@@ -177,6 +203,15 @@ tables; last seen per device as this node saw it; waiting envelopes, photos and 
 (all of them on a mesh of one; two nodes hold each on a larger mesh); counts, support threads and diagnostics as this
 node's own (local tables, as Oy keeps them). Support, reserved names, diagnostics and the live strip go to Oy's
 `/v1/admin/*` routes as before.
+
+#### Without the admin token (issue #20)
+
+A hub with `YO_ADMIN_SOCKET=/run/oy/admin.sock` (in `oy.env`) also serves its `/v1/admin/*` routes on that Unix socket,
+mode 0660, without the token: whoever may open the file (the hub's user and group; give the directory to a group the
+admin page's user is in) is admitted, nobody over TCP. The page uses it when `YO_HUB_SOCKET` (live) or
+`YO_HUB_DEV_SOCKET` (dev) names it in `admin-oy.env`, and then sends no token. Cutover: set the socket on the hub, point
+the page at it, check support, reserved names and the live strip, then remove `YO_ADMIN_TOKEN` from `oy.env` and
+`admin.env`. Until then both work.
 
 #### Name rules
 

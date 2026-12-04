@@ -40,7 +40,12 @@ impl Zk {
 
 /// New `ServerSecretParams`, as the file the hub reads, and their public half: for the apps.
 pub fn new_params() -> (Vec<u8>, Vec<u8>) {
-    let secret = ServerSecretParams::generate(random());
+    params_from(random())
+}
+
+/// The params from 32 bytes of randomness (`service_keys`: derived from the service seed): secret and public.
+pub fn params_from(randomness: [u8; 32]) -> (Vec<u8>, Vec<u8>) {
+    let secret = ServerSecretParams::generate(randomness);
     (zkgroup::serialize(&secret), zkgroup::serialize(&secret.get_public_params()))
 }
 

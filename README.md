@@ -137,8 +137,9 @@ then run `oy reload`. Details: [SPEC §4.4](protocol/SPEC.md#44-apps).
 <summary><b>Secrets</b></summary>
 
 No secret is ever in git. Config files name only the command that reads a secret from your password manager.
-"Pinned" means the apps ship with its public half. [YoAgain/yo#20](https://github.com/YoAgain/yo/issues/20) plans one
-service seed (plus a spare): 🌱 = will come from that seed, ✂️ = will be removed.
+"Pinned" means the apps ship with its public half. [YoAgain/yo#20](https://github.com/YoAgain/yo/issues/20): one
+service seed (plus a spare) from which `oy service-keys` derives the service keys on your machine (OPERATING.md, The
+service seed); 🌱 = comes from that seed (today's keys are kept until rotated), ✂️ = will be removed.
 
 | Secret | Purpose | Lives in | Rotate |
 |---|---|---|---|
@@ -146,12 +147,14 @@ service seed (plus a spare): 🌱 = will come from that seed, ✂️ = will be r
 | Operator key | signs each new server's join | password manager | new key, new pin on every server |
 | Node key | a server's identity in the mesh | its server (`node.key`), never copied | remove the server, join again |
 | **Service keys** | | | |
+| Service seed + spare seed | derives the keys marked 🌱; never on a server | password manager | derive from the spare |
 | Trust root + spare 🌱 | signs server certificates; pinned | password manager | switch to the spare |
 | Server certificate 🌱 | signs sender certificates, per app | each server, `/etc/yo/APP/` | issue a new one |
 | zkgroup params 🌱 | group credentials, per app; pinned | each server, `/etc/yo/APP/` | only with an app update |
-| OHTTP key + spare 🌱 | decrypts requests; pinned | each server; spare offline | switch to the spare |
-| Hub key + spare ✂️ | signs answers with keys; pinned | each server; spare offline | switch to the spare |
-| Admin token ✂️ | the server's admin routes | each server, admin page | new value, restart |
+| OHTTP key + spare 🌱 | decrypts requests (ML-KEM-1024); pinned | each server; spare offline | switch to the spare |
+| X25519 OHTTP key + spare ✂️ | decrypts requests of apps before ML-KEM; pinned | each server; spare offline | removed at the cutoff |
+| Hub key + spare ✂️ | signs answers with keys; pinned | each server; spare offline | optional after `YO_DIRECT_GONE=1` |
+| Admin token ✂️ | the server's admin routes | each server, admin page | replaced by `YO_ADMIN_SOCKET` |
 | **Push and vendors** | | | |
 | APNs key, FCM account | push, per app | each server, `/etc/yo/APP/` | at Apple / Google |
 | Play Integrity keys ✂️ | Android attestation, per app | each server, `/etc/yo/APP/` | in the Play Console |

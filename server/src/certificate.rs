@@ -71,8 +71,15 @@ impl Signer {
 
 /// A server key and its certificate by `root` (a trust root's private key), as a signer's file.
 pub fn server_file(root: &[u8], key_id: u32) -> Result<Vec<u8>, String> {
-    let root = PrivateKey::deserialize(root).map_err(|e| format!("trust root: {e}"))?;
     let server = KeyPair::generate(&mut rand::rng());
+    server_file_with_key(root, &server.private_key.serialize().try_into().expect("32 bytes"), key_id)
+}
+
+/// `server_file` for a given server key (`service_keys`: derived from the service seed).
+pub fn server_file_with_key(root: &[u8], server: &[u8; 32], key_id: u32) -> Result<Vec<u8>, String> {
+    let root = PrivateKey::deserialize(root).map_err(|e| format!("trust root: {e}"))?;
+    let server = PrivateKey::deserialize(server).map_err(|e| format!("server key: {e}"))?;
+    let server = KeyPair::try_from(server).map_err(|e| e.to_string())?;
     let certificate =
         ServerCertificate::new(key_id, server.public_key, &root, &mut rand::rng()).map_err(|e| e.to_string())?;
     let root_public = root.public_key().map_err(|e| e.to_string())?;

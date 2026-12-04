@@ -28,8 +28,10 @@ KEYS = {"hub.key": "YO_HUB_KEY_FILE", "server.cert": "YO_SERVER_CERT_FILE", "zk.
 ENV_FILE = "oy.env"
 # Further credentials, as the live hub loads them (LoadCredential, root 0600, copied node to node like the keys):
 # the file name in /etc/yo and the variable that names its path (%d/NAME). `credentials = [...]` in the config.
+# ohttp-pq.key: the ML-KEM-1024 OHTTP key (`oy service-keys hub`, issue #20), beside ohttp.key until the cutoff;
+# opt-in until every node has it (a credential systemd cannot find stops the unit).
 CREDENTIALS = {"apns.p8": "YO_APNS_KEY_FILE", "fcm.json": "YO_FCM_SERVICE_ACCOUNT_FILE",
-               "assetlinks.json": "YO_ASSET_LINKS_FILE"}
+               "assetlinks.json": "YO_ASSET_LINKS_FILE", "ohttp-pq.key": "YO_OHTTP_PQ_KEY_FILE"}
 
 # A server from before Oy (Yo's single hub, /etc/yo): where each of Oy's files comes from there. ("file", NAME) is
 # a file in the legacy /etc/yo, ("env", VAR) a value of its hub.env. `oy-deploy found` reads them over SSH into
@@ -37,7 +39,7 @@ CREDENTIALS = {"apns.p8": "YO_APNS_KEY_FILE", "fcm.json": "YO_FCM_SERVICE_ACCOUN
 LEGACY_KEYS = {"hub.key": ("file", "hub-key"), "server.cert": ("file", "server-cert"),
                "zk.params": ("file", "zk-params"), "ohttp.key": ("file", "ohttp-key")}
 LEGACY_CREDENTIALS = {"apns.p8": ("file", "apns.p8"), "fcm.json": ("file", "fcm-service-account.json"),
-                      "assetlinks.json": ("file", "assetlinks.json")}
+                      "assetlinks.json": ("file", "assetlinks.json"), "ohttp-pq.key": ("file", "ohttp-pq-key")}
 LEGACY_APP_FILES = {"server.cert": ("file", "server-cert"), "zk.params": ("file", "zk-params"),
                     "apns_key_file": ("file", "apns.p8"),
                     "fcm_service_account_file": ("file", "fcm-service-account.json"),

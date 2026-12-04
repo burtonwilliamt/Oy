@@ -23,14 +23,21 @@
 //!                         database's backup: blobs are fleeting.
 //!   YO_BLOB_BUDGET_MB     all blobs together at most, default 16384 (16 GiB); uploads beyond are refused (507)
 //!   YO_BLOB_MIN_FREE_MB   uploads are refused while the disk has less free, default 4096 (4 GiB)
-//!   YO_HUB_KEY_FILE       required: the hub's Curve25519 private key (32 bytes, `oy hub-key new`), which signs
-//!                         answers handing out keys (spec 4.1, XEdDSA); its public half is pinned in the apps
+//!   YO_HUB_KEY_FILE       the hub's Curve25519 private key (32 bytes, `oy hub-key new`), which signs answers handing
+//!                         out keys to direct clients (spec 4.1, XEdDSA); its public half is pinned in the apps.
+//!                         Required (default hub.key) until YO_DIRECT_GONE=1; after it, without the file, none
 //!   YO_SERVER_CERT_FILE   required: the server key and its certificate by the trust root (spec 4.1), which sign the
 //!                         devices' sender certificates; the trust root's public key is pinned in the apps
 //!   YO_OHTTP_KEY_FILE     optional: 32 bytes of key material for the OHTTP key (spec 4.1), key id
 //!                         YO_OHTTP_KEY_ID (default 1); YO_OHTTP_SPARE_FILE and YO_OHTTP_SPARE_KEY_ID (default 2)
-//!                         the spare. Without, /v1/ohttp is off. Its key config is pinned in the apps.
+//!                         the spare. Its key config is pinned in the apps. X25519: accepted until the cutoff.
+//!   YO_OHTTP_PQ_KEY_FILE  optional: 32 bytes of key material for the ML-KEM-1024 OHTTP key (`oy service-keys hub`),
+//!                         key id YO_OHTTP_PQ_KEY_ID (default 3); YO_OHTTP_PQ_SPARE_FILE and YO_OHTTP_PQ_SPARE_KEY_ID
+//!                         (default 4) the spare's. Beside the X25519 key on /v1/ohttp, the key id selecting. With
+//!                         neither kind of key, /v1/ohttp is off.
 //!   YO_DIRECT_GONE        1: after the OHTTP cutoff the direct OyIP routes answer 426 (apps before it update)
+//!   YO_ADMIN_TOKEN        the admin routes' token (Yo-Admin-Token); YO_ADMIN_SOCKET a Unix socket (0660) serving
+//!                         them without it, for the admin page on this machine
 //!   YO_ZK_PARAMS_FILE     required: the zkgroup ServerSecretParams of its groups (spec 3.4); their public half is
 //!                         pinned in the apps
 //!
@@ -57,7 +64,17 @@
 //! OHTTP keys (spec 4.1):
 //!   oy ohttp new FILE KEY_ID                        new key material (32 bytes, 0600), YO_OHTTP_KEY_FILE or
 //!                                                       YO_OHTTP_SPARE_FILE; prints its key config, base64url, to pin
-//!   oy ohttp public FILE KEY_ID                     prints it again
+//!   oy ohttp public FILE KEY_ID [--mlkem1024]       prints it again; --mlkem1024 for an ML-KEM-1024 key's material
+//!
+//! The service seed (spec 4.1, hub keys), on the operator's machine, never on a hub:
+//!   oy service-keys new SEED_FILE [--spare]         a new seed (32 bytes, 0600, for the password manager; delete the
+//!                                                       file); prints the public keys apps pin
+//!   oy service-keys public SEED_FILE [OPTIONS]      prints them again (--spare: the spare seed's, OHTTP key id 4)
+//!   oy service-keys hub SEED_FILE OUT_DIR [--keep DIR] [OPTIONS]
+//!                                                   the keys a hub needs, into a new OUT_DIR: ohttp-pq.key, and
+//!                                                       server.cert and zk.params derived unless DIR has today's
+//!                                                       (then kept, with its ohttp.key and hub.key: no rotation)
+//!     OPTIONS: --app NAME --ohttp-id N --ohttp-version N --root-version N --server-key-id N --zk-version N
 //!
 //! Backups (OPERATING.md, Backups):
 //!   oy backup snapshot DIR                          a consistent copy of the running node's data (MURMUR_CONFIG or
@@ -165,8 +182,16 @@ fn config(config_arg: Option<&str>) -> Result<(Config, String, Option<std::path:
         limits: server_limits(file_config.as_ref()),
         blobs,
         apps,
-        hub_key: read_hub_key(credential("YO_HUB_KEY_FILE", "hub.key").to_str().ok_or("invalid key path")?)?,
-        ohttp_keys: ohttp_keys()?,
+        hub_key: hub_key(&credential("YO_HUB_KEY_FILE", "hub.key"), var("YO_HUB_KEY_FILE").is_some())?,
+        ohttp_keys: ohttp_keys([
+            ("YO_OHTTP_KEY_FILE", "YO_OHTTP_KEY_ID", 1),
+            ("YO_OHTTP_SPARE_FILE", "YO_OHTTP_SPARE_KEY_ID", 2),
+        ])?,
+        ohttp_pq_keys: ohttp_keys([
+            ("YO_OHTTP_PQ_KEY_FILE", "YO_OHTTP_PQ_KEY_ID", 3),
+            ("YO_OHTTP_PQ_SPARE_FILE", "YO_OHTTP_PQ_SPARE_KEY_ID", 4),
+        ])?,
+        admin_socket: var("YO_ADMIN_SOCKET").map(Into::into),
         direct_gone: var("YO_DIRECT_GONE").is_some_and(|v| v.trim() == "1"),
         bots: var("YO_BOT_ACCOUNTS").map(|text| oy_hub::config::parse_bots(&text)).transpose()?.unwrap_or_default(),
     };
@@ -435,12 +460,24 @@ fn legacy_app(
     })
 }
 
-fn ohttp_keys() -> Result<Vec<(u8, [u8; 32])>, String> {
+/// The hub key (`YO_HUB_KEY_FILE`, else `hub.key` beside the configuration): required until `YO_DIRECT_GONE=1`; after
+/// it, a hub without the file runs without one (spec 4.1, migration: signed answers go with the direct routes).
+fn hub_key(path: &std::path::Path, named: bool) -> Result<Option<[u8; 32]>, String> {
+    let direct_gone = var("YO_DIRECT_GONE").is_some_and(|v| v.trim() == "1");
+    if direct_gone && !named && !path.exists() {
+        return Ok(None);
+    }
+    read_hub_key(path.to_str().ok_or("invalid key path")?).map(Some).map_err(|error| match direct_gone {
+        true => error,
+        false => format!("{error} (the hub key is required until YO_DIRECT_GONE=1)"),
+    })
+}
+
+/// OHTTP keys from `(file variable, key id variable, default key id)`, the one in use first, then the spare.
+fn ohttp_keys(names: [(&str, &str, u8); 2]) -> Result<Vec<(u8, [u8; 32])>, String> {
     let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
     let mut keys = Vec::new();
-    for (file, id, default) in
-        [("YO_OHTTP_KEY_FILE", "YO_OHTTP_KEY_ID", 1u8), ("YO_OHTTP_SPARE_FILE", "YO_OHTTP_SPARE_KEY_ID", 2)]
-    {
+    for (file, id, default) in names {
         let Some(path) = var(file) else { continue };
         let id = match var(id) {
             Some(text) => text.trim().parse().map_err(|_| format!("{id}: 0 to 255"))?,
@@ -449,7 +486,7 @@ fn ohttp_keys() -> Result<Vec<(u8, [u8; 32])>, String> {
         keys.push((id, read_hub_key(&path)?));
     }
     if keys.len() == 2 && keys[0].0 == keys[1].0 {
-        return Err("YO_OHTTP_KEY_ID and YO_OHTTP_SPARE_KEY_ID must differ".into());
+        return Err(format!("{} and {} must differ", names[0].1, names[1].1));
     }
     Ok(keys)
 }
@@ -511,6 +548,11 @@ fn tool(args: &[String]) -> Result<(), String> {
             println!("{}", b64(&oy_hub::ohttp::key_config(id, &read_hub_key(file)?)?));
             Ok(())
         }
+        ["ohttp", "public", file, id, "--mlkem1024"] => {
+            let id = id.parse().map_err(|_| "KEY_ID: 0 to 255")?;
+            println!("{}", b64(&oy_hub::ohttp::pq_key_config(id, &read_hub_key(file)?)));
+            Ok(())
+        }
         ["test-keys", dir] => {
             let dir = std::path::Path::new(dir);
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -527,13 +569,26 @@ fn tool(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        ["ohttp", ..] => Err("usage: oy ohttp new FILE KEY_ID | oy ohttp public FILE KEY_ID".into()),
+        ["ohttp", ..] => Err("usage: oy ohttp new FILE KEY_ID | oy ohttp public FILE KEY_ID [--mlkem1024]".into()),
         ["trust-root", ..] => {
             Err("usage: oy trust-root new ROOT_FILE | oy trust-root server ROOT_FILE KEY_ID OUT_FILE".into())
         }
         ["hub-key", ..] => Err("usage: oy hub-key new FILE | oy hub-key public FILE".into()),
         _ => Err("usage: oy zk new FILE | oy zk public FILE".into()),
     }
+}
+
+/// The admin routes' socket (`YO_ADMIN_SOCKET`): a stale one from before replaced, mode 0660 (the directory's
+/// permissions and group decide who reaches it).
+fn admin_socket(path: &std::path::Path) -> Result<tokio::net::UnixListener, String> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    let shown = path.display();
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
+        std::fs::remove_file(path).map_err(|e| format!("{shown}: {e}"))?;
+    }
+    let listener = tokio::net::UnixListener::bind(path).map_err(|e| format!("{shown}: {e}"))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660)).map_err(|e| format!("{shown}: {e}"))?;
+    Ok(listener)
 }
 
 fn or_exit<T>(result: Result<T, String>) -> T {
@@ -647,6 +702,10 @@ async fn main() {
     // The operator's machine: the operator key and the join authorizations it signs (no node config).
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
+        ["service-keys", rest @ ..] => {
+            println!("{}", or_exit(oy_hub::service_keys::command(rest)));
+            return;
+        }
         ["operator-key", rest @ ..] => {
             let pin = or_exit(oy_hub::ops::operator_key_command(rest).map_err(|e| e.to_string()));
             if rest.first() == Some(&"new") {
@@ -759,6 +818,7 @@ async fn main() {
         None => None,
     };
     let trust_cloudflare = config.trust_cloudflare;
+    let admin_socket_path = config.admin_socket.clone();
     let hub = Hub::open(config, Arc::new(push::Https::default())).unwrap_or_else(|failure| {
         eprintln!("oy: {}", failure.message);
         // Refused for good: 78, which the units do not restart (`RestartPreventExitStatus=78`); starting again
@@ -805,6 +865,16 @@ async fn main() {
         // CF-Connecting-IP is believed: whoever reaches this address without Cloudflare names any address it likes
         // and passes every per-address limit.
         eprintln!("oy: YO_TRUST_CLOUDFLARE with {listen}, not a loopback address: only cloudflared may reach it");
+    }
+    if let Some(path) = admin_socket_path {
+        let listener = or_exit(admin_socket(&path));
+        eprintln!("oy: admin routes on {}", path.display());
+        let router = hub.admin_socket_router();
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, router).await {
+                eprintln!("oy: admin socket {}: {error}", path.display());
+            }
+        });
     }
     let running = hub.clone();
     let left = Arc::new(std::sync::atomic::AtomicBool::new(false));

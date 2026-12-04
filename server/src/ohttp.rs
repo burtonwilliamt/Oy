@@ -19,9 +19,10 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use tower::ServiceExt;
 
-/// The one suite (spec 4.1): DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-128-GCM.
+/// The X25519 suite (spec 4.1): DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-128-GCM. Accepted until the cutoff;
+/// ML-KEM-1024 keys (`oyip::net::ohttp`) beside it, the key id selecting.
 const SUITE: SymmetricSuite = SymmetricSuite::new(Kdf::HkdfSha256, Aead::Aes128Gcm);
-/// Where `enc` lies in a wrapped request: after key id (1), KEM, KDF and AEAD ids (2 each).
+/// Where `enc` lies in a request wrapped to an X25519 key: after key id (1), KEM, KDF and AEAD ids (2 each).
 const ENC: std::ops::Range<usize> = 7..39;
 /// The most `enc`s remembered, and tickets open, at once: beyond, `503`.
 const MOST_SEEN: usize = 1 << 20;
@@ -45,6 +46,11 @@ pub fn key_config(id: u8, ikm: &[u8; 32]) -> Result<Vec<u8>, String> {
     config.encode().map_err(|e| format!("ohttp: {e}"))
 }
 
+/// An ML-KEM-1024 key's config from its key id and 32 bytes of key material (`oy service-keys`, spec 4.1).
+pub fn pq_key_config(id: u8, ikm: &[u8; 32]) -> Vec<u8> {
+    oyip::net::ohttp::PrivateKey::derive(id, ikm).config()
+}
+
 /// A blob transfer one ticket allows: the inner request it stands for, once, until `until` (ms).
 struct Ticket {
     method: Method,
@@ -54,30 +60,92 @@ struct Ticket {
     until: u64,
 }
 
+/// A key the hub opens requests with: X25519 (the `ohttp` crate's) or ML-KEM-1024 (`oyip::net::ohttp`).
+enum Key {
+    X25519(Box<Server>),
+    MlKem(Box<oyip::net::ohttp::PrivateKey>),
+}
+
+/// What wraps the answer to one request, by the key it came under.
+enum Wrap {
+    X25519(ohttp::ServerResponse),
+    MlKem(oyip::net::ohttp::ResponseKey),
+}
+
+impl Wrap {
+    fn encapsulate(self, answer: &[u8]) -> Option<Vec<u8>> {
+        match self {
+            Wrap::X25519(wrap) => wrap.encapsulate(answer).ok(),
+            Wrap::MlKem(wrap) => wrap.encapsulate(answer).ok(),
+        }
+    }
+
+    /// What wrapping adds to its answer.
+    fn overhead(&self) -> usize {
+        match self {
+            Wrap::X25519(_) => limits::OHTTP_RESPONSE_OVERHEAD,
+            Wrap::MlKem(_) => limits::OHTTP_PQ_RESPONSE_OVERHEAD,
+        }
+    }
+}
+
 pub struct Gateway {
-    servers: Vec<(u8, Server)>,
-    /// The key configs served at `/.well-known/yo-ohttp`, current first.
+    servers: Vec<(u8, Key)>,
+    /// The key configs served at `/.well-known/yo-ohttp`: ML-KEM-1024 first, then X25519, each current first.
     configs: Vec<u8>,
-    /// Each `enc` accepted, until its `Date` window is over (spec 4.1: replay).
+    /// The SHA-256 of each `enc` accepted, until its `Date` window is over (spec 4.1: replay).
     seen: Mutex<HashMap<[u8; 32], u64>>,
     tickets: Mutex<HashMap<[u8; 16], Ticket>>,
 }
 
 impl Gateway {
-    pub fn new(keys: &[(u8, [u8; 32])]) -> Result<Option<Gateway>, String> {
-        if keys.is_empty() {
+    /// From the X25519 keys and the ML-KEM-1024 keys (key id and 32 bytes of key material each); key ids must
+    /// differ across both. None without any key.
+    pub fn new(x25519: &[(u8, [u8; 32])], mlkem: &[(u8, [u8; 32])]) -> Result<Option<Gateway>, String> {
+        if x25519.is_empty() && mlkem.is_empty() {
             return Ok(None);
         }
         let mut servers = Vec::new();
         let mut list = Vec::new();
-        for (id, ikm) in keys {
+        for (id, ikm) in mlkem {
+            let key = oyip::net::ohttp::PrivateKey::derive(*id, ikm);
+            list.push(key.config());
+            servers.push((*id, Key::MlKem(Box::new(key))));
+        }
+        for (id, ikm) in x25519 {
             let config =
                 KeyConfig::derive(*id, Kem::X25519Sha256, vec![SUITE], ikm).map_err(|e| format!("ohttp: {e}"))?;
-            list.push(config.clone());
-            servers.push((*id, Server::new(config).map_err(|e| format!("ohttp: {e}"))?));
+            list.push(config.encode().map_err(|e| format!("ohttp: {e}"))?);
+            servers.push((*id, Key::X25519(Box::new(Server::new(config).map_err(|e| format!("ohttp: {e}"))?))));
         }
-        let configs = KeyConfig::encode_list(&list).map_err(|e| format!("ohttp: {e}"))?;
+        let mut ids: Vec<u8> = servers.iter().map(|(id, _)| *id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.len() != servers.len() {
+            return Err("ohttp: two keys with one key id".into());
+        }
+        let configs = oyip::net::ohttp::encode_list(&list);
         Ok(Some(Gateway { servers, configs, seen: Mutex::default(), tickets: Mutex::default() }))
+    }
+
+    /// A wrapped request opened by the key its key id names: the Binary HTTP message, what wraps the answer and the
+    /// SHA-256 of its `enc` (replay). `Err(422)` for a key id this hub does not hold, `Err(400)` for one that fails.
+    fn decapsulate(&self, body: &[u8]) -> Result<(Vec<u8>, Wrap, [u8; 32]), StatusCode> {
+        let Some((_, key)) = self.servers.iter().find(|(id, _)| Some(id) == body.first()) else {
+            return Err(StatusCode::UNPROCESSABLE_ENTITY);
+        };
+        match key {
+            Key::X25519(server) => {
+                let enc = body.get(ENC).ok_or(StatusCode::BAD_REQUEST)?;
+                let (plain, wrap) = server.decapsulate(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+                Ok((plain, Wrap::X25519(wrap), oyip::sha256(enc)))
+            }
+            Key::MlKem(key) => {
+                let enc = oyip::net::ohttp::PrivateKey::enc(body).ok_or(StatusCode::BAD_REQUEST)?;
+                let (plain, wrap) = key.decapsulate(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+                Ok((plain, Wrap::MlKem(wrap), oyip::sha256(enc)))
+            }
+        }
     }
 
     pub fn configs(&self) -> &[u8] {
@@ -193,34 +261,36 @@ pub(crate) async fn post(hub: Arc<Hub>, inner: Router, peer: SocketAddr, headers
         return outer(StatusCode::BAD_REQUEST);
     }
     // An unknown key id: `422`, which a client may try with its other pinned key (nothing was processed).
-    let Some((_, server)) = gateway.servers.iter().find(|(id, _)| *id == body[0]) else {
-        return outer(StatusCode::UNPROCESSABLE_ENTITY);
+    let (plain, wrap, enc) = match gateway.decapsulate(&body) {
+        Ok(opened) => opened,
+        Err(status) => return outer(status),
     };
-    let Ok((plain, wrap)) = server.decapsulate(&body) else { return outer(StatusCode::BAD_REQUEST) };
     let now = hub.clock_ms();
-    let answer = match unwrapped(&hub, gateway, inner, peer, &headers, &body, &plain, now).await {
+    let answer = match unwrapped(&hub, gateway, inner, peer, &headers, enc, &plain, now).await {
         Ok(None) => return outer(StatusCode::NOT_FOUND),
         Ok(Some(answer)) => answer,
         Err(status) => (status, Vec::new(), Vec::new()),
     };
-    let Some(encoded) = encode_answer(answer) else { return outer(StatusCode::INTERNAL_SERVER_ERROR) };
+    let Some(encoded) = encode_answer(answer, wrap.overhead()) else {
+        return outer(StatusCode::INTERNAL_SERVER_ERROR);
+    };
     match wrap.encapsulate(&encoded) {
-        Ok(wrapped) => {
+        Some(wrapped) => {
             let mut response = (StatusCode::OK, wrapped).into_response();
             let h = response.headers_mut();
             h.insert(CONTENT_TYPE, HeaderValue::from_static(api::OHTTP_RESPONSE_TYPE));
             h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
             response
         }
-        Err(_) => outer(StatusCode::INTERNAL_SERVER_ERROR),
+        None => outer(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
 
 /// An inner answer: status, headers, body.
 type Answer = (StatusCode, Vec<(String, Vec<u8>)>, Vec<u8>);
 
-/// The answer as Binary HTTP, zero padded so that wrapped it fills a bucket; too large for any: `None`.
-fn encode_answer((status, headers, body): Answer) -> Option<Vec<u8>> {
+/// The answer as Binary HTTP, zero padded so that wrapped (`overhead`) it fills a bucket; too large for any: `None`.
+fn encode_answer((status, headers, body): Answer, overhead: usize) -> Option<Vec<u8>> {
     let encode = |status: u16, headers: &[(String, Vec<u8>)], body: &[u8]| {
         let mut message = bhttp::Message::response(bhttp::StatusCode::try_from(status).ok()?);
         for (name, value) in headers {
@@ -232,11 +302,11 @@ fn encode_answer((status, headers, body): Answer) -> Option<Vec<u8>> {
         Some(out)
     };
     let mut out = encode(status.as_u16(), &headers, &body)?;
-    let padded = match limits::ohttp_padded(out.len(), limits::OHTTP_RESPONSE_OVERHEAD) {
+    let padded = match limits::ohttp_padded(out.len(), overhead) {
         Some(padded) => padded,
         None => {
             out = encode(StatusCode::INSUFFICIENT_STORAGE.as_u16(), &[], &[])?;
-            limits::ohttp_padded(out.len(), limits::OHTTP_RESPONSE_OVERHEAD)?
+            limits::ohttp_padded(out.len(), overhead)?
         }
     };
     out.resize(padded, 0);
@@ -251,7 +321,7 @@ async fn unwrapped(
     inner: Router,
     peer: SocketAddr,
     outer_headers: &HeaderMap,
-    wrapped: &[u8],
+    enc: [u8; 32],
     plain: &[u8],
     now: u64,
 ) -> Result<Option<Answer>, StatusCode> {
@@ -277,7 +347,6 @@ async fn unwrapped(
         let no_store = vec![("cache-control".into(), b"no-store".to_vec())];
         return Ok(Some((StatusCode::SERVICE_UNAVAILABLE, no_store, oyip::net::request::clock_body(now))));
     }
-    let enc: [u8; 32] = wrapped[ENC].try_into().map_err(|_| StatusCode::BAD_REQUEST)?;
     if !gateway.first_time(enc, now, date_ms + limits::OHTTP_SKEW_MS + 1)? {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -393,7 +462,7 @@ pub(crate) async fn transfer(hub: Arc<Hub>, inner: Router, ticket: String, reque
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Config, TEST_OHTTP_KEY, TEST_OHTTP_KEY_ID};
+    use crate::config::{Config, TEST_OHTTP_KEY, TEST_OHTTP_KEY_ID, TEST_OHTTP_PQ_KEY, TEST_OHTTP_PQ_KEY_ID};
     use crate::TestWait;
 
     fn hub(config: Config) -> Arc<Hub> {
@@ -459,7 +528,93 @@ mod tests {
         let keys = hub.router().oneshot(Request::get(api::OHTTP_KEYS_PATH).body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(keys.headers()[CONTENT_TYPE], api::OHTTP_KEYS_TYPE);
         let keys = to_bytes(keys.into_body(), usize::MAX).await.unwrap();
-        assert!(KeyConfig::decode_list(&keys).is_ok());
+        // ML-KEM-1024 first, then X25519: the client core prefers the first it pins.
+        let configs = oyip::net::ohttp::decode_list(&keys).unwrap();
+        assert_eq!(configs.len(), 2);
+        assert_eq!(oyip::net::ohttp::Config::decode(&configs[0]).unwrap().id(), TEST_OHTTP_PQ_KEY_ID);
+        assert_eq!(configs[1], key_config(TEST_OHTTP_KEY_ID, &TEST_OHTTP_KEY).unwrap());
+    }
+
+    /// `wrap` to the test hub's ML-KEM-1024 key, as a new client sends it.
+    fn wrap_pq(
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        date: std::time::SystemTime,
+    ) -> (Vec<u8>, oyip::net::ohttp::ClientResponse) {
+        let mut message = bhttp::Message::request(method.into(), b"https".to_vec(), Vec::new(), path.into());
+        for (name, value) in headers {
+            message.put_header(*name, *value);
+        }
+        message.put_header("date", httpdate::fmt_http_date(date));
+        let mut plain = Vec::new();
+        message.write_bhttp(bhttp::Mode::KnownLength, &mut plain).unwrap();
+        plain.resize(limits::ohttp_pq_request_padded(plain.len()).unwrap(), 0);
+        let config = pq_key_config(TEST_OHTTP_PQ_KEY_ID, &TEST_OHTTP_PQ_KEY);
+        let (wrapped, opener) = oyip::net::ohttp::Config::decode(&config).unwrap().encapsulate(&plain).unwrap();
+        assert!(limits::OHTTP_PQ_REQUEST_BUCKETS.contains(&wrapped.len()), "{}", wrapped.len());
+        (wrapped, opener)
+    }
+
+    async fn open_pq(response: Response, opener: &oyip::net::ohttp::ClientResponse) -> (u16, Vec<u8>) {
+        assert_eq!(response.status(), StatusCode::OK);
+        let wrapped = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(limits::OHTTP_BUCKETS.contains(&wrapped.len()), "{}", wrapped.len());
+        let plain = opener.decapsulate(&wrapped).unwrap();
+        let message = bhttp::Message::read_bhttp(&mut Cursor::new(&plain[..])).unwrap();
+        (message.control().status().unwrap().code(), message.content().to_vec())
+    }
+
+    /// One hub, both kinds of key on the one endpoint (issue #20): an old app's X25519 request and a new app's
+    /// ML-KEM-1024 one are served alike; the smallest ML-KEM request is 3 KiB, its answer still 1 KiB.
+    #[tokio::test]
+    async fn x25519_and_mlkem_requests_are_served_alike_by_key_id() {
+        let hub = hub(Config::for_tests());
+        let now = std::time::SystemTime::now();
+        let (old, old_opener) = wrap("GET", "/v1/username/Somebody", &[], now);
+        let (new, new_opener) = wrap_pq("GET", "/v1/username/Somebody", &[], now);
+        assert_eq!((old.len(), new.len()), (1024, 3 * 1024));
+        let old = open(post(&hub, old, [192, 0, 2, 1]).await, old_opener).await;
+        let answer = post(&hub, new.clone(), [192, 0, 2, 1]).await;
+        let length = answer.headers().get(CONTENT_LENGTH).map(|l| l.to_str().unwrap().to_owned());
+        assert_eq!(length.as_deref(), Some("1024"), "the smallest answer bucket");
+        assert_eq!(open_pq(answer, &new_opener).await, old);
+        // The same ML-KEM request again: a replay, refused inside.
+        assert_eq!(open_pq(post(&hub, new.clone(), [192, 0, 2, 1]).await, &new_opener).await.0, 400);
+        // A key id this hub does not hold (an old hub, for a new app's key): 422, nothing processed.
+        let mut unknown = new;
+        unknown[0] = 9;
+        assert_eq!(post(&hub, unknown, [192, 0, 2, 1]).await.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        // A request to the ML-KEM key id cut short, or naming another suite: 400 outside.
+        let (short, _) = wrap_pq("GET", "/v1/username/Somebody", &[], now);
+        assert_eq!(post(&hub, short[..1000].to_vec(), [192, 0, 2, 1]).await.status(), StatusCode::BAD_REQUEST);
+        let (mut other, _) = wrap_pq("GET", "/v1/username/Somebody", &[], now);
+        other[6] = 1;
+        assert_eq!(post(&hub, other, [192, 0, 2, 1]).await.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_hub_with_only_an_mlkem_key_refuses_x25519_by_key_id() {
+        let hub = hub(Config { ohttp_keys: Vec::new(), ..Config::for_tests() });
+        let now = std::time::SystemTime::now();
+        let (old, _) = wrap("GET", "/v1/username/Somebody", &[], now);
+        assert_eq!(post(&hub, old, [192, 0, 2, 1]).await.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let (new, opener) = wrap_pq("GET", "/v1/username/Somebody", &[], now);
+        assert_ne!(open_pq(post(&hub, new, [192, 0, 2, 1]).await, &opener).await.0, 400);
+        // Two keys with one key id do not start.
+        let both = Config { ohttp_pq_keys: vec![(1, [1; 32])], ..Config::for_tests() };
+        assert!(Gateway::new(&both.ohttp_keys, &both.ohttp_pq_keys).is_err());
+    }
+
+    /// After the cutoff (`Config::hub_key` none): nothing signed, the hub key not served.
+    #[tokio::test]
+    async fn a_hub_without_a_hub_key_signs_nothing() {
+        let hub = hub(Config { hub_key: None, direct_gone: true, ..Config::for_tests() });
+        let key = hub.router().oneshot(Request::get(oyip::net::hubsig::KEY_PATH).body(Body::empty()).unwrap()).await;
+        assert_eq!(key.unwrap().status(), StatusCode::NOT_FOUND);
+        let mut headers = HeaderMap::new();
+        headers.insert(oyip::net::hubsig::NONCE_HEADER, HeaderValue::from_str(&oyip::b64(&[1; 16])).unwrap());
+        assert_eq!(hub.signed_answer(&headers, "/v1/lookup", b"", b"answer".to_vec()), b"answer");
     }
 
     /// A device's requests inside OHTTP are recorded (`ohttp_at`, the admin's share, #8); a direct request that sends
