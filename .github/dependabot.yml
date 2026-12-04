@@ -1,0 +1,27 @@
+# Weekly update PRs (README.md, Dependencies): minor and patch releases in one PR per ecosystem, each major on its
+# own. The git pins (Murmur, libsignal) and the Rust toolchain are dev/watch-pins.py's (watch-pins.yml).
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      cargo:
+        update-types: [minor, patch]
+    ignore:
+      - dependency-name: murmur
+      - dependency-name: libsignal-protocol
+      - dependency-name: zkgroup
+      - dependency-name: libsignal-core
+      - dependency-name: libsignal-account-keys
+      # libsignal takes rand 0.9 RNGs (Cargo.toml): rand moves with libsignal.
+      - dependency-name: rand
+        versions: [">=0.10"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        update-types: [minor, patch]

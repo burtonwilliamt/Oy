@@ -253,6 +253,29 @@ with the static `oy` binary, and apps pin it; `release-N` is what runs on Yo's n
 </details>
 
 <details>
+<summary><b>Dependencies and their watchers</b></summary>
+
+Every pin has a watcher. [Dependabot](.github/dependabot.yml) opens weekly PRs (one per ecosystem for minor and patch
+releases, one per major); [watch-pins.yml](.github/workflows/watch-pins.yml) runs
+[dev/watch-pins.py](dev/watch-pins.py) every Monday (and by hand), opens one PR `pins/auto` for what moved and starts
+Test on it. Merge with **Squash and merge**: main takes signed commits and a linear history only, and GitHub signs
+the squash.
+
+| Pin | Where | Watched by |
+|---|---|---|
+| crates.io crates (exact `=x.y.z`) | `Cargo.toml` of every crate, `Cargo.lock` | Dependabot `cargo` |
+| Murmur (git, a commit of main) | `Cargo.toml` `murmur` | watch-pins: Murmur's main |
+| libsignal (git tag: `libsignal-protocol`, `zkgroup`, `libsignal-core`, `libsignal-account-keys`) | `Cargo.toml` | watch-pins: newest `vX.Y.Z` tag |
+| Rust | `rust-toolchain.toml` | watch-pins: newest stable |
+| GitHub Actions (major tags) | `.github/workflows/*.yml` | Dependabot `github-actions` |
+
+Held on purpose: `rand` stays 0.9 while libsignal takes rand 0.9 RNGs (Dependabot skips 0.10 and later). Not
+pinned, newest at install: protoc (apt on the runner), oy-deploy's `textual` and `pytest`, cloudflared and Tailscale
+on a node (their apt repositories, then unattended-upgrades).
+
+</details>
+
+<details>
 <summary><b>Lines of code and history</b></summary>
 
 <!-- loc -->
