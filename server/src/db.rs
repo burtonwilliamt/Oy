@@ -6,8 +6,10 @@ mod cleanup;
 mod inbox;
 pub(crate) use inbox::MESSAGE_SCHEMA;
 mod leader;
+mod link;
 mod mesh_stat;
 pub(crate) use inbox::cleared;
+pub use link::LinkPut;
 #[path = "migrations/mod.rs"]
 mod migrations;
 mod schema;
@@ -4846,6 +4848,7 @@ mod tests {
                     "account_name_by_user",
                     "attest_challenge_by_device",
                     "attest_challenge_by_expiry",
+                    "device_link_by_expiry",
                     "diag_install_by_day",
                     "diag_recent",
                     "diag_stat_deleted",

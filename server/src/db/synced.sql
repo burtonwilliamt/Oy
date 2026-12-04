@@ -283,6 +283,17 @@ CREATE TABLE IF NOT EXISTS mesh_diag_backfill (
     signature TEXT NOT NULL,
     PRIMARY KEY (node, signature)
 ) WITHOUT ROWID;
+-- Links between a new device and an old one (spec 2.5, db/link.rs): `id` a hash of the link id, `bundle` sealed under a
+-- key made from the id; `key` a v2 link's ML-KEM-1024 public key (NULL for v1). Gone once taken; the leader clears the
+-- expired. Created as attest_challenge is.
+CREATE TABLE IF NOT EXISTS device_link (
+    id BLOB PRIMARY KEY,
+    app TEXT NOT NULL,
+    expires INTEGER NOT NULL,
+    bundle BLOB,
+    key BLOB
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS device_link_by_expiry ON device_link(expires);
 CREATE TRIGGER IF NOT EXISTS reserved_username BEFORE INSERT ON account_name
 WHEN NEW.kind=2 AND EXISTS (SELECT 1 FROM name_reserved WHERE app=NEW.app AND skeleton=CAST(NEW.value AS TEXT))
 BEGIN SELECT RAISE(ABORT,'reserved username'); END;

@@ -36,6 +36,8 @@ struct MurmCluster {
     counting: bool,
     /// A hub that writes nothing into the mesh's statistics (`YO_MESH_STATS=0`: as one of an older release).
     quiet: Option<usize>,
+    /// The vault on (`YO_VAULT=1`): link v2 (spec 2.5).
+    vault: bool,
 }
 
 impl Drop for MurmCluster {
@@ -83,15 +85,20 @@ impl MurmCluster {
 
     /// `start`, its hubs measuring attestation (`attest`).
     async fn start_with(add_devices: bool, attest: bool) -> Self {
-        Self::start_full(add_devices, attest, false, None).await
+        Self::start_full(add_devices, attest, false, None, false).await
+    }
+
+    /// `start` adding devices, with the vault on: links of v1 and v2.
+    async fn start_vault() -> Self {
+        Self::start_full(true, false, false, None, true).await
     }
 
     /// `start`, its hubs flushing their counters every half second, with the admin token `test-admin`.
     async fn start_counting() -> Self {
-        Self::start_full(false, false, true, None).await
+        Self::start_full(false, false, true, None, false).await
     }
 
-    async fn start_full(add_devices: bool, attest: bool, counting: bool, quiet: Option<usize>) -> Self {
+    async fn start_full(add_devices: bool, attest: bool, counting: bool, quiet: Option<usize>, vault: bool) -> Self {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!("yo-murm-test-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -102,7 +109,7 @@ impl MurmCluster {
         assert!(Command::new(bin).env_clear().arg("test-keys").arg(&keys).status().unwrap().success());
         let mesh = format!("test-{}-{seq}", std::process::id());
         let mut cluster =
-            Self { root: root.clone(), hubs: vec![], urls: vec![], add_devices, mesh, attest, counting, quiet };
+            Self { root: root.clone(), hubs: vec![], urls: vec![], add_devices, mesh, attest, counting, quiet, vault };
         // The operator's key (on the operator's machine in a real mesh, never on a node); every config pins it.
         let pin = cluster.operator_key("operator.key");
         for (i, region) in REGIONS.iter().enumerate() {
@@ -215,6 +222,9 @@ impl MurmCluster {
         }
         if self.quiet == Some(i) {
             cmd.env("YO_MESH_STATS", "0");
+        }
+        if self.vault {
+            cmd.env("YO_VAULT", "1");
         }
         match launch {
             Launch::New => {
@@ -1147,6 +1157,74 @@ async fn an_attestation_challenge_issued_at_one_hub_is_open_and_consumed_at_anot
         .query_row("SELECT count(*) FROM attest_challenge WHERE device IS NULL", [], |r| r.get(0))
         .unwrap();
     assert_eq!(rows, 0, "no challenge left open");
+}
+
+/// Links are the mesh's, not a hub's memory (db/link.rs): opened at one hub, answered at a second and taken at a third,
+/// once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_opened_at_one_hub_is_answered_and_taken_at_others() {
+    let cluster = MurmCluster::start(true).await;
+    let [a, b, c] = [&cluster.urls[0], &cluster.urls[1], &cluster.urls[2]];
+    let phone = Phone::register_with_prekeys(a, "linker", [12; 16], 1).await;
+    let opened = reqwest::Client::new().post(format!("{b}{}", api::LINK)).send().await.unwrap();
+    assert_eq!(opened.status(), 200);
+    let path = api::link_path(&opened.text().await.unwrap());
+    let get = |url: &str, wait: u64| reqwest::get(format!("{url}{path}?wait={wait}"));
+    for url in &cluster.urls {
+        assert_eq!(get(url, 0).await.unwrap().status(), 204, "open at {url}");
+    }
+    // The new device already waits at one hub when the old one answers at another.
+    let (taken, put) = tokio::join!(get(c, 20), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        phone.signed(a, reqwest::Method::PUT, &path, vec![5; 64]).await
+    });
+    assert_eq!(put.status(), 204);
+    let taken = taken.unwrap();
+    assert_eq!(taken.status(), 200);
+    assert_eq!(taken.bytes().await.unwrap().as_ref(), [5; 64]);
+    // A copy that has not applied the bundle yet still shows the link open (`204`): gone at every hub once applied.
+    for url in &cluster.urls {
+        let started = std::time::Instant::now();
+        loop {
+            let status = get(url, 0).await.unwrap().status();
+            if status == 404 {
+                break;
+            }
+            assert_eq!(status, 204, "taken once, not again at {url}");
+            assert!(started.elapsed() < Duration::from_secs(5), "still open at {url} after 5 s");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+/// Link v2 (spec 2.5) across the mesh: opened with its ML-KEM key at one hub, the key fetched at a second right after
+/// (a read barrier), the bundle put in there and taken at a third; a v1 link of the same app has no key anywhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_v2_links_key_and_bundle_are_found_at_other_hubs() {
+    let cluster = MurmCluster::start_vault().await;
+    let [a, b, c] = [&cluster.urls[0], &cluster.urls[1], &cluster.urls[2]];
+    let phone = Phone::register_with_prekeys(a, "linkertwo", [13; 16], 1).await;
+    let key = oyip::seal::vault::MailboxKey::from_seed(&[9; 64]).public();
+    let http = reqwest::Client::new();
+    let opened = http.post(format!("{b}{}", api::LINK)).body(key.clone()).send().await.unwrap();
+    assert_eq!(opened.status(), 200);
+    let answer = opened.text().await.unwrap();
+    let id = answer.strip_suffix(".pq").expect("a v2 link");
+    let fetched = reqwest::get(format!("{c}{}", api::link_key_path(id))).await.unwrap();
+    assert_eq!(fetched.status(), 200);
+    assert_eq!(fetched.bytes().await.unwrap().as_ref(), key.as_slice());
+    let path = api::link_path(id);
+    let put = phone.signed(c, reqwest::Method::PUT, &path, vec![6; 2000]).await;
+    assert_eq!(put.status(), 204);
+    let taken = reqwest::get(format!("{a}{path}?wait=10")).await.unwrap();
+    assert_eq!(taken.status(), 200);
+    assert_eq!(taken.bytes().await.unwrap().as_ref(), [6; 2000]);
+    let v1 = http.post(format!("{a}{}", api::LINK)).send().await.unwrap().text().await.unwrap();
+    assert!(!v1.ends_with(".pq"));
+    for url in &cluster.urls {
+        let status = reqwest::get(format!("{url}{}", api::link_key_path(&v1))).await.unwrap().status();
+        assert_eq!(status, 404, "a v1 link has no key at {url}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
