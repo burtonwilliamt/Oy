@@ -94,8 +94,8 @@ This is the setup `oy-deploy add` builds, and the one we recommend.
 
 - **Exposed:** no port for apps. On each node with ingress, `cloudflared` dials out to Cloudflare, and `oy`
   listens on localhost only.
-- **Firewall:** inbound is denied except Tailscale and SSH. SSH takes keys only; set `public_ssh = false` to allow it
-  over Tailscale only (recommended).
+- **Firewall:** inbound is denied except Tailscale and SSH. SSH takes keys only and post-quantum key exchange only
+  (ML-KEM or sntrup761). Set `public_ssh = false` to allow SSH over Tailscale only (recommended).
 - **Cloudflare sees** each request's IP, time and size. Oblivious HTTP hides which account or inbox it is for.
 - **Between nodes:** Murmur's port 7400 is open on Tailscale only, with mutual TLS 1.3 (ML-KEM-1024, ML-DSA-87 node
   keys) inside. A Tailscale ACL that lets only the nodes reach each other is recommended; oy-deploy does not set one.

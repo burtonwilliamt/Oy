@@ -115,9 +115,38 @@ systemctl enable --now unattended-upgrades
         Step("base", "packages", n, packages),
         Step("base", "user yo and directories", n, users),
         Step("base", "SSH by key only", n, ssh),
+        Step("base", "SSH: post-quantum key exchange only", n, pq_kex()),
         Step("base", "firewall: tailnet only" if s.tailscale else "firewall: mesh port from the nodes only", n, firewall),
         Step("base", f"unattended upgrades, reboot at {n.reboot}", n, upgrades),
     ]
+
+
+# The post-quantum hybrid key exchanges sshd may offer, best first: ML-KEM (OpenSSH 9.9+), then sntrup761 (9.0+).
+PQ_KEX = ("mlkem768x25519-sha256", "sntrup761x25519-sha512", "sntrup761x25519-sha512@openssh.com")
+PQ_KEX_FILE = "10-pq-kex.conf"
+
+
+def pq_kex(conf_dir: str = "/etc/ssh/sshd_config.d") -> str:
+    """sshd offers only post-quantum hybrid key exchanges: those of PQ_KEX this OpenSSH knows (`ssh -Q kex`, the same
+    build as sshd), in a drop-in. Unchanged: nothing happens. Changed: `sshd -t` first (refused: the old drop-in back,
+    exit 1), then `systemctl reload ssh`, which keeps every open session (oy-deploy's own connection included). An
+    OpenSSH without any of them (before 9.0) stops the plan: upgrade it, then run again."""
+    f = q(f"{conf_dir}/{PQ_KEX_FILE}")
+    return f"""k=""
+for a in {" ".join(PQ_KEX)}; do ssh -Q kex | grep -qxF "$a" && k="${{k:+$k,}}$a"; done
+[ -n "$k" ] || {{ echo "this OpenSSH offers no post-quantum key exchange (needs 9.0 or later)" >&2; exit 1; }}
+new=$(mktemp); trap 'rm -f "$new" "$new.old"' EXIT
+printf '# oy-deploy: post-quantum hybrid key exchange only\\nKexAlgorithms %s\\n' "$k" > "$new"
+if cmp -s "$new" {f}; then echo "unchanged: $k"; exit 0; fi
+had=false; [ -f {f} ] && cp -p {f} "$new.old" && had=true
+install -D -m 0644 "$new" {f}
+if ! sshd -t; then
+  if $had; then cp -p "$new.old" {f}; else rm -f {f}; fi
+  echo "sshd -t refused the key exchange; left as it was" >&2; exit 1
+fi
+systemctl reload ssh
+echo "KexAlgorithms $k"
+"""
 
 
 def tailscale(s: Settings, n: Node) -> list[Step]:

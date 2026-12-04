@@ -56,7 +56,7 @@ every step with `sudo -n`.
 
 | Phase | On | What |
 |---|---|---|
-| base | new | packages, user `yo`, SSH by key only, ufw (all in on `tailscale0`, SSH public unless `public_ssh = false`), unattended-upgrades for every origin with a reboot time per node (staggered 20 min, so two nodes never reboot together) |
+| base | new | packages, user `yo`, SSH by key only and with post-quantum hybrid key exchange only (ML-KEM, else sntrup761: what the node's OpenSSH knows; `sshd -t` before the reload, which keeps open sessions; your own `ssh` needs OpenSSH 9.0 or later), ufw (all in on `tailscale0`, SSH public unless `public_ssh = false`), unattended-upgrades for every origin with a reboot time per node (staggered 20 min, so two nodes never reboot together) |
 | tailscale | new | install, `tailscale up --auth-key=file:…` (a file in `/run`, removed at once), hostname = node id |
 | node | new | `/opt/yo/oy`, `/etc/yo/hub.toml` (Oy: listen, `[limits]`, modules), `/etc/yo/murmur.toml` (`[node]`, `[cluster]` mesh, operator keys, voters and the other nodes as seeds, the tables of [`server/murmur.toml`](server/murmur.toml)), the keys (`hub.key`, `server.cert`, `zk.params`, `ohttp.key`, copied from the existing node), `oy.service` |
 | join | new | `oy node-key new` as user `yo` (a key there from a try before is kept): its key id |
