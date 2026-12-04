@@ -260,8 +260,18 @@ pub fn seal(
     storage: &Storage,
     nonce: impl FnOnce() -> [u8; 12],
 ) -> Result<Vec<u8>, crate::Error> {
+    seal_under(&key(account_secret), user_id, storage, nonce)
+}
+
+/// `seal` under `key`: an account with a vault seals under `seal::vault::storage_key` (spec 2.6), the same aad.
+pub fn seal_under(
+    key: &[u8; 32],
+    user_id: &[u8],
+    storage: &Storage,
+    nonce: impl FnOnce() -> [u8; 12],
+) -> Result<Vec<u8>, crate::Error> {
     let plain = serde_json::to_vec(storage).expect("storage encodes");
-    seal_padded(&key(account_secret), &[&b"yo storage v1"[..], user_id].concat(), &plain, nonce)
+    seal_padded(key, &[&b"yo storage v1"[..], user_id].concat(), &plain, nonce)
 }
 
 pub fn open(account_secret: &[u8; 32], user_id: &[u8], sealed: &[u8]) -> Result<Storage, crate::Error> {

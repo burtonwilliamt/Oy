@@ -13,3 +13,5 @@ oyip = { path = "../../protocol" }
 tokio = { workspace = true }
 reqwest = { workspace = true, features = ["blocking"] }
 zkgroup = { workspace = true }
+# The vault's ML-DSA-87 against a second implementation (the hub's TLS library), both ways.
+aws-lc-rs = "=1.19.0"

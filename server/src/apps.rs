@@ -189,6 +189,10 @@ fn digest(configs: &[AppConfig]) -> String {
             c.play_keys.as_ref().map(|k| hash(&[&k.decrypt[..], &k.verify].concat())).unwrap_or_default(),
             c.push_text,
         );
+        // Only when on: an app without the vault keeps the digest it had before the setting.
+        if c.vault {
+            text += "vault\n";
+        }
     }
     oyip::b64(&oyip::sha256(text.as_bytes()))
 }

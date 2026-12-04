@@ -24,6 +24,19 @@ mod compact {
         }
     }
 
+    pub mod bytes_option {
+        use super::*;
+        pub fn serialize<S: Serializer>(value: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
+            match value {
+                Some(bytes) => s.serialize_some(&oyip::b64(bytes)),
+                None => s.serialize_none(),
+            }
+        }
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
+            Option::<String>::deserialize(d)?.map(super::bytes::<D>).transpose()
+        }
+    }
+
     pub mod list {
         use super::*;
         pub fn serialize<S: Serializer>(value: &VecDeque<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
@@ -181,6 +194,10 @@ pub struct Registering {
     /// The unsigned challenge the registration's attestation is over, named in `Yo-Attest-Challenge` (spec 4.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attest_challenge: Option<String>,
+    /// For an account with a vault (spec 2.6): the door or admit token that lets this device in, and its hub password
+    /// (`Yo-Door` or `Yo-Admit`, `Yo-Password`). Gone with the registration.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vault_headers: Vec<(String, String)>,
 }
 
 /// A message for one user, waiting for the hub to take it (spec 3.2).
@@ -382,6 +399,26 @@ pub struct State<C> {
     /// This account declared itself one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bot: bool,
+    /// The account's vault as this device holds it (spec 2.6): its key, serial and the identity's seed. None: the
+    /// account has none yet, or this device cannot open it (yet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<crate::vault::Held>,
+    /// This device's mailbox (ML-KEM-1024 seed, 64 bytes), made once: the vault key is sealed to it.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "compact::bytes_option")]
+    pub mailbox_seed: Option<Vec<u8>>,
+    /// The device's hub password (spec 2.6): it signs in with it inside OHTTP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_password: Option<[u8; 32]>,
+    /// The highest roster serial this device saw: an older one is the hub going back (spec 2.6).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub roster_serial: u64,
+    /// Registered through a door: this device still has to take its place in the vault (`vault_after_registration`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vault_join_due: bool,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl<C: AppContent> State<C> {
@@ -403,6 +440,8 @@ impl<C> Drop for State<C> {
         self.account_secret.zeroize();
         self.auth_secret.zeroize();
         self.legacy_storage_key.zeroize();
+        self.mailbox_seed.zeroize();
+        self.hub_password.zeroize();
     }
 }
 

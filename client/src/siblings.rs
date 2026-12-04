@@ -68,8 +68,12 @@ impl<C: AppContent> Client<C> {
 
     /// Removes another device of this account at the hub (by its number): it gets `410` from then on and forgets
     /// what it held. `Refused(404)`: none of that number; `Refused(400)`: this device itself.
+    /// With the vault (spec 2.6) it goes with a new vault key it never sees, and the roster without it.
     pub fn remove_device(&mut self, number: u8) -> Result<()> {
-        expect(self.signed("DELETE", &api::device_path(number), &[])?, status::NO_CONTENT)?;
+        match self.state.vault.is_some() {
+            true => self.remove_device_with_new_key(number)?,
+            false => drop(expect(self.signed("DELETE", &api::device_path(number), &[])?, status::NO_CONTENT)?),
+        }
         // Asked again with the next roster refresh: its sessions go then.
         if let Some(gone) = self.state.siblings.iter().find(|d| d.slot == number).map(|d| d.key) {
             self.retire_sibling(gone);

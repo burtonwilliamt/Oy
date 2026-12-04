@@ -30,6 +30,7 @@ enabled = false
 [apps.yo]
 min_build = ["ios/202611140619", "android/12"]
 link = false
+vault = false                 # the account's vault and doors (spec 2.6); off: its routes are 404, nothing changes
 
 [apps.yo.names]
 min = 3

@@ -1,0 +1,791 @@
+//! The account's vault on this device (spec 2.6): the one-time migration of an account from before, restoring through
+//! a door (recovery key, passkey, synced keychain), doors added and replaced, the signed roster, devices taken out
+//! with a new vault key, and the hub password.
+//!
+//! The hub holds the sealed vault, the mailboxes and the roster; a device holds the vault key, the identity's seed,
+//! its own mailbox seed and its hub password, all in its state (under the state key). Every write goes through
+//! `write_vault`: read what the hub has, check it (the binding, the roster's signature, a serial not older than seen),
+//! change it, seal the vault key to every mailbox again, sign the new roster, write with the serial; `409` reads again.
+
+use super::*;
+use ml_dsa::{MlDsa87, SigningKey};
+use oyip::net::vault::{self as wire, Mailbox, VaultState, VaultWrite};
+use oyip::seal::vault::{self as seal, Contents, DoorNote, DoorSecret, MailboxKey, Roster, RosterDevice, RosterDoor};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
+
+/// Writes tried before a vault change gives up (each `409` reads the hub's again).
+const WRITE_TRIES: usize = 4;
+
+/// The vault as this device holds it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Held {
+    pub key: [u8; 32],
+    pub serial: u64,
+    pub contents: Contents,
+    /// Until when (wall ms) a device the roster does not list yet may be taken in: one this device let in (`admit`).
+    #[serde(default)]
+    pub admitting_until: u64,
+}
+
+impl std::fmt::Debug for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Held").field("serial", &self.serial).finish_non_exhaustive()
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+/// The account identity (ML-DSA-87, FIPS 204) from its seed: it signs the roster and the binding.
+pub struct Identity(SigningKey<MlDsa87>);
+
+impl Identity {
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        Identity(SigningKey::from_seed(&(*seed).into()))
+    }
+
+    /// Its public key, `seal::vault::IDENTITY_KEY_LEN` bytes.
+    pub fn public(&self) -> Vec<u8> {
+        use ml_dsa::signature::Keypair;
+        self.0.verifying_key().encode().to_vec()
+    }
+
+    /// ML-DSA-87, pure, empty context, hedged (fresh randomness with every signature).
+    pub fn sign(&self, message: &[u8]) -> Vec<u8> {
+        let rnd: [u8; 32] = identity::random();
+        self.0.expanded_key().sign_internal(&[&[0, 0], message], &rnd.into()).encode().to_vec()
+    }
+}
+
+/// What the migration did (`Client::migrate_to_vault`).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Migrated {
+    /// The hub keeps no vaults for this app: nothing changed; asked again later.
+    NotOffered,
+    /// This device made the account's vault. The app writes the keychain door's secret into the synced keychain
+    /// item (`keychain::Item::door`) in place of the account key; only then is the old item gone.
+    Made { keychain: [u8; 32] },
+    /// Another device of the account made it first: this device's mailbox waits for it (`vault_sync`).
+    Waiting,
+    /// This device holds the vault already.
+    Done,
+}
+
+/// How the person's ways back stand (spec 2.6, backup status).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupStatus {
+    /// No vault: the account is from before, or this device cannot open it yet.
+    None,
+    /// A confirmed recovery key or a passkey: nothing to say.
+    Safe,
+    /// Only the synced keychain: "add a second way back".
+    KeychainOnly,
+    /// No door at all: only this device.
+    OnlyThisDevice,
+}
+
+/// A vault opened through a door (`Client::open_door`), for a new device to register with.
+pub struct Opened {
+    pub user_id: UserId,
+    pub username: String,
+    pub(crate) key: [u8; 32],
+    pub(crate) serial: u64,
+    pub(crate) contents: Contents,
+}
+
+impl Opened {
+    /// The libsignal account key's secret from the vault.
+    pub fn account_secret(&self) -> [u8; 32] {
+        self.contents.account_secret.as_slice().try_into().expect("checked when opened")
+    }
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+/// A change to the vault, made by `write_vault` on the state the hub has.
+#[derive(Default)]
+struct Change {
+    /// A new vault key: on a new recovery key, a device taken out, a device in through a door.
+    new_key: bool,
+    /// Doors to add (a door of the same kind goes).
+    add_doors: Vec<DoorSecret>,
+    /// A device to take out, by its number.
+    remove: Option<u8>,
+    /// Doors to mark confirmed, by kind.
+    confirm: Vec<u8>,
+    /// The recovery key to keep in the vault (a new one replaces it).
+    recovery_key: Option<String>,
+}
+
+fn vault_error(_: oyip::Error) -> Error {
+    Error::Protocol("vault")
+}
+
+impl<C: AppContent> Client<C> {
+    // ---- what the app asks ----
+
+    /// Whether the hub keeps vaults for this app (`/.well-known/yo-hub` names `vault`, spec 2.6): only then does an
+    /// app migrate or show doors. A hub before it, or without it on: `false`. Discovery: the direct transport, not
+    /// OHTTP (spec 4.1).
+    pub fn vault_offered(transport: &dyn Transport) -> Result<bool> {
+        let response = transport.request("GET", api::FEATURES_PATH, &[], &[]).map_err(Error::Network)?;
+        if response.status != status::OK {
+            return Ok(false);
+        }
+        let features: serde_json::Value = serde_json::from_slice(&response.body).unwrap_or_default();
+        Ok(features["vault"] == true)
+    }
+
+    /// Whether this device holds the account's vault.
+    pub fn has_vault(&self) -> bool {
+        self.state.vault.is_some()
+    }
+
+    /// The doors the vault notes (spec 2.6): kind, when made, confirmed.
+    pub fn vault_doors(&self) -> Vec<DoorNote> {
+        self.state.vault.as_ref().map(|held| held.contents.doors.clone()).unwrap_or_default()
+    }
+
+    /// The recovery key the vault keeps, to show it again.
+    pub fn vault_recovery_key(&self) -> Option<String> {
+        self.state.vault.as_ref().and_then(|held| held.contents.recovery_key.clone())
+    }
+
+    /// How the ways back stand. `cloud_signed_in`: the platform says an iCloud / Google account is signed in (the
+    /// keychain door counts only then, and only as "probably").
+    pub fn backup_status(&self, cloud_signed_in: bool) -> BackupStatus {
+        let Some(held) = &self.state.vault else { return BackupStatus::None };
+        let doors = &held.contents.doors;
+        let has = |kind: u8, confirmed: bool| doors.iter().any(|d| d.kind == kind && (d.confirmed || !confirmed));
+        if has(wire::DOOR_RECOVERY_KEY, true) || has(wire::DOOR_PASSKEY, false) {
+            BackupStatus::Safe
+        } else if has(wire::DOOR_KEYCHAIN, false) && (cloud_signed_in || has(wire::DOOR_KEYCHAIN, true)) {
+            BackupStatus::KeychainOnly
+        } else {
+            BackupStatus::OnlyThisDevice
+        }
+    }
+
+    // ---- the migration (one time, from an account of before) ----
+
+    /// The one-time step from before the vault (spec 2.6): this device makes the vault (a new identity bound to the
+    /// account key, a random vault key, the keychain door, the recovery key's door when it is given), writes it,
+    /// checks at the hub that it is there and opens through the keychain door, and sets its hub password. Fails:
+    /// nothing changed here, the next start tries again. Another device was first: this one waits for it.
+    pub fn migrate_to_vault(&mut self, recovery_key: Option<&str>) -> Result<Migrated> {
+        if self.state.vault.is_some() {
+            return Ok(Migrated::Done);
+        }
+        let Some(found) = self.vault_get()? else { return Ok(Migrated::NotOffered) };
+        if let Some(state) = found {
+            self.check_state(&state)?;
+            self.offer_mailbox()?;
+            return Ok(Migrated::Waiting);
+        }
+        let pool = match recovery_key {
+            Some(text) => Some(oyip::seal::backup::parse_recovery_key(text).ok_or(Error::Protocol("recovery key"))?),
+            None => None,
+        };
+        let user = user_bytes(&self.state.user_id)?;
+        let username = self.state.username.clone().unwrap_or_default();
+        let identity_seed: [u8; 32] = identity::random();
+        let identity = Identity::from_seed(&identity_seed);
+        let keychain: [u8; 32] = identity::random();
+        let mut contents = Contents::new(&self.state.account_secret, &identity_seed, &username);
+        contents.recovery_key = pool.as_ref().map(|p| p.to_string());
+        let mut doors = vec![DoorSecret::keychain(&keychain)];
+        doors.extend(pool.as_ref().map(DoorSecret::recovery_key));
+        let now = wall_ms();
+        for door in &doors {
+            contents.doors.push(DoorNote {
+                kind: door.kind,
+                id: door.id().to_vec(),
+                created_ms: now,
+                confirmed: false,
+            });
+        }
+        let mut held = Held { key: identity::random(), serial: 1, contents, admitting_until: 0 };
+        // The binding: the account key and the new identity vouch for each other.
+        let binding = encode(&seal::Binding {
+            format: seal::FORMAT,
+            user_id: user,
+            account_key: self.my_account_key(),
+            identity_key: identity.public().into(),
+            created_ms: now,
+        });
+        let message = seal::binding_to_be_signed(&binding);
+        let account = identity::account_pair(&self.state.account_secret)?;
+        let bound = wire::BoundIdentity {
+            binding: binding.into(),
+            by_account_key: identity::sign(&account, &message).to_vec().into(),
+            by_identity: identity.sign(&message).into(),
+        };
+        let mine = self.mailbox_key();
+        let devices = self.account_devices()?;
+        let mut mailboxes = Vec::new();
+        let mut roster_devices = Vec::new();
+        for key in devices {
+            match key == self.state.device_key {
+                true => {
+                    mailboxes.push(self.mailbox_for(
+                        &user,
+                        wire::MAILBOX_DEVICE,
+                        &key,
+                        &mine.public(),
+                        &[],
+                        &held.key,
+                    )?);
+                    roster_devices.push(RosterDevice { device_key: key, mailbox: sha256(&mine.public()) });
+                }
+                // A sibling from before: listed, its mailbox comes when it offers one (`vault_sync`).
+                false => roster_devices.push(RosterDevice { device_key: key, mailbox: [0; 32] }),
+            }
+        }
+        let mut roster_doors = Vec::new();
+        for door in &doors {
+            let public = door.mailbox().public();
+            mailboxes.push(self.mailbox_for(&user, door.kind, &door.id(), &public, &door.verifier(), &held.key)?);
+            roster_doors.push(RosterDoor { kind: door.kind, id: door.id(), mailbox: sha256(&public) });
+        }
+        let roster =
+            Roster { format: seal::FORMAT, user_id: user, serial: 1, devices: roster_devices, doors: roster_doors };
+        let write = VaultWrite {
+            replaces: 0,
+            vault: seal::seal_vault(&held.key, &user, 1, &held.contents, identity::random()).map_err(vault_error)?,
+            roster: sign_roster(&identity, &roster),
+            identity: Some(bound),
+            mailboxes,
+            remove: None,
+        };
+        let response = self.signed("PUT", wire::VAULT, &encode(&write))?;
+        match response.status {
+            status::NO_CONTENT => {}
+            // Another device of the account was first: its vault is the account's.
+            status::CONFLICT => {
+                self.offer_mailbox()?;
+                return Ok(Migrated::Waiting);
+            }
+            _ => return Err(refused(&response)),
+        }
+        // Checked: at the hub, and it opens through the keychain door alone (what a new phone has).
+        let opened = Self::open_door(self.transport.as_ref(), &DoorSecret::keychain(&keychain))?;
+        if opened.key != held.key || opened.contents != held.contents || opened.user_id != user {
+            return Err(Error::Protocol("vault"));
+        }
+        self.set_hub_password()?;
+        held.serial = opened.serial;
+        self.state.roster_serial = held.serial;
+        self.state.vault = Some(held);
+        // The storage goes under the vault's key with the next write.
+        self.state.storage_dirty = true;
+        self.persist()?;
+        let _ = self.sync_storage_quietly();
+        Ok(Migrated::Made { keychain })
+    }
+
+    // ---- keeping up ----
+
+    /// Brings this device's vault in line with the hub's: a newer vault key opened from its own mailbox, a device it
+    /// let in (or a sibling the roster lists without a mailbox) given the vault key. Nothing to do: nothing asked.
+    pub fn vault_sync(&mut self) -> Result<()> {
+        let Some(Some(state)) = self.vault_get()? else { return Ok(()) };
+        let roster = self.check_state(&state)?;
+        let user = user_bytes(&self.state.user_id)?;
+        let me = self.state.device_key;
+        if let Some(mine) = state.mailboxes.iter().find(|m| m.kind == wire::MAILBOX_DEVICE && m.id.as_slice() == me) {
+            let key =
+                self.mailbox_key().open_key(&user, &me, mine.sealed_key.as_slice()).ok_or(Error::Protocol("vault"))?;
+            let contents = seal::open_vault(&key, &user, &state.vault).map_err(vault_error)?;
+            let changed =
+                self.state.vault.as_ref().is_none_or(|held| held.key != *key || held.serial != state.vault.serial);
+            if changed {
+                let admitting_until = self.state.vault.as_ref().map_or(0, |held| held.admitting_until);
+                self.state.vault = Some(Held { key: *key, serial: state.vault.serial, contents, admitting_until });
+                self.persist()?;
+            }
+        } else if self.state.vault.is_none() {
+            // Not in yet: the mailbox offered again (a newer hub may have dropped it), for a vault holder.
+            return self.offer_mailbox();
+        }
+        // Devices waiting for the key that this device may let in.
+        let now = wall_ms();
+        let admitting = self.state.vault.as_ref().is_some_and(|held| now < held.admitting_until);
+        let welcome = state.pending.iter().any(|p| {
+            let listed = roster.devices.iter().any(|d| d.device_key == p.device_key && d.mailbox == [0; 32]);
+            listed || (admitting && !roster.devices.iter().any(|d| d.device_key == p.device_key))
+        });
+        if welcome {
+            self.write_vault(Change::default())?;
+        }
+        Ok(())
+    }
+
+    /// `vault_sync` where it is a side matter: failures wait for the next call.
+    pub(crate) fn vault_sync_quietly(&mut self) {
+        if let Err(error) = self.vault_sync() {
+            self.note(format!("vault: {error}"));
+        }
+    }
+
+    /// For tests: the vault key this device holds.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn vault_key_for_tests(&self) -> Option<[u8; 32]> {
+        self.state.vault.as_ref().map(|held| held.key)
+    }
+
+    /// For tests: the hub's vault of this account, as `GET /v1/vault` gives it (`None`: none yet).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn vault_state_for_tests(&mut self) -> Result<Option<VaultState>> {
+        self.vault_get()?.ok_or(Error::Refused(status::NOT_FOUND))
+    }
+
+    /// For tests: the hub password.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hub_password_for_tests(&self) -> Option<[u8; 32]> {
+        self.state.hub_password
+    }
+
+    /// The storage key while this device holds the vault (spec 4.3 under 2.6).
+    pub(crate) fn vault_storage_key(&self) -> Option<[u8; 32]> {
+        self.state.vault.as_ref().map(|held| seal::storage_key(&held.key))
+    }
+
+    // ---- doors ----
+
+    /// Adds the recovery key's door, replacing the one before, under a new vault key (spec 2.6: every recovery key
+    /// change), and keeps the recovery key in the vault.
+    pub fn set_recovery_key_door(&mut self, recovery_key: &str) -> Result<()> {
+        let pool = oyip::seal::backup::parse_recovery_key(recovery_key).ok_or(Error::Protocol("recovery key"))?;
+        self.write_vault(Change {
+            new_key: true,
+            add_doors: vec![DoorSecret::recovery_key(&pool)],
+            recovery_key: Some(pool.to_string()),
+            ..Change::default()
+        })
+    }
+
+    /// Adds a passkey's door (its PRF output), replacing a passkey door before.
+    pub fn set_passkey_door(&mut self, prf: &[u8]) -> Result<()> {
+        self.write_vault(Change { add_doors: vec![DoorSecret::passkey(prf)], ..Change::default() })
+    }
+
+    /// A new keychain door (a compromised cloud account: only this door changes). Its secret, for the item.
+    pub fn renew_keychain_door(&mut self) -> Result<[u8; 32]> {
+        let secret: [u8; 32] = identity::random();
+        self.write_vault(Change {
+            add_doors: vec![DoorSecret::keychain(&secret)],
+            new_key: true,
+            ..Change::default()
+        })?;
+        Ok(secret)
+    }
+
+    /// The person confirmed a door: typed part of the recovery key back, saved its code (spec 2.6).
+    pub fn confirm_door(&mut self, kind: u8) -> Result<()> {
+        self.write_vault(Change { confirm: vec![kind], ..Change::default() })
+    }
+
+    // ---- devices ----
+
+    /// Takes device `number` out of the account: a new vault key it never sees, the roster without it, and the hub
+    /// removes it (spec 2.6).
+    pub(crate) fn remove_device_with_new_key(&mut self, number: u8) -> Result<()> {
+        self.write_vault(Change { new_key: true, remove: Some(number), ..Change::default() })
+    }
+
+    /// A new vault key (on suspicion): every mailbox gets it, nothing else changes.
+    pub fn rekey_vault(&mut self) -> Result<()> {
+        self.write_vault(Change { new_key: true, ..Change::default() })
+    }
+
+    /// An admit token for a device this one links (spec 2.6): it registers with it (`Yo-Admit`), and this device
+    /// lets it into the vault for the next `ADMIT_MS` (`vault_sync`).
+    pub fn admit_device(&mut self) -> Result<[u8; 32]> {
+        let token: [u8; 32] = identity::random();
+        let response = self.signed("POST", wire::VAULT_ADMIT, &sha256(&token))?;
+        expect(response, status::NO_CONTENT)?;
+        let held = self.state.vault.as_mut().ok_or(Error::Protocol("no vault"))?;
+        held.admitting_until = wall_ms() + wire::ADMIT_MS;
+        self.persist()?;
+        Ok(token)
+    }
+
+    // ---- a new device ----
+
+    /// Opens the vault behind a door (spec 2.6): the account, its username and the vault, checked against the bound
+    /// identity and its roster. `NoSuchAccount`: no such door, or the token does not open it.
+    pub fn open_door(transport: &dyn Transport, door: &DoorSecret) -> Result<Opened> {
+        let token = door.token();
+        let headers = [(wire::HEADER_DOOR_TOKEN.to_owned(), oyip::b64(&*token))];
+        let response = transport.request("GET", &wire::door_path(&door.id()), &headers, &[]).map_err(Error::Network)?;
+        let response = match response.status {
+            status::NOT_FOUND => return Err(Error::NoSuchAccount),
+            _ => expect(response, status::OK)?,
+        };
+        let open: wire::DoorOpen = decode(&response.body)?;
+        let state = &open.state;
+        let binding = seal::verify_binding(&state.identity).map_err(vault_error)?;
+        let roster = seal::verify_roster(binding.identity_key.as_slice(), &state.roster).map_err(vault_error)?;
+        if binding.user_id != state.user_id
+            || roster.user_id != state.user_id
+            || roster.serial != state.vault.serial
+            || !roster.doors.iter().any(|d| d.kind == door.kind && d.id == door.id())
+        {
+            return Err(Error::Protocol("vault"));
+        }
+        let mailbox = state
+            .mailboxes
+            .iter()
+            .find(|m| m.kind == door.kind && m.id.as_slice() == door.id())
+            .ok_or(Error::Protocol("vault"))?;
+        let key = door
+            .mailbox()
+            .open_key(&state.user_id, &door.id(), mailbox.sealed_key.as_slice())
+            .ok_or(Error::Protocol("vault"))?;
+        let contents = seal::open_vault(&key, &state.user_id, &state.vault).map_err(vault_error)?;
+        let secret: [u8; 32] = contents.account_secret.as_slice().try_into().map_err(|_| Error::Protocol("vault"))?;
+        if identity::public_of(&secret) != binding.account_key || contents.identity_seed.len() != 32 {
+            return Err(Error::Protocol("vault"));
+        }
+        if Identity::from_seed(contents.identity_seed.as_slice().try_into().expect("32")).public()
+            != binding.identity_key.as_slice()
+        {
+            return Err(Error::Protocol("vault"));
+        }
+        Ok(Opened {
+            user_id: state.user_id,
+            username: String::from_utf8_lossy(open.username.as_slice()).into_owned(),
+            key: *key,
+            serial: state.vault.serial,
+            contents,
+        })
+    }
+
+    /// Registers this device through a door (spec 2.6): the account opened by `open_door`, `Yo-Door` and a new hub
+    /// password with the registration, saved to `store` before it leaves; once in, this device takes its place in the
+    /// vault under a new vault key (the replaced device never sees it). The door is marked confirmed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_through_door(
+        transport: Arc<dyn Transport>,
+        store: Arc<dyn Store<C>>,
+        key: [u8; 32],
+        opened: Opened,
+        door: &DoorSecret,
+        name: Option<String>,
+        push: Push,
+    ) -> Result<Client<C>> {
+        let secret = opened.account_secret();
+        let mut client = Client::registering(transport, &opened.username, Some(secret), None, name, push, None)?;
+        let password: [u8; 32] = identity::random();
+        let token = door.token();
+        let pending = client.state.registering.as_mut().expect("registering");
+        pending.vault_headers = vec![
+            (wire::HEADER_DOOR.to_owned(), format!("{}.{}", oyip::b64(&door.id()), oyip::b64(&*token))),
+            (wire::HEADER_PASSWORD.to_owned(), oyip::b64(&password)),
+        ];
+        client.state.hub_password = Some(password);
+        let mut contents = opened.contents.clone();
+        for note in contents.doors.iter_mut().filter(|d| d.kind == door.kind && d.id == door.id()) {
+            note.confirmed = true;
+        }
+        client.state.vault = Some(Held { key: opened.key, serial: opened.serial, contents, admitting_until: 0 });
+        client.state.roster_serial = opened.serial;
+        client.state.vault_join_due = true;
+        client.persist_to(store, key)?;
+        client.finish_registration()?;
+        Ok(client)
+    }
+
+    /// Registers this device with an admit token from a signed-in device of the account (linking, spec 2.5, 2.6),
+    /// and offers its mailbox for that device to let it into the vault.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_admitted(
+        transport: Arc<dyn Transport>,
+        store: Arc<dyn Store<C>>,
+        key: [u8; 32],
+        username: &str,
+        account_secret: [u8; 32],
+        admit: [u8; 32],
+        name: Option<String>,
+        push: Push,
+    ) -> Result<Client<C>> {
+        let mut client = Client::registering(transport, username, Some(account_secret), None, name, push, None)?;
+        let password: [u8; 32] = identity::random();
+        let pending = client.state.registering.as_mut().expect("registering");
+        pending.vault_headers = vec![
+            (wire::HEADER_ADMIT.to_owned(), oyip::b64(&admit)),
+            (wire::HEADER_PASSWORD.to_owned(), oyip::b64(&password)),
+        ];
+        client.state.hub_password = Some(password);
+        client.persist_to(store, key)?;
+        client.finish_registration()?;
+        client.offer_mailbox()?;
+        Ok(client)
+    }
+
+    /// After a registration through a door: this device in the roster with its mailbox, under a new vault key.
+    pub(crate) fn vault_after_registration(&mut self) -> Result<()> {
+        if !self.state.vault_join_due {
+            return Ok(());
+        }
+        self.write_vault(Change { new_key: true, ..Change::default() })?;
+        self.state.vault_join_due = false;
+        self.persist()
+    }
+
+    // ---- the parts ----
+
+    /// `GET /v1/vault`: `None` the hub keeps no vaults (`404`), `Some(None)` none yet, else the state.
+    fn vault_get(&mut self) -> Result<Option<Option<VaultState>>> {
+        let response = self.signed("GET", wire::VAULT, &[])?;
+        match response.status {
+            status::NOT_FOUND => Ok(None),
+            status::NO_CONTENT => Ok(Some(None)),
+            status::OK => Ok(Some(Some(decode(&response.body)?))),
+            _ => Err(refused(&response)),
+        }
+    }
+
+    /// The hub's vault checked: bound to this account's key, the roster signed by that identity, for this user, at
+    /// the vault's serial and not older than this device saw. The roster.
+    fn check_state(&mut self, state: &VaultState) -> Result<Roster> {
+        let user = user_bytes(&self.state.user_id)?;
+        let binding = seal::verify_binding(&state.identity).map_err(vault_error)?;
+        if binding.user_id != user || state.user_id != user || binding.account_key != self.my_account_key() {
+            return Err(Error::Protocol("vault"));
+        }
+        let roster = seal::verify_roster(binding.identity_key.as_slice(), &state.roster).map_err(vault_error)?;
+        if roster.user_id != user || roster.serial != state.vault.serial || roster.serial < self.state.roster_serial {
+            return Err(Error::Protocol("vault roster"));
+        }
+        if !seal::mailboxes_match(&roster, &state.mailboxes) {
+            return Err(Error::Protocol("vault mailboxes"));
+        }
+        if let Some(held) = &self.state.vault {
+            if Identity::from_seed(held.contents.identity_seed.as_slice().try_into().expect("32")).public()
+                != binding.identity_key.as_slice()
+            {
+                return Err(Error::Protocol("vault identity"));
+            }
+        }
+        self.state.roster_serial = roster.serial;
+        Ok(roster)
+    }
+
+    /// The change made to the hub's vault and written, read again on `409`.
+    fn write_vault(&mut self, change: Change) -> Result<()> {
+        let user = user_bytes(&self.state.user_id)?;
+        // The storage read under the key of now before a new one: a device just in through a door has not read it.
+        if change.new_key && !self.state.storage_fetched {
+            self.sync_storage_quietly()?;
+        }
+        for _ in 0..WRITE_TRIES {
+            let state = self.vault_get()?.flatten().ok_or(Error::Protocol("no vault"))?;
+            let roster = self.check_state(&state)?;
+            let held = self.state.vault.as_ref().ok_or(Error::Protocol("no vault"))?;
+            let me = self.state.device_key;
+            // The hub's vault is newer than this device's (a sibling wrote): its contents, opened from its mailbox.
+            let (key, mut contents) = match state.mailboxes.iter().find(|m| m.kind == 0 && m.id.as_slice() == me) {
+                Some(mine) if state.vault.serial != held.serial => {
+                    let key = self.mailbox_key().open_key(&user, &me, mine.sealed_key.as_slice());
+                    let key = key.ok_or(Error::Protocol("vault"))?;
+                    (*key, seal::open_vault(&key, &user, &state.vault).map_err(vault_error)?)
+                }
+                _ => (held.key, held.contents.clone()),
+            };
+            let key = if change.new_key { identity::random() } else { key };
+            let seed: [u8; 32] = contents.identity_seed.as_slice().try_into().map_err(|_| Error::Protocol("vault"))?;
+            let identity = Identity::from_seed(&seed);
+            let now = wall_ms();
+            // Doors: the hub's, those of a kind added now replaced.
+            let mut doors: Vec<DoorParts> = state
+                .mailboxes
+                .iter()
+                .filter(|m| m.kind != wire::MAILBOX_DEVICE && !change.add_doors.iter().any(|d| d.kind == m.kind))
+                .map(|m| {
+                    (m.kind, m.id.as_slice().to_vec(), m.public_key.as_slice().to_vec(), m.verifier.as_slice().to_vec())
+                })
+                .collect();
+            contents.doors.retain(|note| doors.iter().any(|(kind, id, _, _)| *kind == note.kind && *id == note.id));
+            for door in &change.add_doors {
+                doors.push((door.kind, door.id().to_vec(), door.mailbox().public(), door.verifier().to_vec()));
+                contents.doors.push(DoorNote {
+                    kind: door.kind,
+                    id: door.id().to_vec(),
+                    created_ms: now,
+                    confirmed: false,
+                });
+            }
+            for note in contents.doors.iter_mut().filter(|n| change.confirm.contains(&n.kind)) {
+                note.confirmed = true;
+            }
+            if let Some(recovery_key) = &change.recovery_key {
+                contents.recovery_key = Some(recovery_key.clone());
+            }
+            // Devices: the account's at the hub, without the one going; each with its mailbox where it has one.
+            let gone = match change.remove {
+                Some(number) => Some(self.device_key_of_number(number)?),
+                None => None,
+            };
+            let admitting = self.state.vault.as_ref().is_some_and(|held| now < held.admitting_until);
+            let mut mailboxes = Vec::new();
+            let mut roster_devices = Vec::new();
+            for device in self.account_devices()?.into_iter().filter(|d| Some(*d) != gone) {
+                let listed = roster.devices.iter().find(|d| d.device_key == device);
+                let public = if device == me {
+                    Some(self.mailbox_key().public())
+                } else if let Some(m) = state.mailboxes.iter().find(|m| m.kind == 0 && m.id.as_slice() == device) {
+                    Some(m.public_key.as_slice().to_vec())
+                } else {
+                    // A sibling the roster lists without a mailbox, or one this device let in just now.
+                    let welcome = listed.is_some_and(|d| d.mailbox == [0; 32]) || (listed.is_none() && admitting);
+                    state
+                        .pending
+                        .iter()
+                        .find(|p| p.device_key == device && welcome)
+                        .map(|p| p.public_key.as_slice().to_vec())
+                };
+                match public {
+                    Some(public) => {
+                        mailboxes.push(self.mailbox_for(&user, wire::MAILBOX_DEVICE, &device, &public, &[], &key)?);
+                        roster_devices.push(RosterDevice { device_key: device, mailbox: sha256(&public) });
+                    }
+                    None => roster_devices.push(RosterDevice { device_key: device, mailbox: [0; 32] }),
+                }
+            }
+            let mut roster_doors = Vec::new();
+            for (kind, id, public, verifier) in &doors {
+                mailboxes.push(self.mailbox_for(&user, *kind, id, public, verifier, &key)?);
+                let id: [u8; wire::DOOR_ID_LEN] = id.as_slice().try_into().map_err(|_| Error::Protocol("vault"))?;
+                roster_doors.push(RosterDoor { kind: *kind, id, mailbox: sha256(public) });
+            }
+            let serial = state.vault.serial + 1;
+            let roster =
+                Roster { format: seal::FORMAT, user_id: user, serial, devices: roster_devices, doors: roster_doors };
+            let write = VaultWrite {
+                replaces: state.vault.serial,
+                vault: seal::seal_vault(&key, &user, serial, &contents, identity::random()).map_err(vault_error)?,
+                roster: sign_roster(&identity, &roster),
+                identity: None,
+                mailboxes,
+                remove: change.remove,
+            };
+            let response = self.signed("PUT", wire::VAULT, &encode(&write))?;
+            match response.status {
+                status::NO_CONTENT => {
+                    let admitting_until = self.state.vault.as_ref().map_or(0, |held| held.admitting_until);
+                    let rekeyed = self.state.vault.as_ref().is_none_or(|held| held.key != key);
+                    self.state.vault = Some(Held { key, serial, contents, admitting_until });
+                    self.state.roster_serial = serial;
+                    // The storage under the new vault key at once: the old key opens nothing new.
+                    if rekeyed {
+                        self.state.storage_dirty = true;
+                    }
+                    self.persist()?;
+                    if rekeyed {
+                        let _ = self.sync_storage_quietly();
+                    }
+                    return Ok(());
+                }
+                // Another device wrote first, or a device came or went meanwhile: read again.
+                status::CONFLICT => continue,
+                _ => return Err(refused(&response)),
+            }
+        }
+        Err(Error::Refused(status::CONFLICT))
+    }
+
+    /// The vault key sealed to one mailbox.
+    fn mailbox_for(
+        &self,
+        user: &UserId,
+        kind: u8,
+        id: &[u8],
+        public: &[u8],
+        verifier: &[u8],
+        key: &[u8; 32],
+    ) -> Result<Mailbox> {
+        let sealed =
+            seal::seal_key(public, user, id, key, identity::random(), identity::random()).map_err(vault_error)?;
+        Ok(Mailbox {
+            kind,
+            id: id.to_vec().into(),
+            public_key: public.to_vec().into(),
+            sealed_key: sealed.into(),
+            verifier: verifier.to_vec().into(),
+        })
+    }
+
+    /// This device's mailbox key, made (and saved with the next persist) the first time.
+    fn mailbox_key(&mut self) -> MailboxKey {
+        let seed = self.state.mailbox_seed.get_or_insert_with(|| identity::random::<64>().to_vec());
+        MailboxKey::from_seed(seed.as_slice().try_into().expect("64 bytes"))
+    }
+
+    /// Offers this device's mailbox key at the hub, for a device that holds the vault.
+    fn offer_mailbox(&mut self) -> Result<()> {
+        let public = self.mailbox_key().public();
+        self.persist()?;
+        let response = self.signed("PUT", wire::VAULT_MAILBOX, &public)?;
+        expect(response, status::NO_CONTENT).map(drop)
+    }
+
+    /// A new hub password, set at the hub first and kept here only once it took it.
+    fn set_hub_password(&mut self) -> Result<()> {
+        let password: [u8; 32] = identity::random();
+        let response = self.signed("PUT", wire::VAULT_PASSWORD, &password)?;
+        expect(response, status::NO_CONTENT)?;
+        self.state.hub_password = Some(password);
+        Ok(())
+    }
+
+    /// The account's device keys as the hub lists them now (a lookup of the own account key).
+    fn account_devices(&mut self) -> Result<Vec<Key>> {
+        let mine = Handle::account_key(&self.my_account_key());
+        let (found, _) = self.lookup(&mine, 0, Vec::new())?;
+        Ok(found.devices.iter().map(|d| d.key).collect())
+    }
+
+    /// The device key of the account's device `number`.
+    fn device_key_of_number(&mut self, number: u8) -> Result<Key> {
+        let mine = Handle::account_key(&self.my_account_key());
+        let (found, _) = self.lookup(&mine, 0, Vec::new())?;
+        found.devices.iter().find(|d| d.id == number).map(|d| d.key).ok_or(Error::Refused(status::NOT_FOUND))
+    }
+}
+
+/// A door's mailbox as a write carries it again: kind, id, public key, verifier.
+type DoorParts = (u8, Vec<u8>, Vec<u8>, Vec<u8>);
+
+/// A roster signed by the identity.
+fn sign_roster(identity: &Identity, roster: &Roster) -> wire::SignedRoster {
+    let bytes = encode(roster);
+    let signature = identity.sign(&seal::roster_to_be_signed(&bytes));
+    wire::SignedRoster { roster: bytes.into(), signature: signature.into() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_identity_signs_what_the_protocol_verifies() {
+        let identity = Identity::from_seed(&[5; 32]);
+        let public = identity.public();
+        assert_eq!(public.len(), seal::IDENTITY_KEY_LEN);
+        let signature = identity.sign(b"message");
+        assert_eq!(signature.len(), seal::IDENTITY_SIGNATURE_LEN);
+        assert!(seal::identity_verify(&public, b"message", &signature));
+        assert!(!seal::identity_verify(&public, b"another", &signature));
+        assert_ne!(identity.sign(b"message"), signature, "hedged: each signature anew");
+        assert_eq!(Identity::from_seed(&[5; 32]).public(), public, "the seed is the key");
+    }
+}

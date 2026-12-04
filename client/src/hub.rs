@@ -16,8 +16,13 @@ impl<C: AppContent> Client<C> {
         let time = if floor >= wall + SIGN_AHEAD_MS { wall } else { wall.max(floor + 1) };
         self.last_request_ms = time;
         self.state.signed_until = time;
-        let secret = self.state.auth_secret;
         let mut headers = vec![(HEADER_DEVICE.to_owned(), oyip::b64(&self.state.device_id))];
+        // The hub password inside OHTTP, where nobody between sees it (spec 2.6); signed everywhere else.
+        if let Some(password) = self.state.hub_password.filter(|_| self.transport.authenticated()) {
+            headers.push((oyip::net::vault::HEADER_PASSWORD.to_owned(), oyip::b64(&password)));
+            return (headers, time);
+        }
+        let secret = self.state.auth_secret;
         headers.extend(signature_headers(|m| identity::sign_with(&secret, m), method, path, time, body_hash));
         (headers, time)
     }

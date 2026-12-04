@@ -30,6 +30,7 @@ pub mod ops;
 pub mod push;
 mod request;
 mod support;
+mod vault;
 
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, State};
 use axum::http::header::CONTENT_TYPE;
@@ -465,6 +466,12 @@ impl Hub {
             .route(api::TRUST_ROOT_PATH, get(trust_root))
             .route(api::ZK_PARAMS_PATH, get(zk_params))
             .route(api::FEATURES_PATH, get(features))
+            // The vault (spec 2.6): each answers `404` unless the app has it on.
+            .route(oyip::net::vault::VAULT, get(vault::get_vault).put(vault::put_vault))
+            .route(oyip::net::vault::VAULT_MAILBOX, put(vault::put_mailbox))
+            .route(oyip::net::vault::VAULT_ADMIT, post(vault::post_admit))
+            .route(oyip::net::vault::VAULT_PASSWORD, put(vault::put_password))
+            .route("/v1/door/{id}", get(vault::get_door))
             .merge(admin::routes(self))
             .route_layer(from_fn_with_state(self.clone(), off_workers))
             .route_layer(from_fn_with_state(self.clone(), admit));
@@ -906,7 +913,12 @@ async fn trust_root(State(hub): Hubs) -> Vec<u8> {
 async fn features(State(hub): Hubs, headers: HeaderMap) -> error::Res<axum::Json<serde_json::Value>> {
     let app = hub.request_app(&headers)?;
     let apps = hub.apps();
-    Ok(axum::Json(serde_json::json!({ "link": app.config.add_devices, "apps": apps.names() })))
+    let mut features = serde_json::json!({ "link": app.config.add_devices, "apps": apps.names() });
+    // Named only where it is on (spec 2.6): an app sees the vault only on a hub that keeps it for it.
+    if app.config.vault {
+        features["vault"] = true.into();
+    }
+    Ok(axum::Json(features))
 }
 
 /// `GET` the zkgroup public params (spec 3.4) of the app the request names.

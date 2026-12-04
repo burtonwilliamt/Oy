@@ -239,6 +239,10 @@ pub struct AppSection {
     pub min_build: Vec<String>,
     /// Devices are added to an account (linking, spec 2.5) instead of replacing its one.
     pub link: bool,
+    /// The account's vault, doors and signed roster (spec 2.6): its routes, registration only by a door or a
+    /// signed-in device for an account with a vault, and the hub password. Off: those routes are `404` and nothing
+    /// changes for anyone (apps migrate only once `/.well-known/yo-hub` says `vault`).
+    pub vault: bool,
     pub names: NamesSection,
     pub limits: AppLimits,
     pub totals: TotalsSection,
@@ -377,6 +381,8 @@ pub struct AppConfig {
     pub name_min_unattested: usize,
     /// Devices are added to an account (linking, spec 2.5) instead of replacing its one.
     pub add_devices: bool,
+    /// The vault (spec 2.6, `[apps.NAME] vault`).
+    pub vault: bool,
     pub attest: bool,
     pub play_keys: Option<PlayKeys>,
     pub play_package: String,
@@ -433,6 +439,7 @@ impl AppConfig {
             name_min_attested: NAME_MIN_ATTESTED,
             name_min_unattested: NAME_MIN_UNATTESTED,
             add_devices: false,
+            vault: false,
             attest: false,
             play_keys: None,
             play_package: "app.justyo.android".into(),

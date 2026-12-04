@@ -94,16 +94,7 @@ pub(crate) async fn admit(State(hub): Hubs, request: Request, next: Next) -> Res
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let said = header(request.headers(), CONTENT_LENGTH).and_then(|v| v.parse::<usize>().ok());
-    // A delivery carries an envelope per device (spec 3.2); its own envelopes are checked there.
-    let path = request.uri().path();
-    let most = if request.method() == axum::http::Method::POST
-        && path.starts_with(&format!("{}/", api::INBOX))
-        && path != api::INBOX_ACK
-    {
-        limits::MAX_DELIVERY_BODY
-    } else {
-        limits::MAX_BODY
-    };
+    let most = body_limit(request.method(), request.uri().path());
     if said.is_some_and(|n| n > most) {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
@@ -139,6 +130,18 @@ pub(crate) async fn admit(State(hub): Hubs, request: Request, next: Next) -> Res
     handled.unwrap_or_else(|_| StatusCode::REQUEST_TIMEOUT.into_response())
 }
 
+/// The largest body a route takes: a delivery carries an envelope per device (spec 3.2; its own envelopes are checked
+/// there), a vault write every mailbox (spec 2.6); every other `MAX_BODY`.
+pub(crate) fn body_limit(method: &Method, path: &str) -> usize {
+    if *method == Method::POST && path.starts_with(&format!("{}/", api::INBOX)) && path != api::INBOX_ACK {
+        limits::MAX_DELIVERY_BODY
+    } else if *method == Method::PUT && path == oyip::net::vault::VAULT {
+        oyip::net::vault::MAX_VAULT_BODY
+    } else {
+        limits::MAX_BODY
+    }
+}
+
 /// Only standalone SQLite handlers run entirely on a blocking worker.
 pub(crate) async fn off_workers(State(hub): Hubs, request: Request, next: Next) -> Response {
     if hub.db.murm.is_some() {
@@ -167,8 +170,10 @@ impl FromRequest<Arc<Hub>> for Auth {
 
     async fn from_request(request: Request, hub: &Arc<Hub>) -> Res<Self> {
         let (parts, body) = request.into_parts();
-        let body =
-            axum::body::to_bytes(body, limits::MAX_BODY).await.map_err(|_| refuse(StatusCode::PAYLOAD_TOO_LARGE))?;
+        // The vault write's own size; every other signed route `MAX_BODY`, as before it.
+        let vault = parts.method == Method::PUT && parts.uri.path() == oyip::net::vault::VAULT;
+        let most = if vault { oyip::net::vault::MAX_VAULT_BODY } else { limits::MAX_BODY };
+        let body = axum::body::to_bytes(body, most).await.map_err(|_| refuse(StatusCode::PAYLOAD_TOO_LARGE))?;
         let device = hub.authenticate(&parts.method, &parts.uri, &parts.headers, &body)?;
         Ok(Auth(device, body))
     }
@@ -217,7 +222,22 @@ impl Hub {
         let unauthorized = || refuse(StatusCode::UNAUTHORIZED);
         let device_id: DeviceId = header(headers, HEADER_DEVICE).and_then(b64_array).ok_or_else(unauthorized)?;
         let now = crate::now_ms();
-        let (time, signature) = signature_of(headers, now).ok_or_else(|| out_of_window(headers, now))?;
+        // The hub password (spec 2.6): inside OHTTP only, where nobody between sees it, for an app with the vault.
+        let password = match header(headers, oyip::net::vault::HEADER_PASSWORD) {
+            Some(text) if !headers.contains_key(HEADER_SIGNATURE) => {
+                let inside = headers.contains_key(crate::ohttp::INSIDE_HEADER);
+                Some(
+                    b64_array::<{ oyip::net::vault::PASSWORD_LEN }>(text)
+                        .filter(|_| inside)
+                        .ok_or_else(unauthorized)?,
+                )
+            }
+            _ => None,
+        };
+        let (time, signature) = match password {
+            Some(_) => (now, [0; 64]),
+            None => signature_of(headers, now).ok_or_else(|| out_of_window(headers, now))?,
+        };
         let Some(device) = self.db.device(&device_id)? else {
             // A replaced device learns that it was replaced.
             return Err(if self.db.is_gone(&device_id)? {
@@ -245,17 +265,34 @@ impl Hub {
             });
         };
         let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
-        oyip::net::request::verify_hash(&device.auth_key, method.as_str(), path, time, body_hash, &signature)
-            .map_err(|_| unauthorized())?;
-        // A replay is refused before it is counted: whoever repeats a device's request must not spend its budget.
-        if !self.first_time(&device_id, &signature, time, now) {
-            return Err(unauthorized());
+        match password {
+            Some(password) => {
+                // Its hash as stored, compared in constant time; none stored, or another, is `401`.
+                use subtle::ConstantTimeEq;
+                let stored = self.db.password(&device_id)?.ok_or_else(unauthorized)?;
+                if !bool::from(sha256(&password).ct_eq(&stored)) {
+                    return Err(unauthorized());
+                }
+            }
+            None => {
+                oyip::net::request::verify_hash(&device.auth_key, method.as_str(), path, time, body_hash, &signature)
+                    .map_err(|_| unauthorized())?;
+                // A replay is refused before it is counted: whoever repeats a device's request must not spend its
+                // budget.
+                if !self.first_time(&device_id, &signature, time, now) {
+                    return Err(unauthorized());
+                }
+            }
         }
         // Its account's app; a request naming another is refused (an app's client never speaks for another).
         if named_app(headers).and_then(|(name, _, _)| name).is_some_and(|name| name != device.account_app) {
             return Err(bad());
         }
         let app = self.app(&device.account_app)?;
+        // A password signs in only where the app has the vault on.
+        if password.is_some() && !app.config.vault {
+            return Err(unauthorized());
+        }
         // Too old by its account's app's minimum: `too_old` saw only the app the header names (`yo` for none).
         if let Some((platform, build)) = named_app(headers).and_then(|(_, named, _)| config::app(named)) {
             if app.config.min_app.iter().any(|(p, min)| *p == platform && build < *min) {

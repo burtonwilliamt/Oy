@@ -27,6 +27,10 @@ unicode-segmentation = "=1.13.3"
 unicode-properties = "=0.1.5"
 # The RGI emoji (UTS #51, Unicode 18) a username may have: whole sequences only (spec 2.2).
 emojis = "=0.9.1"
+# The account's vault and doors (spec 2.6): ML-KEM-1024 mailboxes and the ML-DSA-87 account identity (FIPS 203,
+# 204), pure Rust: the core links no C (apps/ios/dev/core.sh). ml-kem came with hpke already.
+ml-kem = { version = "=0.3.4", default-features = false, features = ["zeroize"] }
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["zeroize"] }
 
 [dev-dependencies]
 proptest = { workspace = true }

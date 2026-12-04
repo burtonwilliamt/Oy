@@ -25,6 +25,8 @@ pub(super) fn upgrade(conn: &mut Connection) -> rusqlite::Result<()> {
     }
     // Attestation challenges (db/challenge.rs): a table of their own, no schema step.
     conn.execute_batch(super::challenge::TABLE)?;
+    // The vault's (db/vault.rs): tables of their own, no schema step.
+    conn.execute_batch(super::vault::TABLES)?;
     skeletons_of_today(conn)
 }
 

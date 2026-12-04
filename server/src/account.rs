@@ -145,7 +145,13 @@ async fn register(
     // barrier first, which also makes the devices of a `409 device_limit` below the current ones, and finds the
     // challenge another node issued.
     hub.db.fresh().await?;
-    let new_account = hub.db.user_of_account_key(account_key)?.is_none();
+    let existing = hub.db.user_of_account_key(account_key)?;
+    let new_account = existing.is_none();
+    // An account with a vault (spec 2.6) takes a device only through a door or a signed-in device, never on the
+    // account key alone.
+    if let Some(user) = existing {
+        crate::vault::admit_registration(hub, app, &user, headers).await?;
+    }
     if new_account {
         hub.limit_account_creation(app, peer, headers)?;
         hub.allowed_name(app.name(), std::str::from_utf8(request.username.as_slice()).map_err(|_| bad())?)?;
@@ -185,7 +191,9 @@ async fn register(
             // Another registration consumed the challenge meanwhile (or it expired): this one counts as unattested.
             db::Write::Refused(db::Conflict::ChallengeGone) => continue,
             registered => {
-                return answer_registered(hub, request, headers, account_key, registered, &checked, now).await
+                let answer = answer_registered(hub, request, headers, account_key, registered, &checked, now).await?;
+                crate::vault::set_registered_password(hub, app, &request.device.device_id, headers).await?;
+                return Ok(answer);
             }
         }
     }
@@ -402,6 +410,10 @@ pub(crate) async fn delete_device(
     axum::extract::Path(number): axum::extract::Path<u8>,
     Auth(device, _): Auth,
 ) -> Res<StatusCode> {
+    // With a vault (spec 2.6) a device goes only with a new vault key: `PUT /v1/vault` with `remove`.
+    if device.app.config.vault && hub.db.has_vault(&device.user_id)? {
+        return Err(Refusal(StatusCode::CONFLICT, b"vault".to_vec()));
+    }
     match hub.db.remove_own_device(&device.device_id, number, now_ms()).await?.done()? {
         Some(true) => Ok(StatusCode::NO_CONTENT),
         Some(false) => Err(bad()),

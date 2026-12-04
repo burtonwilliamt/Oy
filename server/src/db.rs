@@ -7,6 +7,7 @@ mod inbox;
 mod leader;
 pub(crate) use inbox::cleared;
 mod schema;
+pub(crate) mod vault;
 use crate::murmur::{field, statement};
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -4765,6 +4766,7 @@ mod tests {
                     "account_by_app",
                     "account_device_by_user",
                     "account_key_by_user",
+                    "account_mailbox_by_id",
                     "account_name_by_user",
                     "attest_challenge_by_device",
                     "attest_challenge_by_expiry",

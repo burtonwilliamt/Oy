@@ -44,6 +44,7 @@ pub mod storage;
 #[cfg(any(test, feature = "test-support"))]
 mod testing;
 pub mod timing;
+pub mod vault;
 #[cfg(any(test, feature = "test-support"))]
 pub use testing::{Memory, Saved};
 
@@ -817,7 +818,8 @@ impl<C: AppContent> Client<C> {
             None => (None, None),
         };
         let request = api::Register { username: handle.value.clone(), attest, device };
-        client.state.registering = Some(Registering { request: encode(&request), sent: false, attest_challenge });
+        client.state.registering =
+            Some(Registering { request: encode(&request), sent: false, attest_challenge, vault_headers: Vec::new() });
         client.state.username = Some(String::from_utf8_lossy(handle.value.as_slice()).into_owned());
         // A restored account fetches its storage once registered, so its blocks hold before the first message.
         client.state.storage_fetched = account_secret.is_none();
@@ -880,7 +882,8 @@ impl<C: AppContent> Client<C> {
             }
             let challenge =
                 registering.attest_challenge.iter().map(|c| (api::HEADER_ATTEST_CHALLENGE.to_owned(), c.clone()));
-            match self.registered(api::REGISTER, &challenge.collect::<Vec<_>>(), &registering.request) {
+            let headers: Vec<_> = challenge.chain(registering.vault_headers.iter().cloned()).collect();
+            match self.registered(api::REGISTER, &headers, &registering.request) {
                 Ok(()) => self.state.registering = None,
                 // The answer may be lost after the hub took it: asked first, next round.
                 Err(Error::Network(_)) if tries < REGISTER_TRIES => tries += 1,
@@ -888,6 +891,8 @@ impl<C: AppContent> Client<C> {
             }
         }
         self.refresh_own_roster()?;
+        // Let in through a door (spec 2.6): this device takes its place in the vault, under a new vault key.
+        self.vault_after_registration()?;
         let restored = !self.state.storage_fetched;
         if restored {
             let _ = self.sync_storage_quietly();

@@ -12,6 +12,7 @@ pub mod net {
     pub mod hubsig;
     pub mod limits;
     pub mod request;
+    pub mod vault;
 }
 
 /// Protocol (spec 2–3): what only devices read, end to end.
@@ -23,6 +24,7 @@ pub mod seal {
     pub mod media;
     pub mod sealed;
     pub mod storage;
+    pub mod vault;
 }
 
 pub use tls_codec::{self, VLBytes};

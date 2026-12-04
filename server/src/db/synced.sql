@@ -160,6 +160,45 @@ CREATE TABLE IF NOT EXISTS attest_challenge (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS attest_challenge_by_device ON attest_challenge(device);
 CREATE INDEX IF NOT EXISTS attest_challenge_by_expiry ON attest_challenge(expires);
+-- The account's vault (spec 2.6, db/vault.rs), for apps with `vault` on: the sealed vault, its mailboxes, the signed
+-- roster and the bound identity; mailbox keys waiting for a vault holder; admit tokens and hub passwords (hashes).
+-- Tables of their own, created by the first hub that knows them through the leader; a hub from before never reads
+-- them, and none is written while no app has the vault on.
+CREATE TABLE IF NOT EXISTS account_vault (
+    user_id BLOB PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
+    serial INTEGER NOT NULL,
+    data BLOB NOT NULL,
+    roster BLOB NOT NULL,
+    identity BLOB NOT NULL,
+    identity_key BLOB NOT NULL,
+    updated_at INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS account_mailbox (
+    user_id BLOB NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+    app TEXT NOT NULL,
+    kind INTEGER NOT NULL,
+    id BLOB NOT NULL,
+    public_key BLOB NOT NULL,
+    sealed_key BLOB NOT NULL,
+    verifier BLOB NOT NULL,
+    PRIMARY KEY (user_id, kind, id)
+) WITHOUT ROWID;
+CREATE UNIQUE INDEX IF NOT EXISTS account_mailbox_by_id ON account_mailbox(app, id);
+CREATE TABLE IF NOT EXISTS account_mailbox_pending (
+    user_id BLOB NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+    device_key BLOB NOT NULL,
+    public_key BLOB NOT NULL,
+    PRIMARY KEY (user_id, device_key)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS account_admit (
+    hash BLOB PRIMARY KEY,
+    user_id BLOB NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+    expires INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS account_password (
+    device_id BLOB PRIMARY KEY REFERENCES account_device(id) ON DELETE CASCADE,
+    hash BLOB NOT NULL
+) WITHOUT ROWID;
 CREATE TRIGGER IF NOT EXISTS reserved_username BEFORE INSERT ON account_name
 WHEN NEW.kind=2 AND EXISTS (SELECT 1 FROM name_reserved WHERE app=NEW.app AND skeleton=CAST(NEW.value AS TEXT))
 BEGIN SELECT RAISE(ABORT,'reserved username'); END;

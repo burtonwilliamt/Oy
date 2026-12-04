@@ -291,6 +291,7 @@ fn load_apps(
             )
             .map_err(what)?,
             add_devices: section.link,
+            vault: section.vault,
             attest: attestation.enabled,
             play_keys,
             play_package: attestation.play_package.clone().unwrap_or_default(),
@@ -412,6 +413,8 @@ fn legacy_app(
             "1 to 16",
         )?,
         add_devices: var("YO_ADD_DEVICES").as_deref() == Some("1"),
+        // The vault only from an [apps.NAME] section, never from the environment of before apps.
+        vault: false,
         attest,
         play_keys,
         play_package: attestation

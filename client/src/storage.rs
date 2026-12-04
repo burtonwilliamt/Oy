@@ -379,6 +379,19 @@ impl<C: AppContent> Client<C> {
     /// Takes in a version from the hub: merged with this device's, applied.
     fn take_storage(&mut self, version: u64, sealed: &[u8]) -> Result<()> {
         let user = self.user_id_bytes();
+        // With a vault (spec 2.6) under its key; one a sibling sealed under a newer vault key opens once this device
+        // has that key (`vault_sync`); one still under the account key is taken in and sealed anew.
+        if let Some(key) = self.vault_storage_key() {
+            let opened = open_under(&key, &user, sealed).or_else(|_| {
+                self.vault_sync_quietly();
+                let key = self.vault_storage_key().unwrap_or(key);
+                open_under(&key, &user, sealed)
+            });
+            if let Ok(theirs) = opened {
+                return self.take_opened(version, theirs);
+            }
+            self.state.storage_dirty = true;
+        }
         let theirs = match (open(&self.state.account_secret, &user, sealed), self.state.legacy_storage_key) {
             (Ok(theirs), _) => theirs,
             // Sealed under the migrated Ed25519 seed's key: taken in, and written under the current key next time.
@@ -389,6 +402,11 @@ impl<C: AppContent> Client<C> {
             }
             (Err(error), None) => return Err(error),
         };
+        self.take_opened(version, theirs)
+    }
+
+    /// `take_storage` once opened.
+    fn take_opened(&mut self, version: u64, theirs: Storage) -> Result<()> {
         // Sealed with the version it was written as: an older blob under a newer number is a hub replaying it.
         if theirs.version != version {
             return Err(Error::Protocol("storage version"));
@@ -508,7 +526,12 @@ impl<C: AppContent> Client<C> {
     /// then groups left, then removed friends, longest gone first. Blocked entries are never dropped.
     fn sealed_within_limit(&mut self, next: &mut Storage) -> Result<Vec<u8>> {
         loop {
-            if let Ok(data) = seal(&self.state.account_secret, &self.user_id_bytes(), next) {
+            let sealed = match self.vault_storage_key() {
+                Some(key) => storage::seal_under(&key, &self.user_id_bytes(), next, crate::identity::random)
+                    .map_err(|_| Error::Protocol("too large")),
+                None => seal(&self.state.account_secret, &self.user_id_bytes(), next),
+            };
+            if let Ok(data) = sealed {
                 self.state.storage.friends.clone_from(&next.friends);
                 self.state.storage.keys.clone_from(&next.keys);
                 self.state.storage.groups.clone_from(&next.groups);

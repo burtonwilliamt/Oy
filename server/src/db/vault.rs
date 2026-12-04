@@ -1,0 +1,427 @@
+//! The account's vault at the hub (spec 2.6): the sealed vault, its mailboxes (devices' and doors'), the signed
+//! roster, the bound identity (first write wins, never replaced), devices' mailbox keys waiting for a vault holder,
+//! one-time admit tokens and the devices' hub passwords (their hashes). Only ciphertext, public keys and hashes.
+//!
+//! A write replaces the vault and its whole mailbox set at once, when the stored serial is the one it names; two
+//! devices writing at once (two migrating) make one vault, the other gets `409` and the current state. The same
+//! statements run in a standalone store's transaction and in one Murmur batch; the serial's guard fails the whole.
+
+use super::{row, Db};
+use crate::murmur::statement;
+use oyip::net::vault::{self as wire, Mailbox, PendingMailbox, VaultState};
+use oyip::{decode, encode, DeviceId, UserId};
+use rusqlite::params;
+use rusqlite::types::Value;
+
+/// The tables in a standalone store (`schema::upgrade`); on a mesh they come with db/synced.sql.
+pub(super) const TABLES: &str = "
+CREATE TABLE IF NOT EXISTS account_vault (
+    user_id BLOB PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
+    serial INTEGER NOT NULL,
+    data BLOB NOT NULL,
+    roster BLOB NOT NULL,
+    identity BLOB NOT NULL,
+    identity_key BLOB NOT NULL,
+    updated_at INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS account_mailbox (
+    user_id BLOB NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+    app TEXT NOT NULL,
+    kind INTEGER NOT NULL,
+    id BLOB NOT NULL,
+    public_key BLOB NOT NULL,
+    sealed_key BLOB NOT NULL,
+    verifier BLOB NOT NULL,
+    PRIMARY KEY (user_id, kind, id)
+) WITHOUT ROWID;
+CREATE UNIQUE INDEX IF NOT EXISTS account_mailbox_by_id ON account_mailbox(app, id);
+CREATE TABLE IF NOT EXISTS account_mailbox_pending (
+    user_id BLOB NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+    device_key BLOB NOT NULL,
+    public_key BLOB NOT NULL,
+    PRIMARY KEY (user_id, device_key)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS account_admit (
+    hash BLOB PRIMARY KEY,
+    user_id BLOB NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+    expires INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS account_password (
+    device_id BLOB PRIMARY KEY REFERENCES account_device(id) ON DELETE CASCADE,
+    hash BLOB NOT NULL
+) WITHOUT ROWID;";
+
+/// Fails the write unless the stored serial is `?2` (none: 0): `NOT NULL constraint failed: account_vault.serial`.
+const GUARD: &str = "INSERT INTO account_vault(user_id,serial,data,roster,identity,identity_key,updated_at)
+    SELECT ?1,NULL,x'',x'',x'',x'',0 WHERE coalesce((SELECT serial FROM account_vault WHERE user_id=?1),0)!=?2";
+/// What a write failed by `GUARD` says.
+const STALE: &str = "account_vault.serial";
+/// What a write whose door id another account has says.
+const DOOR_TAKEN: &str = "account_mailbox.app";
+
+/// A stored vault: serial, sealed data, signed roster, bound identity.
+type StoredVault = (u64, Vec<u8>, Vec<u8>, Vec<u8>);
+
+/// What a vault write finds.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Put {
+    Done,
+    /// The stored serial is another (`409` with the current state).
+    Stale,
+    /// A door id another account's door has (`409`).
+    DoorTaken,
+}
+
+/// A vault write, checked by the route (`vault::put_vault`).
+pub struct NewVault<'a> {
+    pub user: UserId,
+    pub app: &'a str,
+    pub replaces: u64,
+    pub vault: &'a wire::Vault,
+    pub roster: &'a wire::SignedRoster,
+    /// The first write's identity: the bound identity and its ML-DSA key.
+    pub identity: Option<(&'a wire::BoundIdentity, &'a [u8])>,
+    pub mailboxes: &'a [Mailbox],
+    pub now: u64,
+}
+
+fn blob(bytes: &[u8]) -> Value {
+    Value::Blob(bytes.to_vec())
+}
+
+fn int(n: u64) -> Value {
+    Value::Integer(n as i64)
+}
+
+impl Db {
+    /// Runs `statements` as one write: a Murmur batch, or a standalone transaction. Each statement's changes.
+    async fn write_all(&self, statements: Vec<(&str, Vec<Value>)>) -> rusqlite::Result<Vec<u64>> {
+        if let Some(murm) = &self.murm {
+            let batch = statements
+                .iter()
+                .map(|(sql, args)| statement(sql, &args.iter().map(|v| v as &dyn rusqlite::ToSql).collect::<Vec<_>>()))
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            return Ok(murm.batch(batch).await?.iter().map(|r| r.changes).collect());
+        }
+        self.write(|tx| {
+            statements
+                .iter()
+                .map(|(sql, args)| tx.execute(sql, rusqlite::params_from_iter(args.iter())).map(|n| n as u64))
+                .collect()
+        })
+    }
+
+    /// The account's vault as the hub holds it, `None` before its first write.
+    pub fn vault_state(&self, user: &UserId) -> rusqlite::Result<Option<VaultState>> {
+        let conn = self.conn();
+        let found: Option<StoredVault> =
+            row(&conn, "SELECT serial, data, roster, identity FROM account_vault WHERE user_id = ?1", [user], |r| {
+                Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
+        let Some((serial, data, roster, identity)) = found else { return Ok(None) };
+        let undecodable = |_| rusqlite::Error::InvalidQuery;
+        let mailboxes = conn
+            .prepare_cached(
+                "SELECT kind, id, public_key, sealed_key, verifier FROM account_mailbox WHERE user_id = ?1
+                 ORDER BY kind, id",
+            )?
+            .query_map([user], |r| {
+                Ok(Mailbox {
+                    kind: r.get(0)?,
+                    id: r.get::<_, Vec<u8>>(1)?.into(),
+                    public_key: r.get::<_, Vec<u8>>(2)?.into(),
+                    sealed_key: r.get::<_, Vec<u8>>(3)?.into(),
+                    verifier: r.get::<_, Vec<u8>>(4)?.into(),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let pending = conn
+            .prepare_cached(
+                "SELECT device_key, public_key FROM account_mailbox_pending WHERE user_id = ?1 ORDER BY device_key",
+            )?
+            .query_map([user], |r| {
+                Ok(PendingMailbox { device_key: super::array(r.get(0)?)?, public_key: r.get::<_, Vec<u8>>(1)?.into() })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Some(VaultState {
+            user_id: *user,
+            vault: wire::Vault { serial, data: data.into() },
+            roster: decode(&roster).map_err(undecodable)?,
+            identity: decode(&identity).map_err(undecodable)?,
+            mailboxes,
+            pending,
+        }))
+    }
+
+    /// The identity key (ML-DSA-87) of an account with a vault.
+    pub fn identity_key(&self, user: &UserId) -> rusqlite::Result<Option<Vec<u8>>> {
+        row(&self.conn(), "SELECT identity_key FROM account_vault WHERE user_id = ?1", [user], |r| r.get(0))
+    }
+
+    /// Whether the account has a vault: then a device registers only through a door or an admit token.
+    pub fn has_vault(&self, user: &UserId) -> rusqlite::Result<bool> {
+        self.conn().prepare_cached("SELECT 1 FROM account_vault WHERE user_id = ?1")?.exists([user])
+    }
+
+    /// The account and the door's verifier behind a door id of `app`.
+    pub fn door(&self, app: &str, id: &[u8]) -> rusqlite::Result<Option<(UserId, Vec<u8>)>> {
+        row(
+            &self.conn(),
+            "SELECT user_id, verifier FROM account_mailbox WHERE app = ?1 AND id = ?2 AND kind > 0",
+            params![app, id],
+            |r| Ok((super::array(r.get(0)?)?, r.get(1)?)),
+        )
+    }
+
+    /// Writes the vault anew (`NewVault`), its mailboxes replacing the ones before; pending mailbox keys now in it go.
+    pub async fn put_vault(&self, new: &NewVault<'_>) -> rusqlite::Result<Put> {
+        let user = blob(&new.user);
+        let serial = new.replaces + 1;
+        let mut statements: Vec<(&str, Vec<Value>)> = vec![(GUARD, vec![user.clone(), int(new.replaces)])];
+        let roster = blob(&encode(new.roster));
+        let data = blob(new.vault.data.as_slice());
+        match new.identity {
+            Some((bound, key)) => statements.push((
+                "INSERT INTO account_vault(user_id,serial,data,roster,identity,identity_key,updated_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                vec![user.clone(), int(serial), data, roster, blob(&encode(bound)), blob(key), int(new.now)],
+            )),
+            None => statements.push((
+                "UPDATE account_vault SET serial=?2,data=?3,roster=?4,updated_at=?5 WHERE user_id=?1",
+                vec![user.clone(), int(serial), data, roster, int(new.now)],
+            )),
+        }
+        statements.push(("DELETE FROM account_mailbox WHERE user_id=?1", vec![user.clone()]));
+        for m in new.mailboxes {
+            statements.push((
+                "INSERT INTO account_mailbox(user_id,app,kind,id,public_key,sealed_key,verifier) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                vec![
+                    user.clone(),
+                    Value::Text(new.app.to_owned()),
+                    Value::Integer(m.kind.into()),
+                    blob(m.id.as_slice()),
+                    blob(m.public_key.as_slice()),
+                    blob(m.sealed_key.as_slice()),
+                    blob(m.verifier.as_slice()),
+                ],
+            ));
+        }
+        statements.push((
+            "DELETE FROM account_mailbox_pending WHERE user_id=?1
+             AND device_key IN (SELECT id FROM account_mailbox WHERE user_id=?1 AND kind=0)",
+            vec![user],
+        ));
+        match self.write_all(statements).await {
+            Ok(_) => Ok(Put::Done),
+            Err(error) if error.to_string().contains(STALE) => Ok(Put::Stale),
+            Err(error) if error.to_string().contains(DOOR_TAKEN) => Ok(Put::DoorTaken),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// A device's mailbox key, waiting for a device that holds the vault; a newer one replaces it.
+    pub async fn put_pending_mailbox(&self, user: &UserId, device_key: &[u8; 32], key: &[u8]) -> rusqlite::Result<()> {
+        let sql = "INSERT INTO account_mailbox_pending(user_id,device_key,public_key) VALUES(?1,?2,?3)
+            ON CONFLICT(user_id,device_key) DO UPDATE SET public_key=excluded.public_key";
+        self.write_all(vec![(sql, vec![blob(user), blob(device_key), blob(key)])]).await.map(drop)
+    }
+
+    /// An admit token's hash, open until `expires`; the expired of the account go with it.
+    pub async fn add_admit(&self, user: &UserId, hash: &[u8; 32], now: u64) -> rusqlite::Result<()> {
+        self.write_all(vec![
+            ("DELETE FROM account_admit WHERE user_id=?1 AND expires<=?2", vec![blob(user), int(now)]),
+            (
+                "INSERT OR REPLACE INTO account_admit(hash,user_id,expires) VALUES(?1,?2,?3)",
+                vec![blob(hash), blob(user), int(now + wire::ADMIT_MS)],
+            ),
+        ])
+        .await
+        .map(drop)
+    }
+
+    /// Consumes an open admit token of `user` by its hash: whether it was open.
+    pub async fn take_admit(&self, user: &UserId, hash: &[u8; 32], now: u64) -> rusqlite::Result<bool> {
+        const TAKE: &str = "DELETE FROM account_admit WHERE hash=?1 AND user_id=?2 AND expires>?3";
+        if let Some(murm) = &self.murm {
+            let take = statement(TAKE, params![hash, user, now])?;
+            let taken = murm.execute(take).await?;
+            return Ok(taken.changes > 0);
+        }
+        self.write(|tx| Ok(tx.execute(TAKE, params![hash, user, now])? > 0))
+    }
+
+    /// Sets a device's hub password (its hash).
+    pub async fn set_password(&self, device: &DeviceId, hash: &[u8; 32]) -> rusqlite::Result<()> {
+        let sql = "INSERT INTO account_password(device_id,hash) SELECT ?1,?2 WHERE EXISTS(SELECT 1 FROM account_device WHERE id=?1)
+            ON CONFLICT(device_id) DO UPDATE SET hash=excluded.hash";
+        self.write_all(vec![(sql, vec![blob(device), blob(hash)])]).await.map(drop)
+    }
+
+    /// A device's hub password hash, if it has one.
+    pub fn password(&self, device: &DeviceId) -> rusqlite::Result<Option<[u8; 32]>> {
+        row(&self.conn(), "SELECT hash FROM account_password WHERE device_id = ?1", [device], |r| {
+            super::array(r.get(0)?)
+        })
+    }
+
+    /// The account's username as its owner writes it.
+    pub fn username(&self, user: &UserId) -> rusqlite::Result<Option<String>> {
+        super::username_of(&self.conn(), user)
+    }
+
+    /// The device keys of an account, as the roster must list them.
+    pub fn device_keys(&self, user: &UserId) -> rusqlite::Result<Vec<[u8; 32]>> {
+        self.conn()
+            .prepare_cached("SELECT device_key FROM account_device WHERE user_id = ?1 ORDER BY device_key")?
+            .query_map([user], |r| super::array(r.get(0)?))?
+            .collect()
+    }
+
+    /// The device key of the account's device `number`.
+    pub fn device_key_of(&self, user: &UserId, number: u8) -> rusqlite::Result<Option<[u8; 32]>> {
+        row(
+            &self.conn(),
+            "SELECT device_key FROM account_device WHERE user_id = ?1 AND number = ?2",
+            params![user, number],
+            |r| super::array(r.get(0)?),
+        )
+    }
+
+    /// The device key of a device.
+    pub fn own_device_key(&self, device: &DeviceId) -> rusqlite::Result<Option<[u8; 32]>> {
+        row(&self.conn(), "SELECT device_key FROM account_device WHERE id = ?1", [device], |r| super::array(r.get(0)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{NewDevice, Write};
+    use crate::murmur::Store;
+    use oyip::net::api;
+
+    const NOW: u64 = 1_800_000_000_000;
+
+    fn run<F: std::future::Future + Send>(db: &Db, f: F) -> F::Output
+    where
+        F::Output: Send,
+    {
+        match &db.murm {
+            Some(store) => store.wait(f),
+            None => futures_executor::block_on(f),
+        }
+    }
+
+    fn mesh(dir: &std::path::Path) -> Db {
+        let mut cfg: toml::Table = toml::from_str(include_str!("../../murmur.toml")).unwrap();
+        let node = cfg["node"].as_table_mut().unwrap();
+        node.insert("id".into(), "hub-0".into());
+        node.insert("listen".into(), "127.0.0.1:0".into());
+        node.insert("data_dir".into(), dir.join("data").to_str().unwrap().into());
+        let config = murmur::Config::from_toml(&toml::to_string(&cfg).unwrap()).unwrap();
+        let store = Store::start(config, None, true).unwrap();
+        crate::db::initialize(&store).unwrap();
+        let conn = store.read().unwrap();
+        Db { murm: Some(store), conn: std::sync::Mutex::new(conn), add_devices: false, linking: Default::default() }
+    }
+
+    /// An account `n` with one device `n`.
+    fn account(db: &Db, n: u8) -> UserId {
+        let device = NewDevice {
+            device_id: [n; 16],
+            device_key: [n; 32],
+            auth_key: [n; 32],
+            registration_id: 1,
+            push_platform: 0,
+            push_token: vec![],
+            app: None,
+            version: None,
+        };
+        let signed = |id| api::SignedPrekey { id, key: vec![1; 32].into(), signature: vec![2; 64].into() };
+        let keys =
+            api::Prekeys { signed: Some(signed(1)), last_resort: Some(signed(2)), one_time: vec![], kyber: vec![] };
+        let (name, fresh, key) = (format!("name{n}"), [n; 16], [n; 32]);
+        let written =
+            db.register_within("yo", name.as_bytes(), &name, &fresh, &key, &device, &keys, 10, None, NOW, None, None);
+        match run(db, written).unwrap() {
+            Write::Done((user, _, _)) => user,
+            Write::Refused(conflict) => panic!("{conflict:?}"),
+        }
+    }
+
+    fn door(id: u8) -> Mailbox {
+        Mailbox {
+            kind: wire::DOOR_KEYCHAIN,
+            id: vec![id; 16].into(),
+            public_key: vec![3; 4].into(),
+            sealed_key: vec![4; 4].into(),
+            verifier: vec![5; 32].into(),
+        }
+    }
+
+    fn put(db: &Db, user: UserId, replaces: u64, mailboxes: &[Mailbox]) -> Put {
+        let vault = wire::Vault { serial: replaces + 1, data: vec![replaces as u8; 8].into() };
+        let roster = wire::SignedRoster { roster: vec![1].into(), signature: vec![2].into() };
+        let bound =
+            wire::BoundIdentity { binding: vec![].into(), by_account_key: vec![].into(), by_identity: vec![].into() };
+        let new = NewVault {
+            user,
+            app: "yo",
+            replaces,
+            vault: &vault,
+            roster: &roster,
+            identity: (replaces == 0).then_some((&bound, &[7u8; 4][..])),
+            mailboxes,
+            now: NOW,
+        };
+        run(db, db.put_vault(&new)).unwrap()
+    }
+
+    fn fresh(db: &Db) {
+        if let Some(store) = &db.murm {
+            store.wait(store.fresh()).unwrap();
+        }
+    }
+
+    /// One vault per account: a write at a serial not stored is stale and writes nothing; a door id belongs to one
+    /// account; the vault goes with the account. Alike on a standalone hub and through a mesh's leader.
+    fn one_vault_per_account(db: &Db) {
+        let (alice, bob) = (account(db, 1), account(db, 2));
+        assert_eq!(put(db, alice, 0, &[door(1)]), Put::Done);
+        assert_eq!(put(db, alice, 0, &[door(9)]), Put::Stale, "a second first write");
+        assert_eq!(put(db, alice, 5, &[door(9)]), Put::Stale, "a serial not stored");
+        fresh(db);
+        let state = db.vault_state(&alice).unwrap().unwrap();
+        assert_eq!((state.vault.serial, state.mailboxes.len()), (1, 1));
+        assert_eq!(db.door("yo", &[1; 16]).unwrap().map(|(user, _)| user), Some(alice));
+        assert_eq!(db.door("yo", &[9; 16]).unwrap(), None, "nothing of a stale write");
+        assert_eq!(put(db, bob, 0, &[door(1)]), Put::DoorTaken, "another account's door id");
+        assert_eq!(put(db, alice, 1, &[door(2)]), Put::Done, "the set replaced");
+        fresh(db);
+        assert_eq!(db.door("yo", &[1; 16]).unwrap(), None);
+        assert_eq!(db.identity_key(&alice).unwrap(), Some(vec![7; 4]), "the first write's identity stays");
+        run(db, db.set_password(&[1; 16], &[6; 32])).unwrap();
+        run(db, db.add_admit(&alice, &[8; 32], NOW)).unwrap();
+        assert!(!run(db, db.take_admit(&bob, &[8; 32], NOW)).unwrap(), "another account's token");
+        assert!(run(db, db.take_admit(&alice, &[8; 32], NOW)).unwrap());
+        assert!(!run(db, db.take_admit(&alice, &[8; 32], NOW)).unwrap(), "once");
+        fresh(db);
+        assert_eq!(db.password(&[1; 16]).unwrap(), Some([6; 32]));
+        assert!(run(db, db.admin_delete_user(&alice, NOW)).unwrap().is_some());
+        fresh(db);
+        assert!(db.vault_state(&alice).unwrap().is_none(), "gone with the account");
+        assert_eq!(db.door("yo", &[2; 16]).unwrap(), None);
+        assert_eq!(db.password(&[1; 16]).unwrap(), None);
+    }
+
+    #[test]
+    fn one_vault_per_account_standalone() {
+        one_vault_per_account(&Db::open(":memory:").unwrap());
+    }
+
+    #[test]
+    fn one_vault_per_account_through_the_leader() {
+        let dir = tempfile::tempdir().unwrap();
+        one_vault_per_account(&mesh(dir.path()));
+    }
+}
