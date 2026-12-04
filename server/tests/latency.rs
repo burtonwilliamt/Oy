@@ -150,6 +150,8 @@ struct Mesh {
     hubs: Vec<Option<Child>>,
     urls: Vec<String>,
     mesh: String,
+    /// Whether its hubs measure attestation and let it decide the name minimum (`[attestation]`, `YO_NAME_ATTEST`).
+    attest: bool,
 }
 
 impl Drop for Mesh {
@@ -168,12 +170,18 @@ impl Drop for Mesh {
 impl Mesh {
     /// hub-1 founds the mesh with `voters`, hub-4 and hub-5 join through it.
     async fn start(voters: u64) -> Self {
+        Self::start_with(voters, false).await
+    }
+
+    /// `start`, the hubs measuring attestation (`attest`).
+    async fn start_with(voters: u64, attest: bool) -> Self {
         let root = std::env::temp_dir().join(format!("oy-latency-{}-{voters}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let bin = oy();
         assert!(Command::new(bin).env_clear().arg("test-keys").arg(root.join("keys")).status().unwrap().success());
-        let mut mesh = Self { root, hubs: vec![], urls: vec![], mesh: format!("latency-{}", std::process::id()) };
+        let mesh_name = format!("latency-{}", std::process::id());
+        let mut mesh = Self { root, hubs: vec![], urls: vec![], mesh: mesh_name, attest };
         let pin = mesh.run(None, &["operator-key", "new", mesh.root.join("operator.key").to_str().unwrap()]);
         for i in 0..NODES.len() {
             mesh.configure(i, pin.trim(), voters);
@@ -201,7 +209,9 @@ impl Mesh {
         let dir = self.root.join(format!("config-{name}"));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("murmur.toml"), toml::to_string(&config).unwrap()).unwrap();
-        fs::write(dir.join("hub.toml"), format!("listen = \"{}:8080\"\n[mail]\nenabled = true\n", addr(i))).unwrap();
+        let attestation = if self.attest { "[attestation]\nenabled = true\n" } else { "" };
+        let config = format!("listen = \"{}:8080\"\n[mail]\nenabled = true\n{attestation}", addr(i));
+        fs::write(dir.join("hub.toml"), config).unwrap();
     }
 
     /// Changes `voters` in node `i`'s murmur.toml (takes a restart).
@@ -281,6 +291,9 @@ impl Mesh {
             .stderr(
                 fs::OpenOptions::new().create(true).append(true).open(self.root.join(format!("{name}.log"))).unwrap(),
             );
+        if self.attest {
+            cmd.env("YO_NAME_ATTEST", "on");
+        }
         if i == 0 && !self.root.join(name).join("synchronized.db").exists() {
             cmd.env("YO_MURMUR_NEW_MESH", "1");
         }
@@ -1043,5 +1056,98 @@ async fn fetch_where_the_device_is_one_voter() {
 async fn fetch_where_the_device_is_three_voters() {
     if netem() {
         fetching(3).await;
+    }
+}
+
+/// An unsigned App Attest challenge issued at `url` (`GET /attest/challenge`, a synced write): as
+/// `Yo-Attest-Challenge` names it, and the time it took.
+async fn open_challenge(url: &str) -> (String, Duration) {
+    let (status, took, body) = timed(reqwest::Client::new().get(format!("{url}{}", api::ATTEST_CHALLENGE))).await;
+    assert_eq!(status, 200, "a challenge at {url}");
+    let issued: api::AttestChallenge = oyip::decode(&body).unwrap();
+    (oyip::b64(issued.challenge.as_slice()), took)
+}
+
+/// `GET /username/{name}` at `url` naming `challenge`: its status, `Yo-Name-Min` and the time it took.
+async fn name_check(url: &str, name: &str, challenge: &str) -> (u16, String, Duration) {
+    let started = Instant::now();
+    let resp = reqwest::Client::new()
+        .get(format!("{url}{}", api::username_path(name)))
+        .header(api::HEADER_ATTEST_CHALLENGE, challenge)
+        .send()
+        .await
+        .unwrap();
+    let min = resp.headers()[api::HEADER_NAME_MIN].to_str().unwrap().to_owned();
+    (resp.status().as_u16(), min, started.elapsed())
+}
+
+/// A sign-up named `name` at `url` with an attestation over `challenge` (one that does not hold): its status and time.
+async fn register_attesting(url: &str, name: &str, challenge: &str) -> (u16, Duration) {
+    let (account, auth) = (KeyPair::generate(&mut rand::rng()), KeyPair::generate(&mut rand::rng()));
+    let device_key = public(&KeyPair::generate(&mut rand::rng()));
+    let device_id: [u8; 16] = rand::random();
+    let handle = Handle::username(name);
+    let sign = |msg: &[u8]| -> [u8; 64] {
+        (*account.private_key.calculate_signature(msg, &mut rand::rng()).unwrap()).try_into().unwrap()
+    };
+    let certificate =
+        cert::DeviceCertificate { account_key: public(&account), signature: sign(&cert::to_be_signed(&device_key)) };
+    let body = oyip::encode(&api::Register {
+        username: handle.value.clone(),
+        attest: Some(api::Attest { platform: api::ATTEST_IOS, payload: vec![0].into() }),
+        device: api::NewDevice {
+            device_id,
+            device_key,
+            auth_key: public(&auth),
+            certificate: certificate.to_bytes().into(),
+            push: api::Push::none(),
+            registration_id: 1,
+            proof: sign(&api::registration_to_be_signed(&handle, &device_id, &device_key, &public(&auth))),
+            prekeys: api::Prekeys {
+                signed: Some(signed_prekey(1)),
+                last_resort: Some(signed_prekey(2)),
+                one_time: vec![],
+                kyber: vec![],
+            },
+        },
+    });
+    let request = reqwest::Client::new()
+        .post(format!("{url}{}", api::REGISTER))
+        .header(api::HEADER_ATTEST_CHALLENGE, challenge)
+        .body(body);
+    let (status, took, _) = timed(request).await;
+    (status, took)
+}
+
+/// Today's mesh (voters = 1), as Cloudflare spreads one app's requests over its nodes: a challenge issued at one
+/// node, the name check at another answers the attested minimum (4) at once, the sign-up there consumes it, and no
+/// node finds it open after. Each way round, with the time each step takes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_attestation_challenge_is_the_meshs() {
+    if !netem() {
+        return;
+    }
+    let mesh = Mesh::start_with(1, true).await;
+    mesh.wait_roles("hub-1 leads", 30, |r| r[0] == "leader" && r[1] == "learner" && r[2] == "learner").await;
+    eprintln!("\nvoters = 1: an App Attest challenge issued at one node, checked and consumed at another (ms)");
+    eprintln!("{:<16} {:>9} {:>11} {:>8}", "issued → used", "challenge", "name check", "sign-up");
+    for (n, (issuer, user)) in [(1, 2), (2, 1), (0, 1), (1, 0), (2, 0), (0, 2)].into_iter().enumerate() {
+        let (challenge, issued) = open_challenge(&mesh.urls[issuer]).await;
+        let (status, min, checked) = name_check(&mesh.urls[user], "abcd", &challenge).await;
+        assert_eq!((status, min.as_str()), (204, "4"), "issued at {}, checked at {}", NODES[issuer].0, NODES[user].0);
+        let (status, signed_up) = register_attesting(&mesh.urls[user], &format!("attested{n}"), &challenge).await;
+        assert_eq!(status, 200);
+        // A copy that has not applied the sign-up yet still shows it open (a hint: the sign-up decides, after a read
+        // barrier, at the leader): closed once it has.
+        let third = 3 - issuer - user;
+        let started = Instant::now();
+        while name_check(&mesh.urls[third], "abcd", &challenge).await.1 != "8" {
+            assert!(started.elapsed() < Duration::from_secs(5), "still open at {} after 5 s", NODES[third].0);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (status, _) = register_attesting(&mesh.urls[third], "abcd", &challenge).await;
+        assert_eq!(status, 400, "used once: a short name at {} is refused", NODES[third].0);
+        let way = format!("{} → {}", NODES[issuer].0, NODES[user].0);
+        eprintln!("{way:<16} {:>9} {:>11} {:>8}", ms(issued), ms(checked), ms(signed_up));
     }
 }

@@ -1,10 +1,13 @@
 //! Device attestation (spec 4.2). Only the operator sees the measurements.
 //! Challenge: 32 random bytes, only the device's latest valid, for 5 minutes, at most 20 per device and hour.
 //! Unsigned (before `Register`): bound to the challenge itself, single use, 5 minutes, limited per address like
-//! every unsigned request; the client names it in `Yo-Attest-Challenge` on the name check and on `Register`.
+//! every unsigned request (and at most `MOST_OPEN` open at once); the client names it in `Yo-Attest-Challenge` on
+//! the name check and on `Register`. Both kept in the synced `attest_challenge` (db/challenge.rs): issued at one
+//! node, found at every other.
 //! Attest: consumes the challenge once; an unknown platform or a payload over 16 KiB is `400`.
 //! Verdicts: attested 1, failed 2, unjudged 3; unjudged leaves the record unchanged, a success persists through
-//! later failures. Challenges, tokens, attestation certificates and key ids are never stored.
+//! later failures. Tokens, attestation certificates and key ids are never stored; a challenge only until it is used or
+//! expired.
 
 mod android;
 mod ios;
@@ -16,75 +19,9 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::{header::CACHE_CONTROL, HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use oyip::{decode, encode, net::api, DeviceId};
-use std::collections::HashMap;
-use std::sync::PoisonError;
+use oyip::{decode, encode, net::api};
 
-type Challenge = [u8; api::ATTEST_CHALLENGE_LEN];
-#[derive(Default)]
-pub(crate) struct Challenges(HashMap<DeviceId, (Challenge, u64)>, HashMap<Challenge, (u64, Option<Bound>)>);
-
-/// What an unsigned challenge given back is bound to (`Challenges::give_back_open`): the account key and device of
-/// the registration that took it.
-type Bound = ([u8; 32], DeviceId);
-
-impl Challenges {
-    fn issue(&mut self, id: DeviceId, now: u64) -> Res<Challenge> {
-        self.0.retain(|_, (_, expires)| *expires > now);
-        if self.0.len() >= 8192 && !self.0.contains_key(&id) {
-            if let Some(oldest) = self.0.iter().min_by_key(|(_, (_, expiry))| expiry).map(|(id, _)| *id) {
-                self.0.remove(&oldest);
-            }
-        }
-        let mut challenge = [0; api::ATTEST_CHALLENGE_LEN];
-        getrandom::fill(&mut challenge).map_err(|_| refuse(StatusCode::INTERNAL_SERVER_ERROR))?;
-        self.0.insert(id, (challenge, now + api::ATTEST_CHALLENGE_TTL_MS));
-        Ok(challenge)
-    }
-
-    fn take(&mut self, id: &DeviceId, now: u64) -> Option<Challenge> {
-        self.0.remove(id).filter(|(_, expiry)| *expiry > now).map(|(c, _)| c)
-    }
-
-    /// An unsigned challenge, bound to nothing but itself.
-    fn issue_open(&mut self, now: u64) -> Res<Challenge> {
-        self.1.retain(|_, (expires, _)| *expires > now);
-        if self.1.len() >= 8192 {
-            if let Some(oldest) = self.1.iter().min_by_key(|(_, (expiry, _))| *expiry).map(|(c, _)| *c) {
-                self.1.remove(&oldest);
-            }
-        }
-        let mut challenge = [0; api::ATTEST_CHALLENGE_LEN];
-        getrandom::fill(&mut challenge).map_err(|_| refuse(StatusCode::INTERNAL_SERVER_ERROR))?;
-        self.1.insert(challenge, (now + api::ATTEST_CHALLENGE_TTL_MS, None));
-        Ok(challenge)
-    }
-
-    /// Whether an unsigned challenge is issued and unused (the name check looks, it does not consume).
-    pub(crate) fn open(&self, challenge: &[u8], now: u64) -> bool {
-        challenge.try_into().ok().and_then(|c: Challenge| self.1.get(&c).copied()).is_some_and(|(e, _)| e > now)
-    }
-
-    /// Consumes an unsigned challenge for the registration of `by` (account key, device): it and when it would have
-    /// expired (`give_back_open`). One given back is taken only by the registration it is bound to.
-    pub(crate) fn take_open(&mut self, challenge: &[u8], now: u64, by: Bound) -> Option<(Challenge, u64)> {
-        let c: Challenge = challenge.try_into().ok()?;
-        let (expiry, bound) = *self.1.get(&c)?;
-        if bound.is_some_and(|bound| bound != by) {
-            return None;
-        }
-        self.1.remove(&c);
-        (expiry > now).then_some((c, expiry))
-    }
-
-    /// An unsigned challenge taken by a registration that answered "later": open again until it would have expired,
-    /// for that registration sent again (the app sends the same challenge), and bound to it. "Later" may follow a
-    /// registration that was committed after all (Murmur's TimedOut, a lost answer): then the challenge must not
-    /// attest any other one.
-    pub(crate) fn give_back_open(&mut self, challenge: Challenge, expiry: u64, to: Bound) {
-        self.1.insert(challenge, (expiry, Some(to)));
-    }
-}
+pub(crate) use crate::db::Challenge;
 
 /// The challenge a client names in `Yo-Attest-Challenge`, if any.
 pub(crate) fn named_challenge(headers: &HeaderMap) -> Option<Vec<u8>> {
@@ -152,22 +89,24 @@ pub(crate) async fn challenge(
     headers: HeaderMap,
     body: Bytes,
 ) -> Res<Response> {
-    let challenges = || hub.challenges.lock().unwrap_or_else(PoisonError::into_inner);
-    let challenge = if headers.contains_key(oyip::net::request::HEADER_DEVICE) {
+    // One synced write each (db/challenge.rs): never before the request's own limit passed.
+    let issued = if headers.contains_key(oyip::net::request::HEADER_DEVICE) {
         let device = hub.authenticate(&method, &uri, &headers, &body)?;
         if !device.app.config.attest {
             return Ok((StatusCode::NO_CONTENT, [(CACHE_CONTROL, "no-store")]).into_response());
         }
         hub.limit_signed(&device, "attest", &device.device_id, 20, HOUR)?;
-        challenges().issue(device.device_id, hub.clock_ms())?
+        hub.db.issue_challenge(device.app.name(), Some(&device.device_id), hub.clock_ms()).await?
     } else {
         // Before registration: the app it names measures, or it gets none.
         if !hub.request_app(&headers)?.config.attest {
             return Ok((StatusCode::NO_CONTENT, [(CACHE_CONTROL, "no-store")]).into_response());
         }
-        hub.limit_anonymous(peer, &headers)?;
-        challenges().issue_open(hub.clock_ms())?
+        let app = hub.limit_anonymous(peer, &headers)?;
+        hub.db.issue_challenge(app.name(), None, hub.clock_ms()).await?
     };
+    // As many open as the mesh keeps (`MOST_OPEN`): later; the app registers unattested meanwhile.
+    let challenge = issued.ok_or_else(|| refuse(StatusCode::TOO_MANY_REQUESTS))?;
     Ok(([(CACHE_CONTROL, "no-store")], encode(&api::AttestChallenge { challenge: challenge.to_vec().into() }))
         .into_response())
 }
@@ -178,8 +117,8 @@ pub(crate) async fn submit(State(hub): Hubs, Auth(device, body): Auth) -> Res<Ve
         return Ok(answer(api::ATTEST_UNJUDGED));
     }
     let now = hub.clock_ms();
-    let challenge = hub.challenges.lock().unwrap_or_else(PoisonError::into_inner).take(&device.device_id, now);
     let att: api::Attest = decode(&body)?;
+    let challenge = hub.db.take_device_challenge(&device.device_id, now).await?;
     let Some(checked) = check(&hub, &device.app, &att, challenge, now)? else {
         return Ok(answer(api::ATTEST_UNJUDGED));
     };
@@ -198,37 +137,6 @@ mod tests {
     use crate::{config::Config, push, request::Signed, Hub};
     use bytes::Bytes;
     use std::sync::Arc;
-
-    /// An unsigned challenge a registration took and gave back ("later") is open again until it would have expired,
-    /// for that registration only.
-    #[test]
-    fn an_open_challenge_given_back_keeps_its_expiry() {
-        let mut challenges = Challenges::default();
-        let challenge = challenges.issue_open(0).unwrap();
-        let (mine, other) = (([1; 32], [1; 16]), ([2; 32], [2; 16]));
-        let (taken, expiry) = challenges.take_open(&challenge, 1, mine).unwrap();
-        assert!(challenges.take_open(&challenge, 2, mine).is_none(), "single use");
-        challenges.give_back_open(taken, expiry, mine);
-        assert!(challenges.open(&challenge, expiry - 1));
-        assert!(!challenges.open(&challenge, expiry));
-        // The registration may have been committed: no other one is attested with it.
-        assert!(challenges.take_open(&challenge, 3, other).is_none(), "bound to the registration it was given to");
-        assert!(challenges.take_open(&challenge, 3, mine).is_some());
-    }
-
-    #[test]
-    fn replaces_consumes_and_expires_challenges() {
-        let mut challenges = Challenges::default();
-        let id = [0; 16];
-        let first = challenges.issue(id, 0).unwrap();
-        let second = challenges.issue(id, 1).unwrap();
-        assert_ne!(first, second);
-        assert!(challenges.take(&[1; 16], 2).is_none());
-        assert_eq!(challenges.take(&id, 2), Some(second));
-        assert!(challenges.take(&id, 3).is_none());
-        challenges.issue(id, 10).unwrap();
-        assert!(challenges.take(&id, 10 + api::ATTEST_CHALLENGE_TTL_MS).is_none());
-    }
 
     #[tokio::test]
     async fn switch_and_missing_keys_leave_no_measurement() {

@@ -25,6 +25,19 @@ impl Hub {
         }
     }
 
+    /// Whether the unsigned attestation challenge `challenge` of `app` is open (issued, unused, unexpired) anywhere
+    /// in the mesh: this copy first, then after a read barrier (another node may have issued it just now).
+    pub(crate) async fn challenge_open(&self, app: &crate::apps::App, challenge: &[u8]) -> Res<bool> {
+        if challenge.len() != api::ATTEST_CHALLENGE_LEN {
+            return Ok(false);
+        }
+        if self.db.challenge_open(app.name(), challenge, self.clock_ms())? {
+            return Ok(true);
+        }
+        self.db.fresh().await?;
+        Ok(self.db.challenge_open(app.name(), challenge, self.clock_ms())?)
+    }
+
     /// A username at least `least` long; shorter is `400`. Only new names are measured: a name someone has from
     /// before a higher least stays theirs.
     fn long_enough(name: &[u8], least: usize) -> Res<()> {
@@ -109,35 +122,11 @@ pub(crate) async fn post_register(
     if !oyip::xeddsa_verify(&account_key, &signed, &device.proof) {
         return Err(bad());
     }
-    // A known account key restores its user and keeps its name; only a new user's name is measured.
-    // The attestation, if any, over the unsigned challenge named in `Yo-Attest-Challenge`, consumed once.
-    let now = now_ms();
-    let mut taken = None;
-    let checked = match &request.attest {
-        Some(att) if app.config.attest => {
-            let by = (account_key, device.device_id);
-            taken = crate::attest::named_challenge(&headers).and_then(|c| {
-                hub.challenges.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take_open(
-                    &c,
-                    hub.clock_ms(),
-                    by,
-                )
-            });
-            crate::attest::check(&hub, &app, att, taken.map(|(c, _)| c), hub.clock_ms())?
-        }
-        _ => None,
-    };
-    let registered = register(&hub, &app, peer, &headers, &request, replace, &account_key, &checked, now).await;
-    // "Later": the app sends the same registration, with the same challenge, again. It may have been committed after
-    // all (an unknown outcome), so the challenge goes back bound to this registration, never free for another.
-    if let (Some((challenge, expiry)), Err(Refusal(StatusCode::SERVICE_UNAVAILABLE, _))) = (taken, &registered) {
-        let to = (account_key, device.device_id);
-        hub.challenges.lock().unwrap_or_else(std::sync::PoisonError::into_inner).give_back_open(challenge, expiry, to);
-    }
-    registered
+    let named = crate::attest::named_challenge(&headers);
+    register(&hub, &app, peer, &headers, &request, replace, &account_key, named, now_ms()).await
 }
 
-/// `post_register` once the request is checked and its attestation, if any, judged.
+/// `post_register` once the request is checked: its attestation, if any, judged and the account written.
 #[allow(clippy::too_many_arguments)]
 async fn register(
     hub: &Hub,
@@ -147,19 +136,18 @@ async fn register(
     request: &api::Register,
     replace: Option<u8>,
     account_key: &Key,
-    checked: &Option<crate::attest::Checked>,
+    mut named: Option<Vec<u8>>,
     now: u64,
 ) -> Res<Vec<u8>> {
-    let handle = Handle { kind: KIND_USERNAME, value: request.username.clone() };
     let device = &request.device;
-    let attested = checked.as_ref().is_some_and(|c| c.result.is_ok());
     // Whether the account key has a user decides whether the name is measured and the address charged: a copy behind
     // the others would take a restore (or this registration sent again after a "later") for a new account. A read
-    // barrier first, which also makes the devices of a `409 device_limit` below the current ones.
+    // barrier first, which also makes the devices of a `409 device_limit` below the current ones, and finds the
+    // challenge another node issued.
     hub.db.fresh().await?;
-    if hub.db.user_of_account_key(account_key)?.is_none() {
+    let new_account = hub.db.user_of_account_key(account_key)?.is_none();
+    if new_account {
         hub.limit_account_creation(app, peer, headers)?;
-        Hub::long_enough(request.username.as_slice(), Hub::name_min(app, attested))?;
         hub.allowed_name(app.name(), std::str::from_utf8(request.username.as_slice()).map_err(|_| bad())?)?;
         // An app at its `totals.accounts`: no new account, whoever asks.
         // Asked early, so a full app spends nothing more; held where the account is written (`register_within`).
@@ -170,6 +158,53 @@ async fn register(
         }
     }
     Hub::check_prekeys(&device.prekeys, true)?;
+    loop {
+        // The attestation, if any, over the unsigned challenge named in `Yo-Attest-Challenge`: judged while the
+        // challenge is open (issued at any node, unused, unexpired), and consumed in the write of the account
+        // (`register_within`), so it attests one account at most. A write that fails ("later") consumes nothing:
+        // the app sends the registration again with the same challenge. One that was committed after all (an unknown
+        // outcome) consumed it with the account, which the registration sent again then finds as its own.
+        let open = match (&request.attest, named.take()) {
+            (Some(_), Some(c)) if app.config.attest && hub.db.challenge_open(app.name(), &c, hub.clock_ms())? => {
+                Some(c)
+            }
+            _ => None,
+        };
+        let checked = match &request.attest {
+            Some(att) if app.config.attest => {
+                let challenge = open.as_deref().and_then(|c| crate::attest::Challenge::try_from(c).ok());
+                crate::attest::check(hub, app, att, challenge, hub.clock_ms())?
+            }
+            _ => None,
+        };
+        let attested = checked.as_ref().is_some_and(|c| c.result.is_ok());
+        if new_account {
+            Hub::long_enough(request.username.as_slice(), Hub::name_min(app, attested))?;
+        }
+        match write_account(hub, app, headers, request, replace, account_key, open.as_deref(), now).await? {
+            // Another registration consumed the challenge meanwhile (or it expired): this one counts as unattested.
+            db::Write::Refused(db::Conflict::ChallengeGone) => continue,
+            registered => {
+                return answer_registered(hub, request, headers, account_key, registered, &checked, now).await
+            }
+        }
+    }
+}
+
+/// The account's write (`Db::register_within`), consuming `challenge` with it.
+#[allow(clippy::too_many_arguments)]
+async fn write_account(
+    hub: &Hub,
+    app: &crate::apps::App,
+    headers: &HeaderMap,
+    request: &api::Register,
+    replace: Option<u8>,
+    account_key: &Key,
+    challenge: Option<&[u8]>,
+    now: u64,
+) -> Res<db::Write<(UserId, Option<String>, u8)>> {
+    let handle = Handle { kind: KIND_USERNAME, value: request.username.clone() };
+    let device = &request.device;
 
     let new = NewDevice {
         device_id: device.device_id,
@@ -200,8 +235,22 @@ async fn register(
             replace,
             now,
             app.config.total_accounts,
+            challenge,
         )
         .await?;
+    Ok(registered)
+}
+
+/// The answer to a registration written (`write_account`), and its attestation recorded.
+async fn answer_registered(
+    hub: &Hub,
+    request: &api::Register,
+    headers: &HeaderMap,
+    account_key: &Key,
+    registered: db::Write<(UserId, Option<String>, u8)>,
+    checked: &Option<crate::attest::Checked>,
+    now: u64,
+) -> Res<Vec<u8>> {
     // Past the account's devices (a hub that adds them): `409 device_limit` with the devices, for the owner to
     // choose the one that goes (`RegisterReplacing`). Only the account key's holder gets here (its proof above).
     if let db::Write::Refused(db::Conflict::DeviceLimit) = registered {
@@ -213,16 +262,19 @@ async fn register(
     let (user_id, username, device_id) = registered.done()?;
     // Recorded as the account's attestation, as `POST /attest` would.
     if let Some(checked) = checked {
-        crate::attest::report(hub, checked, new.app.as_deref(), now)?;
-        hub.db.record_attestation(&new.device_id, checked.platform, checked.result.err(), checked.level, now).await?;
+        let build = named_app(headers).map(|(_, build, _)| build);
+        crate::attest::report(hub, checked, build, now)?;
+        let device = &request.device.device_id;
+        hub.db.record_attestation(device, checked.platform, checked.result.err(), checked.level, now).await?;
     }
     Ok(encode(&api::Registered { user_id, username: username.map(|name| name.into_bytes().into()), device_id }))
 }
 
 /// `GET /v1/username/{name}` (spec 2.2): `204` free, `409` taken, reserved or refused by a name rule (names.rs),
-/// `400` no username or too short; by skeleton. Every answer carries `Yo-Name-Min`, the minimum for this caller: with `YO_NAME_ATTEST` on, 4 while the
-/// unsigned challenge it names in `Yo-Attest-Challenge` is open (the client attests over it and sends the result
-/// with `Register`, which decides), else 12.
+/// `400` no username or too short; by skeleton. Every answer carries `Yo-Name-Min`, the minimum for this caller:
+/// with `YO_NAME_ATTEST` on, `YO_NAME_MIN_ATTESTED` (4) while the unsigned challenge it names in
+/// `Yo-Attest-Challenge` is open anywhere in the mesh (the client attests over it and sends the result with
+/// `Register`, which decides), else `YO_NAME_MIN_UNATTESTED` (8).
 pub(crate) async fn get_username(
     State(hub): Hubs,
     ConnectInfo(peer): Peer,
@@ -230,13 +282,17 @@ pub(crate) async fn get_username(
     Path(name): Path<String>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let open = crate::attest::named_challenge(&headers).is_some_and(|c| {
-        hub.challenges.lock().unwrap_or_else(std::sync::PoisonError::into_inner).open(&c, hub.clock_ms())
-    });
     let app = hub.request_app(&headers);
-    let least = app.as_ref().map_or(crate::config::NAME_MIN, |app| Hub::name_min(app, open));
-    let answer = (|| {
+    let mut least = app.as_ref().map_or(crate::config::NAME_MIN, |app| Hub::name_min(app, false));
+    let answer = async {
         let app = hub.limit_anonymous(peer, &headers)?;
+        // Looked for only where it decides the minimum, and only once the address's limit passed: the challenge may
+        // be another node's, found after a read barrier.
+        if let Some(challenge) = crate::attest::named_challenge(&headers).filter(|_| app.config.name_attest) {
+            if hub.challenge_open(&app, &challenge).await? {
+                least = Hub::name_min(&app, true);
+            }
+        }
         oyip::net::handle::check_username_form(&name)?;
         // Taken before too short: a name someone has from before a higher least is found, not refused.
         if hub.db.username_taken(app.name(), oyip::net::handle::skeleton(&name).as_bytes())? {
@@ -244,8 +300,9 @@ pub(crate) async fn get_username(
         }
         hub.allowed_name(app.name(), &name)?;
         Hub::long_enough(name.as_bytes(), least)?;
-        Ok(StatusCode::NO_CONTENT)
-    })();
+        Ok::<_, Refusal>(StatusCode::NO_CONTENT)
+    }
+    .await;
     let mut response = answer.into_response();
     response.headers_mut().insert(api::HEADER_NAME_MIN, least.into());
     response

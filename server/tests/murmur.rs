@@ -29,6 +29,8 @@ struct MurmCluster {
     add_devices: bool,
     /// The mesh's name (one per cluster: another cluster's authorization is for another mesh).
     mesh: String,
+    /// Whether its hubs measure attestation and let it decide the name minimum (`[attestation]`, `YO_NAME_ATTEST`).
+    attest: bool,
 }
 
 impl Drop for MurmCluster {
@@ -71,6 +73,11 @@ enum Launch {
 
 impl MurmCluster {
     async fn start(add_devices: bool) -> Self {
+        Self::start_with(add_devices, false).await
+    }
+
+    /// `start`, its hubs measuring attestation (`attest`).
+    async fn start_with(add_devices: bool, attest: bool) -> Self {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!("yo-murm-test-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -80,7 +87,7 @@ impl MurmCluster {
         let keys = root.join("keys");
         assert!(Command::new(bin).env_clear().arg("test-keys").arg(&keys).status().unwrap().success());
         let mesh = format!("test-{}-{seq}", std::process::id());
-        let mut cluster = Self { root: root.clone(), hubs: vec![], urls: vec![], add_devices, mesh };
+        let mut cluster = Self { root: root.clone(), hubs: vec![], urls: vec![], add_devices, mesh, attest };
         // The operator's key (on the operator's machine in a real mesh, never on a node); every config pins it.
         let pin = cluster.operator_key("operator.key");
         for (i, region) in REGIONS.iter().enumerate() {
@@ -166,8 +173,9 @@ impl MurmCluster {
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", r#"exec "$0" 3<&0 </dev/null"#, bin]).stdin(std::process::Stdio::from(fd));
         let hub_config = config_dir.join("hub.toml");
-        fs::write(&hub_config, format!("listen = \"{addr}\"\n[mail]\nenabled = true\n[support]\nenabled = true\n"))
-            .unwrap();
+        let attestation = if self.attest { "[attestation]\nenabled = true\n" } else { "" };
+        let config = format!("listen = \"{addr}\"\n[mail]\nenabled = true\n[support]\nenabled = true\n{attestation}");
+        fs::write(&hub_config, config).unwrap();
         cmd.env_clear()
             .env("LISTEN_PID", std::process::id().to_string())
             .env("LISTEN_FDS", "1")
@@ -182,6 +190,9 @@ impl MurmCluster {
             .env("YO_HUB_KEY_FILE", keys.join("hub.key"))
             .env("YO_SERVER_CERT_FILE", keys.join("server.cert"))
             .env("YO_ZK_PARAMS_FILE", keys.join("zk.params"));
+        if self.attest {
+            cmd.env("YO_NAME_ATTEST", "on");
+        }
         match launch {
             Launch::New => {
                 cmd.env("YO_MURMUR_NEW_MESH", "1");
@@ -1028,6 +1039,91 @@ async fn register_retry_with_the_same_key_answers_as_the_first_time() {
     let body = build_register_body(&other, &auth, [62; 16], device_key, "retrying", prekeys());
     let resp = client.post(format!("{}{}", cluster.urls[2], api::REGISTER)).body(body).send().await.unwrap();
     assert_eq!(resp.status(), 409);
+}
+
+/// An unsigned App Attest challenge (`GET /attest/challenge`), as `Yo-Attest-Challenge` names it.
+async fn open_challenge(url: &str) -> String {
+    let resp = reqwest::get(format!("{url}{}", api::ATTEST_CHALLENGE)).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let issued: api::AttestChallenge = oyip::decode(&resp.bytes().await.unwrap()).unwrap();
+    oyip::b64(issued.challenge.as_slice())
+}
+
+/// `GET /username/{name}` at `url`, naming `challenge`: its status and `Yo-Name-Min`.
+async fn name_check(url: &str, name: &str, challenge: Option<&str>) -> (u16, String) {
+    let mut req = reqwest::Client::new().get(format!("{url}{}", api::username_path(name)));
+    if let Some(challenge) = challenge {
+        req = req.header(api::HEADER_ATTEST_CHALLENGE, challenge);
+    }
+    let resp = req.send().await.unwrap();
+    let min = resp.headers()[api::HEADER_NAME_MIN].to_str().unwrap().to_owned();
+    (resp.status().as_u16(), min)
+}
+
+/// Waits until `url`'s name check finds `challenge` used (`Yo-Name-Min` 8 again).
+async fn wait_used(url: &str, challenge: &str) {
+    let started = std::time::Instant::now();
+    while name_check(url, "abcd", Some(challenge)).await != (400, "8".into()) {
+        assert!(started.elapsed() < Duration::from_secs(5), "still open at {url} after 5 s");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A registration of a new account named `name` at `url` with an attestation over `challenge` (one that does not
+/// hold: no test has Apple's keys): its status.
+async fn register_attesting(url: &str, name: &str, challenge: &str) -> u16 {
+    let (account, auth) = (KeyPair::generate(&mut rand::rng()), KeyPair::generate(&mut rand::rng()));
+    let device_key = public(&KeyPair::generate(&mut rand::rng()));
+    let prekeys = api::Prekeys {
+        signed: Some(signed_prekey(1)),
+        last_resort: Some(signed_prekey(2)),
+        one_time: Vec::new(),
+        kyber: Vec::new(),
+    };
+    let body = build_register_body(&account, &auth, rand::random(), device_key, name, prekeys);
+    let mut request: api::Register = oyip::decode(&body).unwrap();
+    request.attest = Some(api::Attest { platform: api::ATTEST_IOS, payload: vec![0].into() });
+    let resp = reqwest::Client::new()
+        .post(format!("{url}{}", api::REGISTER))
+        .header(api::HEADER_ATTEST_CHALLENGE, challenge)
+        .body(oyip::encode(&request))
+        .send()
+        .await
+        .unwrap();
+    resp.status().as_u16()
+}
+
+/// The App Attest challenges are the mesh's, not a hub's memory (db/challenge.rs): one issued at a hub is open at every
+/// other, whose name check answers the attested minimum (4, else 8); a registration at another hub consumes it with its
+/// account, after which no hub finds it open; a second registration with it counts as unattested.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attestation_challenge_issued_at_one_hub_is_open_and_consumed_at_another() {
+    let cluster = MurmCluster::start_with(false, true).await;
+    let urls = &cluster.urls;
+    let challenge = open_challenge(&urls[1]).await;
+    for url in urls {
+        assert_eq!(name_check(url, "abcd", Some(&challenge)).await, (204, "4".into()), "open at {url}");
+        assert_eq!(name_check(url, "abcd", None).await, (400, "8".into()), "none named at {url}");
+    }
+    let never = oyip::b64(&[7; api::ATTEST_CHALLENGE_LEN]);
+    assert_eq!(name_check(&urls[2], "abcd", Some(&never)).await, (400, "8".into()), "one never issued");
+    // A short name with an attestation that does not hold: refused, nothing written, the challenge still open.
+    assert_eq!(register_attesting(&urls[2], "abcd", &challenge).await, 400);
+    assert_eq!(name_check(&urls[0], "abcd", Some(&challenge)).await, (204, "4".into()));
+    // Registered at another hub than the one that issued it: consumed with the account.
+    assert_eq!(register_attesting(&urls[2], "attested1", &challenge).await, 200);
+    // A copy that has not applied the registration yet still shows it open (a hint: the registration decides, after
+    // a read barrier, at the leader): closed at every hub once applied.
+    for url in urls {
+        wait_used(url, &challenge).await;
+    }
+    assert_eq!(register_attesting(&urls[0], "abcd", &challenge).await, 400, "single use");
+    assert_eq!(register_attesting(&urls[0], "attested2", &challenge).await, 200, "a long name needs none");
+    let rows: i64 = cluster
+        .db(0, "app")
+        .query_row("SELECT count(*) FROM attest_challenge WHERE device IS NULL", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 0, "no challenge left open");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

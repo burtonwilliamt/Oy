@@ -23,6 +23,8 @@ pub(super) fn upgrade(conn: &mut Connection) -> rusqlite::Result<()> {
     if !has_column(conn, "name_reserved", "kind")? {
         conn.execute_batch(super::RESERVED_KIND)?;
     }
+    // Attestation challenges (db/challenge.rs): a table of their own, no schema step.
+    conn.execute_batch(super::challenge::TABLE)?;
     skeletons_of_today(conn)
 }
 

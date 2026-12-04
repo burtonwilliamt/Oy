@@ -148,6 +148,18 @@ CREATE TABLE IF NOT EXISTS support (
     app TEXT NOT NULL DEFAULT 'yo'
 );
 CREATE INDEX IF NOT EXISTS support_by_install ON support(install, created_at, id);
+-- Attestation challenges (spec 4.2, db/challenge.rs), issued by one synced write so every node finds them: unsigned
+-- (`device` NULL) before a registration, which consumes it with its account; signed, one per device, consumed by
+-- POST /attest. Gone once used; the leader clears the expired. A table of its own, created by the first hub that
+-- knows it through the leader; a hub from before neither reads nor writes it (its challenges stay in its memory).
+CREATE TABLE IF NOT EXISTS attest_challenge (
+    challenge BLOB PRIMARY KEY,
+    app TEXT NOT NULL,
+    device BLOB,
+    expires INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS attest_challenge_by_device ON attest_challenge(device);
+CREATE INDEX IF NOT EXISTS attest_challenge_by_expiry ON attest_challenge(expires);
 CREATE TRIGGER IF NOT EXISTS reserved_username BEFORE INSERT ON account_name
 WHEN NEW.kind=2 AND EXISTS (SELECT 1 FROM name_reserved WHERE app=NEW.app AND skeleton=CAST(NEW.value AS TEXT))
 BEGIN SELECT RAISE(ABORT,'reserved username'); END;

@@ -90,6 +90,9 @@ impl Db {
         if murm.handle.leader() != Some(murm.handle.id()) {
             return Ok(left);
         }
+        if let Err(error) = self.clear_expired_challenges(crate::now_ms()).await {
+            eprintln!("oy: expired attestation challenges left for later: {error}");
+        }
         let noted: Vec<(String, Vec<u8>)> = {
             let conn = self.conn();
             let mut stmt = conn.prepare_cached("SELECT kind,id FROM account_cleanup ORDER BY since LIMIT 256")?;

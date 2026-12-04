@@ -1,5 +1,7 @@
 //! The hub's store (spec 1): SQLite, one connection, one transaction per method; no content key, sender or contacts.
 
+mod challenge;
+pub(crate) use challenge::Challenge;
 mod cleanup;
 mod inbox;
 mod leader;
@@ -176,6 +178,9 @@ pub enum Conflict {
     DeviceLimit,
     /// The app has as many accounts as it may (`[apps.NAME.totals] accounts`): `507`.
     Full,
+    /// The unsigned attestation challenge a registration was to consume is no longer open (another registration
+    /// took it, or it expired): nothing written; the registration counts as unattested (`account::register`).
+    ChallengeGone,
 }
 
 pub enum Write<T> {
@@ -1218,12 +1223,27 @@ impl Db {
         replace: Option<u8>,
         now: u64,
     ) -> rusqlite::Result<Write<(UserId, Option<String>, u8)>> {
-        self.register_within(app, skeleton, spelling, fresh, account_key, device, prekeys, most, replace, now, None)
-            .await
+        self.register_within(
+            app,
+            skeleton,
+            spelling,
+            fresh,
+            account_key,
+            device,
+            prekeys,
+            most,
+            replace,
+            now,
+            None,
+            None,
+        )
+        .await
     }
 
     /// `register`, a new account only while `app` has fewer than `total` (`[apps.NAME.totals] accounts`), counted
     /// where the account is written (`Conflict::Full`): two registrations at once never pass it together.
+    /// `challenge`: an unsigned attestation challenge of `app` (db/challenge.rs) consumed with the device, in the
+    /// same write; `Conflict::ChallengeGone`, nothing written, if it is not open.
     #[allow(clippy::too_many_arguments)]
     pub async fn register_within(
         &self,
@@ -1238,6 +1258,7 @@ impl Db {
         replace: Option<u8>,
         now: u64,
         total: Option<u64>,
+        challenge: Option<&[u8]>,
     ) -> rusqlite::Result<Write<(UserId, Option<String>, u8)>> {
         if let Some(murm) = &self.murm {
             let (registered, retired) = murm
@@ -1254,12 +1275,20 @@ impl Db {
                     replace,
                     now,
                     total,
+                    challenge,
                 )
                 .await?;
             self.settle(&retired).await;
             return Ok(registered);
         }
         self.write(|tx| {
+            if let Some(challenge) = challenge {
+                let open: bool =
+                    tx.prepare_cached(challenge::OPEN)?.query_row(params![challenge, app, now], |r| r.get(0))?;
+                if !open {
+                    return Ok(Write::Refused(Conflict::ChallengeGone));
+                }
+            }
             let taken = tx
                 .prepare_cached(
                     "SELECT 1 FROM account_device WHERE id = ?1 OR device_key = ?2 UNION ALL SELECT 1 FROM account_device_gone WHERE id = ?1",
@@ -1344,6 +1373,9 @@ impl Db {
             )?;
             release_push_token(tx, &device.device_id, device.push_platform, &device.push_token)?;
             insert_prekeys(tx, &device.device_id, prekeys, most)?;
+            if let Some(challenge) = challenge {
+                tx.execute(challenge::CONSUME, params![challenge, app, device.device_id])?;
+            }
             let username = username_of(tx, &user)?;
             Ok(Write::Done((user, username, number)))
         })
@@ -2847,6 +2879,8 @@ impl Db {
             )?;
         }
         messages += conn.execute("DELETE FROM message WHERE received_at<?", [earliest as i64])?;
+        // Attestation challenges past their time (on a mesh the leader clears them, `settle_cleanups`).
+        conn.execute(challenge::CLEAR, [now as i64])?;
         // Crash and error groups not seen for 90 days go, with their uuids and installs (spec 4).
         let kept = now.saturating_sub(DIAGNOSTICS_KEPT_DAYS * DAY_MS);
         conn.execute("DELETE FROM diag WHERE last_seen < ?1", [kept as i64])?;
@@ -4721,6 +4755,8 @@ mod tests {
                     "account_device_by_user",
                     "account_key_by_user",
                     "account_name_by_user",
+                    "attest_challenge_by_device",
+                    "attest_challenge_by_expiry",
                     "diag_install_by_day",
                     "diag_recent",
                     "diag_stat_deleted",

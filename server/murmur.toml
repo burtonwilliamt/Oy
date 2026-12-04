@@ -69,6 +69,9 @@ type = "synced"
 [tables.support]
 type = "synced"
 
+[tables.attest_challenge]
+type = "synced"
+
 # Stray — two holders in distinct zones.
 [tables.support_report]
 type = "stray"

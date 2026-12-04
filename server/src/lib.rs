@@ -252,7 +252,6 @@ pub struct Hub {
     handed: Mutex<HashMap<DeviceId, (std::time::Instant, std::collections::HashSet<u64>)>>,
     /// Inbox requests under way, by device (`INBOX_AT_ONCE`).
     fetching: Arc<Places>,
-    challenges: Mutex<attest::Challenges>,
     /// The name rules, compiled (names.rs).
     name_rules: names::Cache,
     limiter: Limiter,
@@ -373,7 +372,6 @@ impl Hub {
             handed: Mutex::default(),
             links: link::Links::default(),
             fetching: Arc::default(),
-            challenges: Mutex::default(),
             name_rules: names::Cache::default(),
             limiter: Limiter::default(),
             replay: ReplayCache::default(),

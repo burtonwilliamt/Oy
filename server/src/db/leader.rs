@@ -59,6 +59,7 @@ impl Store {
         replace: Option<u8>,
         now: u64,
         total: Option<u64>,
+        challenge: Option<&[u8]>,
     ) -> rusqlite::Result<(Write<(UserId, Option<String>, u8)>, Vec<super::cleanup::Owed>)> {
         let id = &device.device_id;
         let total = total.map(|n| n.min(i64::MAX as u64) as i64);
@@ -114,6 +115,12 @@ impl Store {
                 params![id,device.push_platform,device.push_token,app])?);
         }
         prekeys(&mut batch, id, keys, most)?;
+        // The attestation's challenge, consumed with the device in this write (db/challenge.rs): open, or the batch
+        // fails (`ChallengeGone`) and writes nothing.
+        if let Some(challenge) = challenge {
+            batch.push(statement(super::challenge::GUARD, params![challenge, app, now])?);
+            batch.push(statement(super::challenge::CONSUME, params![challenge, app, id])?);
+        }
         batch.push(statement("SELECT coalesce(spelling,CAST(value AS TEXT)) FROM account_name WHERE kind=?1 AND user_id=(SELECT id FROM account WHERE account_key=?2)",params![KIND_USERNAME,account_key])?);
         let result = match self.batch(batch).await {
             Ok(result) => result,
@@ -123,7 +130,9 @@ impl Store {
                 // after all): the same device of the same account is there, so it answers as the first time did.
                 // Also when that device took the account's last place: then its second insert finds no free number
                 // (NOT NULL fails before the id's uniqueness), which is no device limit for it.
-                let conflict = if msg.contains("account_name.") || msg.contains("reserved username") {
+                let conflict = if msg.contains(super::challenge::GONE) {
+                    Conflict::ChallengeGone
+                } else if msg.contains("account_name.") || msg.contains("reserved username") {
                     Conflict::UsernameTaken
                 } else if msg.contains("account_key.key") {
                     Conflict::KeyTaken
