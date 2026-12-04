@@ -21,22 +21,67 @@ the recipient fetches it.
 
 ## Quick start
 
-Run one server on your machine and send a message. You need Rust and `protoc`.
+Run two Oy nodes on your machine, send a message through them, and watch the mesh grow.
+
+**1. Build.** You need Rust and `protoc`.
 
 ```sh
 cargo build -p oy-hub --bin oy -p oy-cli --bin oy-client
-export PATH="$PWD/target/debug:$PATH"
-mkdir -p /tmp/oy-hub/demo && cp server/murmur.toml /tmp/oy-hub && cd /tmp/oy-hub
-oy trust-root new root.key                      # keys for a test network
-oy hub-key new hub.key
-oy trust-root server root.key 1 demo/server.cert
-oy zk new demo/zk.params
-printf 'listen = "127.0.0.1:8080"\n[mail]\nenabled = true\n[apps.demo]\n' > oy.toml
-YO_MURMUR_NEW_MESH=1 oy --config oy.toml & sleep 3   # start the server
-oy-client --hub http://127.0.0.1:8080 --state alice register ALICEALICE
-oy-client --hub http://127.0.0.1:8080 --state bob register BOBBYBOBBY
-oy-client --hub http://127.0.0.1:8080 --state alice send BOBBYBOBBY 'Oy!'
-oy-client --hub http://127.0.0.1:8080 --state bob sync 5   # Bob gets "Oy!"
+export OY="$PWD" PATH="$PWD/target/debug:$PATH"
+```
+
+**2. Start one node.** Make the keys, then the two config files: `murmur.toml` from the repo with the operator key's pin, and `oy.toml`.
+
+```sh
+mkdir -p /tmp/oy/node-1/demo && cd /tmp/oy/node-1
+oy trust-root new ../root.key                        # the network's root
+oy hub-key new hub.key                               # signs server answers
+oy trust-root server ../root.key 1 demo/server.cert  # the app's certificate
+oy zk new demo/zk.params                             # the app's group keys
+PIN=$(oy operator-key new ../operator.key)           # admits new nodes
+sed "s/operator_keys = \[\]/operator_keys = [\"$PIN\"]/" "$OY/server/murmur.toml" > murmur.toml
+```
+
+Save this as `oy.toml` in the same directory. It says where the node listens and which app it serves:
+
+```toml
+listen = "127.0.0.1:8080"
+
+[mail]
+enabled = true
+
+[apps.demo]
+```
+
+```sh
+YO_MURMUR_NEW_MESH=1 oy --config oy.toml & sleep 3  # the first node of a new mesh
+```
+
+**3. Two clients talk.** `oy-client` is the reference client, the smallest app on Oy.
+
+```sh
+oy-client --hub http://127.0.0.1:8080 --state /tmp/oy/alice register ALICEALICE
+oy-client --hub http://127.0.0.1:8080 --state /tmp/oy/bob register BOBBYBOBBY
+oy-client --hub http://127.0.0.1:8080 --state /tmp/oy/alice send BOBBYBOBBY 'Oy!'
+oy-client --hub http://127.0.0.1:8080 --state /tmp/oy/bob sync 5      # Bob gets "Oy!"
+```
+
+**4. Add a second node.** It makes its own key, the operator key authorizes it, and it joins through node 1.
+
+```sh
+mkdir -p /tmp/oy/node-2 && cd /tmp/oy/node-2
+cp -r ../node-1/hub.key ../node-1/demo .             # the network's keys
+sed -e 's/hub-1/hub-2/' -e 's/:7400/:7401/' ../node-1/murmur.toml > murmur.toml
+sed 's/:8080/:8081/' ../node-1/oy.toml > oy.toml
+KEY=$(oy node-key new)                               # this node's own key
+VIA=127.0.0.1:7400=$(cd ../node-1 && oy node-key public)
+export YO_MURMUR_JOIN=$(oy authorize --operator-key ../operator.key \
+  --node-pub $KEY --name hub-2 --mesh local --via $VIA)    # signed: hub-2 may join
+oy --config oy.toml & sleep 3                        # joins the mesh
+oy status --json --config oy.toml                    # "members": hub-1 and hub-2
+oy-client --hub http://127.0.0.1:8081 --state /tmp/oy/carol register CAROLCAROL
+oy-client --hub http://127.0.0.1:8081 --state /tmp/oy/carol send ALICEALICE 'Oy from node 2'
+oy-client --hub http://127.0.0.1:8080 --state /tmp/oy/alice sync 5    # Alice gets it on node 1
 ```
 
 To run a network of servers, use `oy-deploy` ([ops/deploy](ops/deploy)). [OPERATING.md](OPERATING.md) has every step.
