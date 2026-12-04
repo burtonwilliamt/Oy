@@ -502,6 +502,7 @@ class FakeServer:
             "tunnel": unit(self.boot, 38 << 20, 1),
             "failed_units": 0,
             **self.mesh(),
+            "nodes": self.nodes(),
             "yogpt": unit(time.time() - 26 * 3600, 112 << 20),
             # The last hour, a point a minute, as admin.remember keeps it.
             "history": self.history(),
@@ -540,6 +541,39 @@ class FakeServer:
                 views[a][b] = {"online": rtt is not None, "rtt_ms": rtt, "last_ok_ms": now - 1000}
         peers = {n: {**p, "view": views[n]} for n, p in views[nodes[0]].items()}
         return {"mesh": {"node": nodes[0], "version": "0.1.0", "at_ms": now, "peers": peers}, "mesh_history": self.mesh_past}
+
+    def nodes(self):
+        """Three nodes as oy_node_stats.py writes them (stats.json "nodes"): FSN1 leader, NRT and ORD learners."""
+        now = int(time.time() * 1000)
+        hour, minute = now // HOUR, now // 60000
+        start = minute - minute % 10 - 143 * 10
+        r = random.Random(hour)
+
+        def counts(reports):
+            out = {k: [0] * 24 for k in ("http", "http-4xx", "http-5xx", "error")}
+            for h in range(24):
+                out["http"][h] = 4000 + r.randrange(4000)
+                out["http-4xx"][h] = r.randrange(40)
+                out["http-5xx"][h] = int(r.random() < .05)
+                out["error"][h] = r.randrange(2)
+            for region, weights in reports.items():
+                for b, w in enumerate(weights):
+                    out[f"rtt-{region}-{b}"] = [r.randrange(w + 1) for _ in range(24)]
+            return out
+
+        def series(base, spread, fail=0.0):
+            return [[round(base + spread * math.sin(i / 9) + r.random() * spread / 3, 1), 0] if r.random() > fail else [None, 1]
+                    for i in range(144)]
+
+        def one(id, zone, role, reports, edge, mesh, colo):
+            return {"id": id, "zone": zone, "role": role, "lag": 0, "leader_heard_ms": None if role == "leader" else r.randrange(900),
+                    "at_ms": now - 20_000, "hour": hour, "errors": {}, "counts": counts(reports),
+                    "probe": {"step": 10, "start_min": start, "edge": series(edge, edge / 4), "cold": series(edge * 3, edge),
+                              "mesh": {k: series(v, 4, 0.01) for k, v in mesh.items()},
+                              "last": {"warm": edge, "cold": edge * 3, "colo": colo, "mesh": mesh}}}
+        return [one("hub-1", "fsn1", "leader", {"eu": [5, 3, 1, 0, 0], "am": [0, 0, 1, 1, 1]}, 9, {"hub-4": 248, "hub-5": 104}, "FRA"),
+                one("hub-4", "nrt", "learner", {"as": [1, 2, 2, 1, 0]}, 17, {"hub-1": 249, "hub-5": 150}, "NRT"),
+                one("hub-5", "ord", "learner", {"am": [2, 3, 1, 0, 0]}, 12, {"hub-1": 105, "hub-4": 151}, "ORD")]
 
     def history(self):
         if not hasattr(self, "past"):

@@ -552,9 +552,13 @@ ADMIN_SECRETS = "/etc/yo/admin.env"
 STATUS_DIR = "/run/oy-admin-status"
 
 
-def admin_env(n: Node) -> str:
-    """The admin's settings for an Oy node (no secrets): read after ADMIN_SECRETS, so these win."""
+def admin_env(n: Node, others: list[Node] = ()) -> str:
+    """The admin's settings for an Oy node (no secrets): read after ADMIN_SECRETS, so these win. `others`: the
+    members whose oy-node-stats the Mesh card fetches over the mesh's network."""
+    peers = " ".join(f"{m.id}={mesh_host(m)}:{NODE_STATS_PORT}" for m in others)
     return f"""# Written by oy-deploy admin: the admin page reads this Oy node. Secrets stay in {ADMIN_SECRETS}.
+NODE_STATS_FILE={NODE_STATS_DIR}/node.json
+NODE_STATS_PEERS="{peers}"
 YO_HUB_DB={n.data}/murmur
 YO_HUB_ENV_FILE={n.etc}/{ENV_FILE}
 YO_HUB_UNIT={n.service}.service
@@ -605,10 +609,17 @@ WantedBy=multi-user.target
 """
 
 
-def admin_plan(n: Node) -> list[Step]:
+def admin_plan(n: Node, others: list[Node] = ()) -> list[Step]:
     """The admin page on `n`, reading its Oy (Murmur data dir, `oy status`, the oy unit): the page's files into
     /opt/yo/admin (the previous kept as admin.old), its units as in the repo with oy-deploy's drop-ins, the status
-    writer. Needs the operator's /etc/yo/admin.env on the node (refused without)."""
+    writer, and the Mesh card's node stats from `n` and `others` (oy-node-stats: on `n`, then on each of `others`, after the page's files).
+    Needs the operator's /etc/yo/admin.env on the node (refused without)."""
+    nodes = [n, *others]
+    stats = node_stats_plan(n, n, nodes) + [st for m in others for st in node_stats_plan(m, n, nodes)]
+    return admin_files_plan(n, others) + stats
+
+
+def admin_files_plan(n: Node, others: list[Node]) -> list[Step]:
     out = [Step("admin", "admin user, secrets present", n, f"""if [ ! -f {ADMIN_SECRETS} ]; then
   echo {q('refused: ' + ADMIN_SECRETS + ' missing (the admin login, session key, Access and YO_ADMIN_TOKEN)')} >&2; exit 1
 fi
@@ -633,7 +644,7 @@ install -d -m 0755 {ADMIN_DIR}.new
                     put("/etc/systemd/system/oy-admin-status.service", "0644", "root"),
                     stdin=("text", admin_status_unit(n))))
     out.append(Step("admin", "admin-oy.env", n, put(f"{n.etc}/admin-oy.env", "0644", "root"),
-                    stdin=("text", admin_env(n))))
+                    stdin=("text", admin_env(n, others))))
     out.append(Step("admin", "swap in, start, check", n, f"""rm -rf {ADMIN_DIR}.old
 if [ -d {ADMIN_DIR} ]; then mv {ADMIN_DIR} {ADMIN_DIR}.old; fi
 mv {ADMIN_DIR}.new {ADMIN_DIR}
@@ -658,6 +669,88 @@ print("users.json:", "accounts", live.get("total"), "devices", live.get("devices
       "errors", sorted((live.get("errors") or {{}}).keys()) or "none", "| live error:", live.get("error"))
 print("mesh:", open("{STATUS_DIR}/status.json").read()[:300])
 EOF
+"""))
+    return out
+
+
+# --- node stats: every node's own numbers for the admin's Mesh card ---------------------------------------------------
+
+NODE_STATS_SRC = ADMIN_SRC / "oy_node_stats.py"
+NODE_STATS_BIN = "/opt/yo/node-stats/oy_node_stats.py"
+NODE_STATS_DIR = "/run/oy-node-stats"
+NODE_STATS_PORT = 8081  # on the node's mesh address: the admin's port, open between the nodes (tailnet ACL)
+
+
+def mesh_host(n: Node) -> str:
+    return n.mesh.rsplit(":", 1)[0]
+
+
+def node_stats_unit(n: Node, nodes: list[Node]) -> str:
+    peers = " ".join(f"{m.id}={m.mesh}" for m in nodes if m.mesh)
+    return f"""[Unit]
+Description=Oy node stats for the admin's Mesh card: local counts, probes to Cloudflare and the mesh (oy-deploy admin)
+After={n.service}.service network-online.target
+Wants=network-online.target
+
+[Service]
+User={n.run_as or "root"}
+ExecStart=/usr/bin/python3 -I {NODE_STATS_BIN} {NODE_STATS_DIR}
+Environment=OY_BIN={n.bin} OY_HUB_CONFIG={n.etc}/hub.toml OY_DATA={n.data}/murmur
+Environment="OY_NODE_PEERS={peers}"
+RuntimeDirectory={NODE_STATS_DIR.rsplit('/', 1)[1]}
+RuntimeDirectoryMode=0755
+StateDirectory=oy-node-stats
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+MemoryMax=64M
+CPUQuota=20%
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def node_stats_socket(n: Node, admin: Node) -> str:
+    """GET /node.json on this node's mesh address, for the admin's node only (refused before a byte is read)."""
+    return f"""[Unit]
+Description=Oy node stats on {mesh_host(n)}:{NODE_STATS_PORT} for the admin on {admin.id} (oy-deploy admin)
+
+[Socket]
+ListenStream={mesh_host(n)}:{NODE_STATS_PORT}
+FreeBind=yes
+IPAddressDeny=any
+IPAddressAllow={mesh_host(admin)}
+
+[Install]
+WantedBy=sockets.target
+"""
+
+
+def node_stats_plan(n: Node, admin: Node, nodes: list[Node]) -> list[Step]:
+    """oy-node-stats on `n`: the script, its unit and (not on the admin's own node, which reads the file) the socket
+    the admin fetches from. Read only on the hub's data; restarts nothing but itself."""
+    out = [Step("node stats", "oy_node_stats.py", n, f"install -D -m 0644 /dev/stdin {NODE_STATS_BIN}\n",
+                stdin=("file", str(NODE_STATS_SRC))),
+           Step("node stats", "unit oy-node-stats.service", n, put("/etc/systemd/system/oy-node-stats.service", "0644", "root"),
+                stdin=("text", node_stats_unit(n, nodes)))]
+    if n is not admin:
+        out.append(Step("node stats", f"socket {mesh_host(n)}:{NODE_STATS_PORT} for {admin.id}", n,
+                        put("/etc/systemd/system/oy-node-stats.socket", "0644", "root"), stdin=("text", node_stats_socket(n, admin))))
+    sock = n is not admin
+    out.append(Step("node stats", "start, check", n, f"""systemctl daemon-reload
+{"systemctl enable -q oy-node-stats.socket" if sock else "true"}
+{"if command -v ufw >/dev/null && ufw status | grep -q 'Status: active'; then ufw allow proto tcp from " + q(mesh_host(admin)) + f" to any port {NODE_STATS_PORT} >/dev/null; fi" if sock else ""}
+systemctl stop oy-node-stats.service {"oy-node-stats.socket" if sock else ""}
+{"systemctl start oy-node-stats.socket" if sock else ""}
+systemctl enable -q --now oy-node-stats.service
+for i in $(seq 40); do [ -s {NODE_STATS_DIR}/node.json ] && break; sleep 1; done
+[ -s {NODE_STATS_DIR}/node.json ] || {{ journalctl -u oy-node-stats -n 20 --no-pager >&2; exit 1; }}
+head -c 300 {NODE_STATS_DIR}/node.json; echo
 """))
     return out
 

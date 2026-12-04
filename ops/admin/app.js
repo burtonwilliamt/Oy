@@ -132,6 +132,43 @@ const hubSitesView = (hubs, now) => {
   }).filter(Boolean);
 };
 // </mesh-history-view>
+// <node-stats-view> Every node's own numbers (stats.json "nodes", oy_node_stats.py on each), pure
+// (ops/admin/test_nodes.py runs it in node): the app-reported round trips per continent over all nodes and per node,
+// each as 24 hourly shares under 100 ms (the running hour last), with the node's requests, 5xx, app errors and lag,
+// and its probes: through Cloudflare to the public name, and over the mesh to the leader (ten-minute slots).
+const nodeLabel = (n) => String(n.zone || n.id || n.name || "?").toUpperCase();
+const nodeStatsView = (nodes, now) => {
+  const list = (nodes || []).filter(Boolean);
+  if (!list.length) return null;
+  const end = Math.max(...list.map((n) => n.hour || 0));
+  const hourly = (n, kind) => Array.from({ length: 24 }, (_, i) => n.counts?.[kind]?.[i + end - (n.hour || end)] || 0);
+  const sum = (a) => a.reduce((x, y) => x + (y || 0), 0);
+  // [24 hours][5 buckets] of a region, over the given nodes.
+  const buckets = (ns, r) => Array.from({ length: 24 }, (_, h) => [0, 1, 2, 3, 4].map((b) => sum(ns.map((n) => hourly(n, `rtt-${r}-${b}`)[h]))));
+  const regionRow = (ns, r, label) => {
+    const hours = buckets(ns, r), all = [0, 1, 2, 3, 4].map((b) => sum(hours.map((h) => h[b]))), reports = sum(all);
+    const share = (h) => (sum(h) ? (100 * (h[0] + h[1])) / sum(h) : null);
+    return reports ? { region: r, label, reports, share: share(all), all, hours, shares: hours.map(share) } : null;
+  };
+  const regions = Object.entries(RTT_REGIONS).map(([r, label]) => regionRow(list, r, label)).filter(Boolean);
+  const leader = list.find((n) => n.role === "leader");
+  const rows = list.map((n) => {
+    const p = n.probe || {}, toLeader = leader && leader !== n ? p.mesh?.[leader.id] : null;
+    const slots = (s) => (s || []).map((x) => x?.[0] ?? null);
+    const fails = (s) => sum((s || []).map((x) => x?.[1] || 0));
+    return { id: n.id || n.name, label: nodeLabel(n), role: n.role || null, unreachable: n.unreachable || null,
+      stale: !n.unreachable && now - (n.at_ms || 0) > 180000, at: n.at_ms || null,
+      requests: sum(hourly(n, "http")), e5xx: sum(hourly(n, "http-5xx")), e4xx: sum(hourly(n, "http-4xx")), appErrors: sum(hourly(n, "error")),
+      lag: n.lag ?? null, heard: n.leader_heard_ms ?? null, errors: n.errors || {},
+      regions: Object.entries(RTT_REGIONS).map(([r, label]) => regionRow([n], r, label)).filter(Boolean),
+      start: p.start_min ?? null, step: p.step || 10,
+      edge: { last: p.last?.warm ?? null, cold: p.last?.cold ?? null, colo: p.last?.colo || null, error: p.last?.error || null, slots: slots(p.edge), fails: fails(p.edge) },
+      mesh: leader && leader !== n ? { to: nodeLabel(leader), last: p.last?.mesh?.[leader.id] ?? null, slots: slots(toLeader), fails: fails(toLeader) } : null,
+      peers: Object.entries(p.last?.mesh || {}).map(([id, ms]) => ({ id, label: nodeLabel(list.find((m) => m.id === id) || { id }), ms })) };
+  });
+  return { end, regions, nodes: rows };
+};
+// </node-stats-view>
 // A crash or error group's title and text from its payload; "expected" ones (known to happen) count but stay hidden.
 const diagPayload = (d) => {
   try { return JSON.parse(d.payload) ?? {}; } catch { return d.payload ?? {}; }
@@ -421,6 +458,7 @@ if (document.body.classList.contains("login")) {
     });
     part(() => drawMesh(s.mesh));
     part(() => drawMeshHistory(s.mesh_history));
+    part(() => drawNodeStats(s.nodes));
     if (hub === which) part(() => drawHubCounts(s.hubs));
     else tick();
     redrawDetail(["server", "svc"]);
@@ -2851,7 +2889,81 @@ if (document.body.classList.contains("login")) {
     row.append(el("span", "", label), el("span", "mesh-share", value), chart);
     return row;
   };
+  // A line over the slots (ms), each slot's popup on hover; a sample with no neighbour is a dot.
+  const traceSvg = (values, tip) => {
+    const seen = values.filter((v) => v != null);
+    const line = svg("svg", { class: "spark mesh-trace", viewBox: "0 0 140 28", preserveAspectRatio: "none" });
+    if (!seen.length) return line;
+    const lo = Math.min(...seen), hi = Math.max(...seen);
+    let path = "";
+    values.forEach((v, i) => {
+      if (v == null) return;
+      const x = 140 * (i + 0.5) / values.length, y = hi === lo ? 14 : 25 - 22 * (v - lo) / (hi - lo);
+      path += (values[i - 1] == null ? "M" : "L") + x + " " + y + " ";
+      if (values[i - 1] == null && values[i + 1] == null) line.append(svg("circle", { cx: x, cy: y, r: 2 }));
+    });
+    if (path.includes("L")) line.append(svg("path", { d: path }));
+    line.dataset.samples = seen.length;
+    line.dataset.first = Math.max(0, values.findIndex((v) => v != null));
+    hoverTip(line, values.length, tip);
+    return line;
+  };
+  // Every node's numbers (stats.json "nodes"): the app-reported round trips per continent over all nodes, then per
+  // node its requests, errors and lag, its continents, and its probes. Without node stats the section stays as it was.
+  let nodeStatsOn = false, previousNodeStats;
+  const drawNodeStats = (list) => {
+    const v = nodeStatsView(list, Date.now());
+    nodeStatsOn = !!v;
+    if (!v) return;
+    const key = JSON.stringify(list);
+    if (key === previousNodeStats) return;
+    previousNodeStats = key;
+    const hour0 = v.end - 23, hourHead = (i) => SLOT_TIME.formatRange((hour0 + i) * 3600000, (hour0 + i + 1) * 3600000 - 60000);
+    const rttTip = (row, where) => (i) => ({ head: hourHead(i), note: "Reported by the apps (proxy region), at most once every 10 minutes each.",
+      rows: [{ section: `${row.label} · ${where}` }, { label: "Reports", value: num(row.hours[i].reduce((a, b) => a + b, 0)) },
+        { label: "Under 100 ms", value: pctText(row.shares[i]) }, ...RTT_BUCKETS.map((label, j) => ({ label, value: num(row.hours[i][j]) }))] });
+    const regionSeries = (row, where, indent) => {
+      const s = meshSeries(`${indent ? "· " : ""}${row.label} · ${num(row.reports)}`, pctText(row.share), sparkBars(row.shares, "", rttTip(row, where), null, null, 100));
+      return hint(s, { head: `${row.label} · ${where} · 24 h`, rows: [{ label: "Reports", value: num(row.reports) }, { label: "Under 100 ms", value: pctText(row.share) },
+        ...RTT_BUCKETS.map((label, j) => ({ label, value: num(row.all[j]) }))] });
+    };
+    const out = [];
+    if (v.regions.length) out.push(...v.regions.map((r) => regionSeries(r, "all nodes")));
+    else out.push(el("div", "tn", "No round trips reported in 24 h."));
+    const ms = (x) => (x == null ? "–" : `${Math.round(x)} ms`);
+    for (const n of v.nodes) {
+      const head = el("h3", "mesh-node-head");
+      const bad = n.unreachable || n.stale || n.e5xx > n.requests / 1000 || (n.lag ?? 0) > 100;
+      head.append(el("span", `dot ${n.unreachable || n.stale ? "bad" : "ok"}`), ` ${n.label}${n.role ? " · " + n.role : ""}`);
+      const facts = n.unreachable ? `not reachable: ${n.unreachable}` : `${num(n.requests)} requests · ${num(n.e5xx)} 5xx · ${num(n.appErrors)} app errors · lag ${n.lag ?? "–"}`;
+      head.append(el("small", bad ? "warn" : "", facts));
+      out.push(hint(head, { head: `${n.label} (${n.id}) · 24 h`, rows: [{ label: "Role", value: n.role || "–" },
+        { label: "Requests", value: num(n.requests) }, { label: "4xx", value: num(n.e4xx) }, { label: "5xx", value: num(n.e5xx), cls: n.e5xx ? "bad" : "" },
+        { label: "App error reports", value: num(n.appErrors) }, { label: "Lag", value: n.lag ?? "–" },
+        { label: "Leader heard", value: n.heard == null ? "–" : `${num(n.heard)} ms ago` },
+        { label: "Numbers from", value: n.at ? clock(n.at) + (n.stale ? " (stale)" : "") : "–", cls: n.stale ? "bad" : "" },
+        ...Object.entries(n.errors).map(([k, e]) => ({ label: `Error (${k})`, value: e, cls: "bad" })),
+        ...(n.peers.length ? [{ section: "Mesh, TCP connect" }, ...n.peers.map((p) => ({ label: `→ ${p.label}`, value: p.ms == null ? "down" : ms(p.ms), cls: p.ms == null ? "bad" : "" }))] : [])] }));
+      if (n.unreachable) continue;
+      out.push(...n.regions.map((r) => regionSeries(r, n.label, true)));
+      const slotHead = (i) => (n.start == null ? "" : SLOT_TIME.formatRange((n.start + i * n.step) * 60000, (n.start + (i + 1) * n.step - 1) * 60000));
+      const probeTip = (label, values) => (i) => ({ head: slotHead(i), rows: [{ section: `${n.label} · ${label}` }, { label: "Average", value: ms(values[i]) }] });
+      const edge = meshSeries(`· Edge ${n.edge.colo || ""}`.trimEnd(), n.edge.error ? "fail" : ms(n.edge.last), traceSvg(n.edge.slots, probeTip("through Cloudflare", n.edge.slots)));
+      out.push(hint(edge, { head: `${n.label} → hub.justyo.app through Cloudflare`, note: "Once a minute from the node itself: what a user near it waits for one request on an open connection.",
+        rows: [{ label: "Warm (latest)", value: ms(n.edge.last) }, { label: "New connection", value: ms(n.edge.cold) }, { label: "Data centre", value: n.edge.colo || "–" },
+          { label: "Failed (24 h)", value: num(n.edge.fails), cls: n.edge.fails ? "bad" : "" }, ...(n.edge.error ? [{ label: "Error", value: n.edge.error, cls: "bad" }] : [])] }));
+      if (n.mesh) {
+        const m = meshSeries(`· Mesh → ${n.mesh.to}`, ms(n.mesh.last), traceSvg(n.mesh.slots, probeTip(`mesh → ${n.mesh.to}`, n.mesh.slots)));
+        out.push(hint(m, { head: `${n.label} → ${n.mesh.to} (leader) over the mesh`, note: "A TCP connect to the leader's mesh port once a minute: one round trip.",
+          rows: [{ label: "Latest", value: ms(n.mesh.last) }, { label: "Failed (24 h)", value: num(n.mesh.fails), cls: n.mesh.fails ? "bad" : "" }] }));
+      }
+    }
+    $("mesh-users").replaceChildren(...out);
+    $("mesh-users-box").querySelector("h3").textContent = "User round trips under 100 ms · 24 h · per node";
+    $("mesh-users-box").hidden = false;
+  };
   const drawUserRtt = h => {
+    if (nodeStatsOn) return;
     const events = h?.events || {}, weekly = range === 7 && h?.week?.events;
     const days = new Map(), daily = {};
     if (!weekly && range !== 1) {

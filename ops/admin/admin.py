@@ -632,6 +632,53 @@ def mesh_history():
         return None
 
 
+# Every node's own numbers (oy_node_stats.py, once a minute): this node's from its file, the other members' from
+# their oy-node-stats socket over the mesh's network (NODE_STATS_PEERS "hub-4=100.70.185.21:8081 ...", written by
+# oy-deploy admin; each socket admits this node only). Fetched at most every 30 s, all at once; a node that does not
+# answer is listed with its error. Counts and milliseconds only.
+NODE_STATS_FILE = os.environ.get("NODE_STATS_FILE", "/run/oy-node-stats/node.json")
+
+
+def node_stats_peers(text: str) -> list[tuple[str, str]]:
+    return [(name, addr) for name, _, addr in (item.partition("=") for item in text.split()) if name and addr]
+
+
+def fetch_node(name: str, addr: str) -> dict:
+    try:
+        if addr == "local":
+            data = json.loads(read_bytes(NODE_STATS_FILE))
+        else:
+            with urllib.request.urlopen(f"http://{addr}/node.json", timeout=3) as r:
+                data = json.load(r)
+        if not isinstance(data, dict):
+            raise ValueError("not an object")
+        return {"name": data.get("id") or name, **data}
+    except (OSError, ValueError) as e:
+        return {"name": name, "id": name, "unreachable": str(getattr(e, "reason", e))[:120]}
+
+
+@lru_cache(maxsize=2)
+def _nodes(slot: int) -> list[dict]:
+    peers = [("local", "local")] + node_stats_peers(os.environ.get("NODE_STATS_PEERS", ""))
+    out = [None] * len(peers)
+
+    def one(i, name, addr):
+        out[i] = fetch_node(name, addr)
+    threads = [threading.Thread(target=one, args=(i, *p)) for i, p in enumerate(peers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(5)
+    nodes = [n for n in out if n]
+    if all(n.get("unreachable") for n in nodes):
+        return []  # no oy-node-stats anywhere yet (or none answers): the card as before
+    return nodes
+
+
+def nodes() -> list[dict]:
+    return _nodes(int(time.time() // 30))
+
+
 # The server's figures once a minute, the last hour: the Server rows' bars. All three series are kept in a small file
 # (HISTORY_FILE) so a restart does not empty them.
 # Each [ms, cpu %, memory %, disk %, rx B/s, tx B/s].
@@ -763,6 +810,7 @@ def stats_now() -> dict:
         "failed_units": section("failed_units", failed_unit_count),
         "mesh": section("mesh", mesh),
         "mesh_history": section("mesh_history", mesh_history),
+        "nodes": section("nodes", nodes),
     }
 
 

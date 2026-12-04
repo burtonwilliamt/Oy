@@ -198,12 +198,14 @@ def cmd_apps(s: config.Settings, a) -> int:
 
 
 def cmd_admin(s: config.Settings, a) -> int:
-    """The admin page on the named nodes (usually the one behind a.justyo.app), reading their Oy."""
+    """The admin page on the named nodes (usually the one behind a.justyo.app), reading their Oy; the Mesh card's
+    node stats on every node of the config (oy-node-stats, read only, nothing else restarted)."""
     if not a.nodes:
         raise SystemExit("oy-deploy admin: name the node(s)")
     runner = run.Runner(dry_run=a.dry_run, timeout=a.timeout)
     for n in (s.node(x) for x in a.nodes):
-        runner.run(steps.admin_plan(n))
+        others = [m for m in s.nodes if m is not n and m.mesh and not m.planned and "<" not in m.ssh]
+        runner.run(steps.admin_plan(n, others))
     return 0
 
 

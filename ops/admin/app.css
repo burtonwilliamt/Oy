@@ -1351,6 +1351,12 @@ body.dash { --gap: 16px; --inset: 16px; --caption: 13px; max-width: 2400px; padd
 .mesh-series .mesh-share { font-variant-numeric: tabular-nums; }
 .mesh-graphs .mesh-series .spark { grid-column: 3; height: 16px; width: 100%; max-width: none; }
 .mesh-series small { display: block; }
+#mesh-users .mesh-series { grid-template-columns: 118px 52px minmax(0, 1fr); }
+#mesh-users .mesh-node-head { margin: 8px 0 1px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; }
+#mesh-users .mesh-node-head small { color: var(--muted); font-weight: 400; font-variant-numeric: tabular-nums; }
+#mesh-users .mesh-node-head small.warn { color: var(--warn); }
+#mesh-users .mesh-node-head .dot { align-self: center; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+#mesh-users .mesh-node-head .dot.ok { background: var(--ok); } #mesh-users .mesh-node-head .dot.bad { background: var(--bad); }
 .mesh-trace circle { fill: #5dade2; }
 .mesh-trace path { fill: none; stroke: #5dade2; stroke-width: 2; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
 .mesh-sites { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 4px var(--gap); margin-top: var(--gap); }

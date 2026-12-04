@@ -30,6 +30,37 @@ def test_admin_dry_run_installs_the_page_reading_the_node(tmp_path, capsys):
     assert "/etc/oy/admin-oy.env" in out
 
 
+def test_node_stats_on_every_node_the_learners_open_to_the_admins_node_only(tmp_path, capsys):
+    path = tmp_path / "oy-deploy.toml"
+    path.write_text(CFG.replace('data = "/var/lib/oy"', 'data = "/var/lib/oy"\nmesh = "100.76.56.87:7400"') + """
+[[node]]
+id = "hub-4"
+zone = "nrt"
+ssh = "root@192.0.2.14"
+mesh = "100.70.185.21:7400"
+role = "learner"
+""")
+    assert cli.main(["--config", str(path), "admin", "hub-1", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "oy-node-stats.socket" in out and "/opt/yo/node-stats/oy_node_stats.py" in out
+    hub1, hub4 = config.parse({"node": [
+        {"id": "hub-1", "zone": "fsn1", "ssh": "root@192.0.2.10", "mesh": "100.76.56.87:7400", "etc": "/etc/oy", "data": "/var/lib/oy"},
+        {"id": "hub-4", "zone": "nrt", "ssh": "root@192.0.2.14", "mesh": "100.70.185.21:7400", "role": "learner"}]}).nodes
+    plan = steps.admin_plan(hub1, [hub4])
+    on1, on4 = [st for st in plan if st.node is hub1], [st for st in plan if st.node is hub4]
+    assert {st.phase for st in on4} == {"node stats"}
+    sock = next(st for st in on4 if st.title.startswith("socket")).stdin[1]
+    assert "ListenStream=100.70.185.21:8081" in sock and "IPAddressAllow=100.76.56.87" in sock and "IPAddressDeny=any" in sock
+    # The admin's own node reads the file: no socket there (its mesh address's 8081 is the page's, for the ingress).
+    assert not any(st.title.startswith("socket") for st in on1)
+    unit = steps.node_stats_unit(hub4, [hub1, hub4])
+    assert "User=yo\n" in unit and "OY_DATA=/var/lib/yo/murmur" in unit
+    assert 'OY_NODE_PEERS=hub-1=100.76.56.87:7400 hub-4=100.70.185.21:7400' in unit
+    assert 'NODE_STATS_PEERS="hub-4=100.70.185.21:8081"' in steps.admin_env(hub1, [hub4])
+    # Nothing of Oy itself is restarted on the learner: only oy-node-stats.
+    assert not any("restart" in st.script or "oy.service " in st.script for st in on4)
+
+
 def test_every_file_it_sends_is_in_the_repo():
     for st in steps.admin_plan(node()):
         if st.stdin and st.stdin[0] == "file":
