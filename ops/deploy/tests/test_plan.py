@@ -83,16 +83,23 @@ def test_existing_non_root_node_uses_sudo(tmp_path, capsys):
     assert run.argv(config.Node("hub-2", "us", "admin@192.0.2.20"), "true")[-1].startswith("sudo -n bash -c ")
 
 
-def test_update_dry_run_is_rolling_with_leave(tmp_path, capsys):
-    out = dry(tmp_path, capsys, "update", "--all", "--dry-run")
+def test_update_is_one_node_in_place(tmp_path, capsys):
+    out = dry(tmp_path, capsys, "update", "hub-2", "--dry-run")
     titles = [line.split("] ", 1)[1].split(" -- ")[0] for line in out.splitlines() if line.startswith("# [")]
-    one = ["safe to update (upgrade blockers)", "upload binary", "swap binary", "leave: hand over leadership and stray copies", "restart",
-           "wait healthy", "catch up"]
-    assert titles == one + one
-    assert out.index("-- hub-1") < out.index("-- hub-2")
-    assert "/opt/yo/oy leave" in out
-    out = dry(tmp_path, capsys, "update", "hub-2", "--skip-leave", "--dry-run")
-    assert "leave" not in out and "-- hub-1" not in out
+    assert titles == ["safe to update (upgrade blockers)", "upload binary (checksum checked on the node)",
+                      "the same Murmur (else every node stops at once)", "swap binary (the one before kept as .prev)",
+                      "restart", "wait healthy", "catch up"]
+    assert "-- hub-1" not in out, "only the node named"
+    assert " leave" not in out, "never oy leave: it is final"
+    assert "sha256sum -c" in out and ".prev" in out
+
+
+def test_a_mesh_of_one_node_may_change_murmur(tmp_path):
+    n = config.Node("hub-1", "eu", "root@192.0.2.10")
+    titles = [st.title for st in steps.update_plan(n, "oy", "0" * 64, alone=True)]
+    assert "the same Murmur (else every node stops at once)" not in titles
+    titles = [st.title for st in steps.update_plan(n, "oy", "0" * 64, alone=False)]
+    assert "the same Murmur (else every node stops at once)" in titles
 
 
 def test_no_secret_on_any_command_line():
@@ -177,13 +184,13 @@ def test_status_script_against_a_fake_hub(tmp_path):
     json.dumps(row)
 
 
-@pytest.mark.parametrize("args", [["--all"], ["hub-2"], ["hub-2", "--plain"], ["hub-2", "--skip-leave"]])
-def test_update_is_blocked(tmp_path, monkeypatch, args):
-    cfg = tmp_path / "blocked.toml"
+@pytest.mark.parametrize("args", [["--all"], [], ["hub-1", "hub-2"], ["hub-2", "--skip-leave"]])
+def test_update_takes_one_node_only(tmp_path, monkeypatch, args):
+    cfg = tmp_path / "one.toml"
     cfg.write_text("")
     monkeypatch.setattr(cli.config, "load", lambda _: None)
     monkeypatch.setattr(cli.run, "Runner", lambda *a, **k: pytest.fail("ran a step"))
-    with pytest.raises(SystemExit, match="blocked"):
+    with pytest.raises(SystemExit):
         cli.main(["--config", str(cfg), "update", *args])
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import getpass
 import json
 import os
@@ -173,16 +174,20 @@ def targets(s: config.Settings, a) -> list[config.Node]:
 
 
 def cmd_update(s: config.Settings, a) -> int:
-    if not a.dry_run:  # `leave` is final, a node that left does not come back by itself: --all could end the mesh
-        raise SystemExit("oy-deploy update: blocked, it can take every hub out of the mesh; only --dry-run works")
-    nodes, path = targets(s, a), binary(s, a)
-    plans = [steps.update_plan(n, path, leave=not a.skip_leave) for n in nodes]
+    """One node, in place (`steps.update_plan`): never `--all`, never several in one run, so no run can take more than
+    one hub away at a time; the operator starts the next once this one is healthy and caught up."""
+    if len(a.nodes) != 1:
+        raise SystemExit("oy-deploy update: one node at a time: oy-deploy update NODE --binary OY")
+    n, path = s.node(a.nodes[0]), binary(s, a)
+    digest = hashlib.sha256(Path(path).read_bytes()).hexdigest() if Path(path).is_file() else "0" * 64
+    if s.binary_sha256 and digest != s.binary_sha256 and not a.dry_run:
+        raise SystemExit(f"oy-deploy update: {path}: sha256 {digest}, the config pins {s.binary_sha256} "
+                         "(update binary_sha256 for a new release)")
+    plan = steps.update_plan(n, path, digest, alone=len(s.nodes) == 1)
     if use_tui(a):
         from .tui import RunApp
-        return RunApp(s, [st for p in plans for st in p], f"update {', '.join(n.id for n in nodes)}").run() or 0
-    runner = run.Runner(dry_run=a.dry_run, timeout=a.timeout)
-    for plan in plans:  # rolling: the next node only once this one is healthy and caught up
-        runner.run(plan)
+        return RunApp(s, plan, f"update {n.id}").run() or 0
+    run.Runner(dry_run=a.dry_run, timeout=a.timeout).run(plan)
     return 0
 
 
@@ -482,10 +487,8 @@ def parser() -> argparse.ArgumentParser:
     common(fo)
 
     up = sub.add_parser("update", help="rolling update: leave, replace binary, restart, wait healthy")
-    up.add_argument("nodes", nargs="*", help="node ids (in this order)")
-    up.add_argument("--all", action="store_true", help="every node in the config, one after the other")
+    up.add_argument("nodes", nargs="*", help="the one node to update")
     up.add_argument("--binary", help="the oy binary to install")
-    up.add_argument("--skip-leave", action="store_true", help="for a node that is down: no leave first")
     common(up)
 
     ap = sub.add_parser("apps", help="the apps' sections and keys onto the nodes, then oy reload, one by one")

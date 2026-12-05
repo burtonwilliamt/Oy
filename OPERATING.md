@@ -125,25 +125,25 @@ These keep the mesh inside what Murmur guarantees; each avoids a known gap (Murm
 - **Clocks on NTP** on every node (Ubuntu's systemd-timesyncd is on by default; keep it on). A large correction
   (minutes or more) is an incident: note the time, check every node's clock, and check that deletes and removals still
   behave.
-- **Updates stop every node:** all at once, and only when no node joined in the last 5 minutes. Then update all of them
-  and start them again. There are no rolling updates (`oy-deploy update` stays blocked).
+- **A Murmur change stops every node:** all at once, and only when no node joined in the last 5 minutes. Then update
+  all of them and start them again. A binary with the same Murmur goes one node at a time (`oy-deploy update NODE`).
 - **Limits:** an election takes about 6 s (synced writes and reads wait for it), up to about 100 nodes, clock skew well
   under 25 hours, and a lost or restored disk never returns.
 
 ### update
 
-**Blocked:** only `--dry-run` works. `leave` is final, so `--all` could take every hub out of the mesh.
+`oy-deploy update NODE --binary OY [--dry-run]`: one node per run, in place; never `--all`, never several nodes, and
+never `oy leave` (final in Murmur 0.2: a node that left never comes back). The next node only once this one is healthy
+and caught up.
 
-First, per node, the hub must say the mesh is safe to update (`upgrade.safe` in its status, Murmur's upgrade
-blockers: a retired member, a removal within 23 h, a join within 5 minutes, a handover under way; "cannot tell" when
-the leader does not answer); else the plan stops with the reasons. Then, per node, one after the other: upload the
-binary beside the old one, swap it in, `oy leave` (hands over
-leadership and stray copies), restart, wait until healthy and caught up. `--skip-leave` for a node that is down.
+First the hub must say the mesh is safe to update (`upgrade.safe` in its status, Murmur's upgrade blockers: a retired
+member, a removal within 23 h, a join within 5 minutes, a handover under way; "cannot tell" when the leader does not
+answer); else the plan stops with the reasons. A binary other than the config's `binary_sha256` is refused before
+anything runs. Then: the binary uploaded beside the old one and its SHA-256 checked on the node; in a mesh of more
+than one node, a binary built with another Murmur refused (that update stops every node at once, above); the old
+binary kept as `BIN.prev`; the new one swapped in; restart; wait until healthy and caught up.
 
-A `oy leave` that cannot finish (a voter whose last count of the voters fails while the leader does not call it
-removed) is an error: the plan stops there, and the node keeps running, still counted and perhaps already retired
-(it answers 503). Run `oy leave` again once the other voters and the leader answer, or `oy remove NAME` on
-another node. Never restart it as if it had left.
+Rollback of a node: `mv BIN.prev BIN` and restart it, the same way.
 
 ### apps
 

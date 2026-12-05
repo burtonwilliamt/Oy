@@ -945,15 +945,26 @@ fi
     return Step("update", "safe to update (upgrade blockers)", n, check)
 
 
-def update_plan(n: Node, binary: str, leave: bool = True) -> list[Step]:
-    new = q(n.bin + ".new")
+def update_plan(n: Node, binary: str, sha256: str, alone: bool) -> list[Step]:
+    """One node's update in place: no `oy leave` (final in Murmur 0.2: a node that left never comes back), only a
+    restart, which the mesh rides out as any restart. Refused unless the hub says the mesh is safe to update now; the
+    upload's SHA-256 checked on the node; in a mesh of more nodes (`alone` false) a binary of another Murmur refused,
+    since nodes of two Murmur versions refuse each other: that update stops every node at once (OPERATING.md). The
+    binary before stays beside it (`.prev`) for a rollback by hand."""
+    new, cur, prev = q(n.bin + ".new"), q(n.bin), q(n.bin + ".prev")
     steps = [upgrade_check(n)]
-    steps.append(Step("update", "upload binary", n, f"cat > {new}\nchmod 0755 {new}\n", stdin=("file", binary)))
-    # The running hub keeps its old file open; the swap first, so a restart by systemd after leave takes the new one.
-    steps.append(Step("update", "swap binary", n, f"mv -f {new} {q(n.bin)}\n"))
-    if leave:
-        steps.append(Step("update", "leave: hand over leadership and stray copies", n, mesh_cmd(n, "leave")))
+    steps.append(Step("update", "upload binary (checksum checked on the node)", n,
+                      f"cat > {new}\nchmod 0755 {new}\n"
+                      f'echo "{sha256}  {n.bin}.new" | sha256sum -c --quiet - || '
+                      f'{{ rm -f {new}; echo "refused: checksum" >&2; exit 1; }}\n',
+                      stdin=("file", binary)))
+    if not alone:
+        steps.append(Step("update", "the same Murmur (else every node stops at once)", n,
+                          f"old=$({cur} --version | awk '{{print $NF}}'); now=$({new} --version | awk '{{print $NF}}')\n"
+                          f'[ "$old" = "$now" ] || {{ rm -f {new}; echo "refused: Murmur $old -> $now: update every node '
+                          f'at once (OPERATING.md)" >&2; exit 1; }}\n'))
     steps += [
+        Step("update", "swap binary (the one before kept as .prev)", n, f"cp -a {cur} {prev}\nmv -f {new} {cur}\n"),
         Step("update", "restart", n, f"systemctl restart {n.service}\n"),
         Step("online", "wait healthy", n, wait="online"),
         Step("sync", "catch up", n, wait="sync"),
