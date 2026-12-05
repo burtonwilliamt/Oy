@@ -575,8 +575,9 @@ def apps_plan(s: Settings, n: Node) -> list[Step]:
 # --- admin: the admin page on a node, one or more environments (services) --------------------------------------
 # One admin instance on one server shows every service that has a node there: each service's TOML is an environment
 # (its [admin] section: label, bots, ...), the first the page's default. oy-deploy writes the page's configuration
-# (ADMIN_CONFIG) from them; the admin reads nothing else of a service. No secret leaves the node: each hub's admin
-# token is copied on the node from that hub's oy.env into the admin's token file (root only, read by systemd).
+# (ADMIN_CONFIG, in ADMIN_ETC) from them; the admin reads nothing else of a service. No secret leaves the node: each
+# hub's admin token is copied on the node from that hub's oy.env into the admin's token file (root only, read by
+# systemd).
 
 ADMIN_SRC = Path(__file__).resolve().parents[2] / "admin"
 ADMIN_DIR = "/opt/yo/admin"
@@ -587,7 +588,10 @@ ADMIN_UNITS = ("yo-admin.service", "yo-admin-users.service", "yo-admin-users.tim
 # The admin's own secrets (login, session key, Cloudflare Access): the operator's file, never written here.
 ADMIN_SECRETS = "/etc/yo/admin.env"
 ADMIN_TOKENS = "admin-tokens.env"  # in the first environment's etc: each hub's admin token, copied on the node
-ADMIN_CONFIG = "admin.toml"  # in the first environment's etc
+# The page's configuration (no secrets) in a directory of its own the page's user reads: root:yo-admin 0750, the file
+# 0640. Not in a service's etc (root-only, its secrets beside it): there the page could not reach it.
+ADMIN_ETC = "/etc/oy-admin"
+ADMIN_CONFIG = f"{ADMIN_ETC}/admin.toml"
 STATUS_DIR = "/run/oy-admin-status"  # one directory per environment below it
 NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 # [admin] keys passed to the page as they are (envs.py); the rest are oy-deploy's.
@@ -685,7 +689,7 @@ def admin_dropins(envs: list[Env]) -> dict[str, str]:
     tokens; the collector runs as the first environment's hub user, reading every environment's Murmur files (a -shm
     it may create stays a hub's)."""
     n = envs[0].n
-    config = f"[Service]\nEnvironment=ADMIN_CONFIG={n.etc}/{ADMIN_CONFIG}\n"
+    config = f"[Service]\nEnvironment=ADMIN_CONFIG={ADMIN_CONFIG}\n"
     return {
         "yo-admin.service": config + f"EnvironmentFile={n.etc}/{ADMIN_TOKENS}\n",
         "yo-admin-users.service": config + f"""User={n.run_as or "root"}
@@ -745,6 +749,7 @@ def admin_files_plan(envs: list[Env]) -> list[Step]:
   echo {q('refused: ' + ADMIN_SECRETS + ' missing (the admin login, session key and Cloudflare Access)')} >&2; exit 1
 fi
 id -u yo-admin >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin yo-admin
+install -d -m 0750 -o root -g yo-admin {ADMIN_ETC}
 if [ ! -d /run/yo-admin-request ] && ! grep -rqs yo-admin-request /etc/tmpfiles.d /usr/lib/tmpfiles.d; then
   printf 'd /run/yo-admin-request 0750 yo-admin yo-admin -\\n' > /etc/tmpfiles.d/oy-admin.conf
   systemd-tmpfiles --create /etc/tmpfiles.d/oy-admin.conf
@@ -764,7 +769,7 @@ install -d -m 0755 {ADMIN_DIR}.new
     for e, u in zip(envs, status_units):
         out.append(Step("admin", f"unit {u}", n, put(f"/etc/systemd/system/{u}", "0644", "root"),
                         stdin=("text", admin_status_unit(e))))
-    out.append(Step("admin", f"{ADMIN_CONFIG}: {', '.join(names)}", n, put(f"{n.etc}/{ADMIN_CONFIG}", "0644", "root"),
+    out.append(Step("admin", f"{ADMIN_CONFIG}: {', '.join(names)}", n, put(ADMIN_CONFIG, "0640", "yo-admin"),
                     stdin=("text", admin_config(envs))))
     out.append(Step("admin", "the hubs' admin tokens (copied on the node)", n, admin_tokens_script(envs)))
     out.append(Step("admin", "swap in, start, check", n, f"""rm -rf {ADMIN_DIR}.old
@@ -776,6 +781,23 @@ if [ -f /etc/systemd/system/oy-admin-status.service ]; then
   rm -f /etc/systemd/system/oy-admin-status.service
 fi
 rm -f {n.etc}/admin-oy.env
+# Before {ADMIN_ETC}: the configuration in the service's etc, which the page's user then needed a way into (an ACL
+# by hand). Both go: the page reads nothing there.
+rm -f {n.etc}/admin.toml
+if command -v setfacl >/dev/null && getfacl -cp {n.etc} 2>/dev/null | grep -q '^user:yo-admin:'; then
+  setfacl -x u:yo-admin {n.etc} && echo 'removed the yo-admin ACL on {n.etc}'
+fi
+if command -v setfacl >/dev/null && getfacl -cp {n.etc} 2>/dev/null | grep -q '^default:user:yo-admin:'; then
+  setfacl -d -x u:yo-admin {n.etc}
+fi
+# Nothing else extended left (only the mask the ACL brought): back to the plain mode, no "+".
+if command -v setfacl >/dev/null && getfacl -cp {n.etc} 2>/dev/null | grep -q '^mask::' \
+    && ! getfacl -cp {n.etc} 2>/dev/null | grep -Eq '^(default:)?(user|group):[^:]+:'; then
+  setfacl -b {n.etc}
+fi
+# The page's user reads its configuration, and nothing of the service's etc.
+runuser -u yo-admin -- python3 -I -c 'import sys, tomllib; tomllib.load(open(sys.argv[1], "rb"))' {ADMIN_CONFIG} || {{
+  echo {q("refused: yo-admin cannot read " + ADMIN_CONFIG)} >&2; exit 1; }}
 systemctl daemon-reload
 systemctl enable -q yo-admin.service yo-admin-users.timer yo-admin-users.path {" ".join(status_units)}
 systemctl restart {" ".join(status_units)} yo-admin.service

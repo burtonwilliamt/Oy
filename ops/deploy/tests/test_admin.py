@@ -82,7 +82,26 @@ def test_one_admin_two_environments_from_the_services_files(tmp_path, capsys):
         assert f"/opt/yo/admin.new/{f}" in out
     for u in steps.ADMIN_UNITS + ("oy-admin-status-yo.service", "oy-admin-status-yo-dev.service"):
         assert f"/etc/systemd/system/{u}" in out
-    assert "/etc/oy/admin.toml" in out and "/etc/oy/admin-oy.env" in out  # the latter removed: no longer read
+    assert "install -d -m 0750 -o root -g yo-admin /etc/oy-admin" in out
+    assert "install -D -m 0640 -o root -g yo-admin /dev/stdin /etc/oy-admin/admin.toml" in out
+    assert "/etc/oy/admin-oy.env" in out  # removed: no longer read
+
+
+def test_the_page_reads_its_configuration_without_a_way_into_a_services_etc(tmp_path):
+    """The configuration in /etc/oy-admin (root:yo-admin), not in the service's etc (root only, its secrets): the
+    configuration from before and the ACL that let the page's user through to it go, and the page's user is checked
+    to read the new one. Every step's script is valid shell."""
+    import subprocess
+    plan = steps.admin_files_plan(envs(tmp_path))
+    swap = next(st for st in plan if st.title == "swap in, start, check").script
+    assert "rm -f /etc/oy/admin.toml\n" in swap
+    assert "setfacl -x u:yo-admin /etc/oy " in swap and "setfacl -d -x u:yo-admin /etc/oy\n" in swap
+    assert "setfacl -b /etc/oy\n" in swap  # only when nothing else extended is left
+    assert "runuser -u yo-admin -- python3 -I -c" in swap and " /etc/oy-admin/admin.toml || {" in swap
+    assert swap.index("setfacl -x") < swap.index("systemctl restart")
+    for st in plan:
+        if st.script:
+            assert subprocess.run(["bash", "-n"], input=st.script, text=True).returncode == 0, st.title
 
 
 def test_the_admins_configuration_is_what_the_page_reads(tmp_path):
@@ -115,7 +134,8 @@ def test_tokens_copied_on_the_node_and_the_page_reads_them(tmp_path):
     assert "/etc/oy/admin-tokens.env" in script and "chmod 0600" in script
     dropins = steps.admin_dropins(e)
     assert "EnvironmentFile=/etc/oy/admin-tokens.env\n" in dropins["yo-admin.service"]
-    assert "Environment=ADMIN_CONFIG=/etc/oy/admin.toml\n" in dropins["yo-admin-users.service"]
+    assert "Environment=ADMIN_CONFIG=/etc/oy-admin/admin.toml\n" in dropins["yo-admin-users.service"]
+    assert "Environment=ADMIN_CONFIG=/etc/oy-admin/admin.toml\n" in dropins["yo-admin.service"]
     # The collector as the first environment's hub user, reading each environment's Murmur files.
     assert "User=yo\n" in dropins["yo-admin-users.service"]
     assert "ReadWritePaths=-/var/lib/oy/murmur -/var/lib/oy-dev/murmur\n" in dropins["yo-admin-users.service"]

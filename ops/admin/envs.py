@@ -1,5 +1,5 @@
 """The environments the admin page shows (Oy services, each its own mesh), from its configuration: ADMIN_CONFIG
-(oy-deploy admin writes /etc/oy/admin.toml from the services' TOMLs). Without ADMIN_CONFIG (a checkout: the tests and
+(oy-deploy admin writes /etc/oy-admin/admin.toml from the services' TOMLs). Without ADMIN_CONFIG (a checkout: the tests and
 the demo) it reads admin.example.toml beside this file. The first environment is the page's default. Python's standard
 library only; nothing of any one app here: an app's extras (its bots, its release names) come with its environment.
 

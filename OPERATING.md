@@ -199,7 +199,7 @@ on the node (login, session key, Cloudflare Access; refused without, never writt
 |---|---|
 | the page's files (`admin.py`, `users.py`, `envs.py`, `oy_status.py`, HTML, JS, CSS) | `/opt/yo/admin` (the previous kept as `/opt/yo/admin.old`) |
 | its units as they are in the repo | `yo-admin.service`, `yo-admin-users.{service,timer,path}` |
-| `ETC/admin.toml` (no secrets; ETC of the first service's node) | the page's configuration ([`ops/admin/admin.example.toml`](ops/admin/admin.example.toml)): per environment its hub's address, admin token variable, data dir, env file, unit, status dir, members (and their node stats), bot apps and extras |
+| `/etc/oy-admin/admin.toml` (no secrets; directory `0750 root:yo-admin`, file `0640`: the page's user reads it, nothing in a service's ETC) | the page's configuration ([`ops/admin/admin.example.toml`](ops/admin/admin.example.toml)): per environment its hub's address, admin token variable, data dir, env file, unit, status dir, members (and their node stats), bot apps and extras |
 | `ETC/admin-tokens.env` (root, 0600) | each hub's `YO_ADMIN_TOKEN`, copied **on the node** from that service's `oy.env` as `OY_ADMIN_TOKEN_<NAME>`; run `admin` again after a token changes |
 | drop-ins `oy.conf` | both read `ADMIN_CONFIG`; the page the token file; the collector runs as the first service's hub user (with read access to everything) and may write in each service's `DATA/murmur` (SQLite's `-shm` of a reader stays the hub's) |
 | `oy-admin-status-NAME.service`, per environment | `oy status --json` every 3 s as that hub's user into `/run/oy-admin-status/NAME/status.json` (the Mesh card: the members by zone, up when reachable from this node) and `version` (the footer) |

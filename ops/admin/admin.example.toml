@@ -1,6 +1,6 @@
 # The admin page's configuration: the environments (Oy services) it shows, the first the default. oy-deploy admin
-# writes /etc/oy/admin.toml from the services' TOMLs (each one's [admin] section, ops/deploy/oy-deploy.example.toml);
-# this example is what a checkout reads without ADMIN_CONFIG (the tests and dev/demo.py). No secrets here: a hub's
+# writes /etc/oy-admin/admin.toml from the services' TOMLs (each one's [admin] section,
+# ops/deploy/oy-deploy.example.toml); this example is what a checkout reads without ADMIN_CONFIG (the tests and dev/demo.py). No secrets here: a hub's
 # admin token is read from the admin's environment (token_var), which oy-deploy fills on the node from the hub's own
 # oy.env.
 
