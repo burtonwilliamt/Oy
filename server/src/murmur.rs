@@ -199,6 +199,8 @@ pub(crate) struct Store {
     /// config says (`oy status`; a change takes a restart).
     pub(crate) mesh: String,
     pub(crate) operator_keys: Vec<String>,
+    /// The seats as this node's config says (`[cluster] voters`): `oy grant` never leaves fewer.
+    pub(crate) voters: usize,
     pub(crate) clock: std::sync::atomic::AtomicU64,
     pub(crate) clock_limit: std::sync::atomic::AtomicU64,
     /// Why the last read barrier failed and when (`fresh`): no leader, leader unreachable, no read point, no majority,
@@ -281,6 +283,7 @@ impl Store {
         let has_data = data_dir.join("synchronized.db").exists();
         let name = cfg.node.id.clone();
         let (mesh, operator_keys) = (cfg.cluster.mesh.clone(), cfg.cluster.operator_keys.clone());
+        let voters = cfg.cluster.voters;
         let node_tag = Self::node_tag(&name)?;
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().map_err(sql_err)?;
         let result = std::thread::scope(|s| {
@@ -331,6 +334,7 @@ impl Store {
                 name,
                 mesh,
                 operator_keys,
+                voters,
                 node_tag,
                 clock: 0.into(),
                 clock_limit: 0.into(),

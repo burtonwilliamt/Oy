@@ -304,7 +304,7 @@ impl MurmCluster {
     async fn leader(&self) -> usize {
         let mut leader = None;
         wait_until(Duration::from_secs(20), || {
-            leader = (0..3).find(|&i| self.status(i)["role"] == "leader");
+            leader = (0..self.hubs.len()).find(|&i| self.status(i)["role"] == "leader");
             leader.is_some()
         })
         .await;
@@ -2422,4 +2422,137 @@ async fn a_failed_read_barrier_is_503_and_status_names_its_reason() {
     let reason = st["read_barrier_failed"]["reason"].as_str().unwrap_or_default().to_owned();
     assert!(!reason.is_empty() && st["read_barrier_failed"]["ago_ms"].is_u64(), "{st}");
     assert!(["leader", "majority", "read point", "applying"].iter().any(|w| reason.contains(w)), "{reason}");
+}
+
+/// `oy grant`, the operator's role change (release-8): a hub that joined as a learner in a zone of its own is made a
+/// voter (it waits for a seat: nobody is pushed out), then a voter is made a learner and its seat goes to it in the
+/// same change: three voters at every moment (sampled throughout), one per zone, writes going on. Refused: a demotion
+/// nobody can take the seat of. The same role again is done already.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn operator_grant_promotes_a_learner_and_swaps_a_voter_keeping_three_voters() {
+    let mut cluster = MurmCluster::start(false).await;
+    cluster.three_voters().await;
+    let operator = cluster.root.join("operator.key");
+    let pin = {
+        let out = Command::new(env!("CARGO_BIN_EXE_oy"))
+            .env_clear()
+            .args(["operator-key", "public"])
+            .arg(&operator)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    // hub-3, Frankfurt, joins as a learner.
+    cluster.configure(3, "fra", &pin);
+    let join = cluster.authorize(3, 0, &["--role", "learner"]);
+    let (hub, url) = cluster.spawn(3, Launch::Join(join)).await;
+    cluster.hubs.push(hub);
+    cluster.urls.push(url);
+    cluster.wait_serving(3).await;
+    wait_for("hub-3 a learner", Duration::from_secs(20), || cluster.status(3)["role"] == "learner").await;
+    // A role change must be signed in a later second than the one that set the role (the join's): Murmur orders them
+    // by `issued`, in seconds.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+
+    // The operator signs (here: the operator key is never on a node) and a member applies.
+    let seq = AtomicU64::new(0);
+    let grant = |node: usize, role: &str, at: usize| {
+        let key = cluster.status(node)["key_id"].as_str().unwrap().to_owned();
+        let name = format!("hub-{node}");
+        let output = Command::new(env!("CARGO_BIN_EXE_oy"))
+            .env_clear()
+            .args(["grant", &name, role, "--operator-key", operator.to_str().unwrap(), "--node-pub", &key])
+            .args(["--mesh", &cluster.mesh, "--pin", &pin])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let file = cluster.root.join(format!("grant-{}", seq.fetch_add(1, Ordering::Relaxed)));
+        fs::write(&file, &output.stdout).unwrap();
+        cluster.try_command(at, &["grant", "--apply", file.to_str().unwrap()])
+    };
+    let voters = |at: usize| {
+        let mut v: Vec<String> = cluster.status(at)["seats"]["voters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap().to_owned())
+            .collect();
+        v.sort();
+        v
+    };
+    let member = |at: usize, name: &str| {
+        cluster.status(at)["members"].as_array().unwrap().iter().find(|m| m["id"] == name).cloned().unwrap()
+    };
+    let leader = cluster.leader().await;
+    let demoted = (leader + 1) % 3;
+
+    // While hub-3 is a learner nobody can take a voter's seat: refused, nothing changed.
+    let (code, _, stderr) = grant(demoted, "learner", 3);
+    assert!(code != Some(0) && stderr.contains("refused") && stderr.contains("would leave 2"), "{code:?} {stderr}");
+    assert_eq!(voters(leader), ["hub-0", "hub-1", "hub-2"]);
+
+    // Promoted (applied through a member that is not the leader): the seats are full, it waits for one.
+    let (code, out, stderr) = grant(3, "voter", demoted);
+    assert_eq!(code, Some(0), "{out} {stderr}");
+    assert!(out.starts_with("ok: hub-3 is voter"), "{out}");
+    wait_for("hub-3's role voter everywhere", Duration::from_secs(10), || {
+        (0..4).all(|i| member(i, "hub-3")["role"] == "voter")
+    })
+    .await;
+    assert_eq!(voters(leader), ["hub-0", "hub-1", "hub-2"]);
+    // The same again (a new signature, the same role): done already.
+    let (code, out, _) = grant(3, "voter", 3);
+    assert_eq!((code, out.trim()), (Some(0), "ok: hub-3 is voter already"));
+
+    // The swap, while a sampler counts the seats as each member sees them.
+    let root = cluster.root.clone();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sampler = {
+        let stop = stop.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut seen = Vec::new();
+            while !stop.load(Ordering::Relaxed) {
+                for i in 0..4 {
+                    let output = Command::new(env!("CARGO_BIN_EXE_oy"))
+                        .env_clear()
+                        .env("TOKIO_WORKER_THREADS", "1")
+                        .args(["status", "--json", "--config"])
+                        .arg(root.join(format!("config-{i}")))
+                        .output()
+                        .unwrap();
+                    if let Ok(st) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+                        seen.push(st["seats"]["voters"].as_array().map_or(0, Vec::len));
+                    }
+                }
+            }
+            seen
+        })
+    };
+    let demoted_name = format!("hub-{demoted}");
+    let (code, out, stderr) = grant(demoted, "learner", leader);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    stop.store(true, Ordering::Relaxed);
+    let seen = sampler.await.unwrap();
+    assert_eq!(code, Some(0), "{out} {stderr}");
+    assert!(out.contains(&format!("{demoted_name} is learner")), "{out}");
+    assert!(!seen.is_empty() && seen.iter().all(|&n| n >= 3), "seats seen during the swap: {seen:?}");
+    let mut expected: Vec<String> = (0..4).filter(|&i| i != demoted).map(|i| format!("hub-{i}")).collect();
+    expected.sort();
+    wait_for("the new voters everywhere", Duration::from_secs(15), || (0..4).all(|i| voters(i) == expected)).await;
+    let st = cluster.status(3);
+    assert_eq!(st["seats"]["survives_zone_loss"], true, "{st}");
+    let leader = cluster.leader().await;
+    assert_eq!(member(leader, &demoted_name)["voter"], false);
+
+    // Writes go on through the new voter, and through the demoted hub (a learner sends them on).
+    for (i, name) in [(3, "fritz"), (demoted, "greta")] {
+        let phone = Phone::register_with_prekeys(&cluster.urls[i], name, [80 + i as u8; 16], 1).await;
+        let leader = cluster.leader().await;
+        wait_for("the account at the leader", Duration::from_secs(10), || {
+            let db = cluster.db(leader, "app");
+            db.query_row("SELECT count(*) FROM account WHERE id=?1", [&phone.user], |r| r.get::<_, i64>(0)).unwrap()
+                == 1
+        })
+        .await;
+    }
 }

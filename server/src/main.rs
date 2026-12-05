@@ -728,6 +728,15 @@ async fn main() {
             }
             return;
         }
+        // A member's role change: signed here (`oy grant NODE ROLE ...`), applied on a member (`--apply`, below).
+        ["grant", first, rest @ ..] if *first != "--apply" => {
+            let args: Vec<&str> = std::iter::once(*first).chain(rest.iter().copied()).collect();
+            let text = or_exit(oy_hub::ops::grant(&args).map_err(|e| e.to_string()));
+            if !text.is_empty() {
+                println!("{text}");
+            }
+            return;
+        }
         ["invite", ..] => {
             return or_exit(Err("invites are gone: the new node makes its key (`oy node-key new` there), the \
                  operator signs a join authorization for it on their own machine (`oy authorize`, or `oy-deploy add`) \
@@ -748,6 +757,22 @@ async fn main() {
             node_config_path(hub_config_path(config_arg).as_deref()).ok_or_else(|| "missing Murmur config".to_owned()),
         );
         println!("{}", or_exit(oy_hub::ops::node_key(args[0], &path).map_err(|e| e.to_string())));
+        return;
+    }
+    // A role change the operator signed (`oy grant NODE ROLE`), handed to the running hub, which checks the seats and
+    // passes it to Murmur.
+    if let ["grant", "--apply", source, args @ ..] = words.as_slice() {
+        const USAGE: &str = "usage: oy grant --apply FILE|- [--config DIR]";
+        let config_arg = match args {
+            [] => None,
+            ["--config", path] => Some(*path),
+            _ => return or_exit(Err(USAGE.into())),
+        };
+        let path = or_exit(
+            node_config_path(hub_config_path(config_arg).as_deref()).ok_or_else(|| "missing Murmur config".to_owned()),
+        );
+        let text = or_exit(oy_hub::ops::read_authorization(source).map_err(|e| e.to_string()));
+        println!("{}", or_exit(oy_hub::ops::request(&["grant", &text], &path).await.map_err(|e| e.to_string())));
         return;
     }
     // Name rules (names.rs): a rules file checked here, without a hub, or imported into the running hub's mesh.

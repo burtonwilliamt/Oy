@@ -186,6 +186,61 @@ pub fn authorize(args: &[&str]) -> io::Result<String> {
     if via.is_empty() || mesh.is_empty() || name.is_empty() {
         return Err(usage());
     }
+    sign(operator, &pins, murmur::Grant { mesh, node, name, expires: 0, via, role, markers, issued: 0 }, valid, out)
+}
+
+const GRANT: &str = "usage: oy grant NODE voter|learner|auto --operator-key FILE|- --node-pub KEYID|FILE --mesh MESH \
+     [--marker LABEL ...] [--valid 10m] [--pin PIN ...] [--out FILE]   (the operator's machine: signs the change)\n       \
+     oy grant --apply FILE|- [--config DIR]   (a member: applies it)";
+
+/// `oy grant NODE ROLE`, on the operator's machine: signs a role change for member NODE (its node key, `oy status
+/// --json`'s `key_id` there): an authorization without `--via`, which admits no node and only sets the member's role
+/// and markers (Murmur's grant; the markers it names replace the member's, so name the ones it has). Valid for 10
+/// minutes by default: it is applied at once (`oy grant --apply` on any member, or `oy-deploy promote`).
+pub fn grant(args: &[&str]) -> io::Result<String> {
+    let usage = || io::Error::new(ErrorKind::InvalidInput, GRANT);
+    let (name, role, flags) = match args {
+        [name, role, flags @ ..] if !name.starts_with("--") => (*name, role.parse::<murmur::Role>()?, flags),
+        _ => return Err(usage()),
+    };
+    let (mut operator, mut node, mut mesh, mut out) = (None, None, None, None);
+    let (mut valid, mut pins, mut markers) = (600, Vec::new(), Vec::new());
+    let mut it = flags.iter();
+    while let Some(flag) = it.next() {
+        let value = *it.next().ok_or_else(usage)?;
+        match *flag {
+            "--operator-key" => operator = Some(operator_key(value)?),
+            "--node-pub" => node = Some(key_id(value)?),
+            "--mesh" => mesh = Some(value.to_owned()),
+            "--valid" => valid = duration(value)?,
+            "--out" => out = Some(value.to_owned()),
+            "--pin" => pins.push(value.trim().to_ascii_lowercase()),
+            "--marker" => markers.push(value.to_owned()),
+            _ => return Err(usage()),
+        }
+    }
+    let (Some(operator), Some(node), Some(mesh)) = (operator, node, mesh) else { return Err(usage()) };
+    if mesh.is_empty() || name.is_empty() {
+        return Err(usage());
+    }
+    sign(
+        operator,
+        &pins,
+        murmur::Grant { mesh, node, name: name.to_owned(), expires: 0, via: Vec::new(), role, markers, issued: 0 },
+        valid,
+        out,
+    )
+}
+
+/// Signs `grant` (expiry `valid` seconds from now, issued now, markers sorted) with `operator`, if it is one of `pins`
+/// (none given: any); the text, or nothing once written to a new file `out`.
+fn sign(
+    operator: murmur::OperatorKey,
+    pins: &[String],
+    mut grant: murmur::Grant,
+    valid: u64,
+    out: Option<String>,
+) -> io::Result<String> {
     if !pins.is_empty() && !pins.contains(&operator.pin()) {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
@@ -193,12 +248,11 @@ pub fn authorize(args: &[&str]) -> io::Result<String> {
         ));
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?;
-    markers.sort();
-    markers.dedup();
-    murmur::check_markers(&markers)?;
+    grant.markers.sort();
+    grant.markers.dedup();
+    murmur::check_markers(&grant.markers)?;
     // The role (and markers) go into the node's member record as signed; `issued` orders later grants for it.
-    let grant =
-        murmur::Grant { mesh, node, name, expires: now.as_secs() + valid, via, role, markers, issued: now.as_secs() };
+    (grant.expires, grant.issued) = (now.as_secs() + valid, now.as_secs());
     let text = operator.authorize(&grant)?.to_text()?;
     if let Some(file) = out {
         use std::io::Write;
@@ -208,6 +262,149 @@ pub fn authorize(args: &[&str]) -> io::Result<String> {
         return Ok(String::new());
     }
     Ok(text)
+}
+
+/// The text of an authorization from a file, or stdin for `-`.
+pub fn read_authorization(source: &str) -> io::Result<String> {
+    let text = match source {
+        "-" => io::read_to_string(io::stdin().lock())?,
+        file => fs::read_to_string(file)?,
+    };
+    Ok(text.trim().to_owned())
+}
+
+/// Zones whose voters are so many that the others are no majority of all the voters (Murmur's `weak_zones`).
+fn weak_zones(zones: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for z in zones {
+        let held = zones.iter().filter(|v| v == &z).count();
+        if zones.len() - held <= zones.len() / 2 && !out.iter().any(|o| o == z) {
+            out.push((*z).to_owned());
+        }
+    }
+    out.sort();
+    out
+}
+
+/// What a role change of member `name` to `role` (with `markers`) does to the seats, as the leader then fills them
+/// (Murmur's `choose_voters`: the voters keep their seats unless made learners; free seats go to live members, role
+/// `voter` before `auto`, each time to the one whose zone holds the fewest seats, then in id order). `Ok(None)`: the
+/// member has that role and those markers already, nothing to do. `Ok(Some(voters))`: the voters after it (names). An
+/// error: it is refused, because the mesh would have fewer voters than now and than `seats` (`[cluster] voters`), or
+/// would lose its zone spread (the loss of one zone taking the majority, where none does now), or because the member
+/// is retired or unknown.
+pub fn check_grant(
+    members: &[murmur::Member],
+    seats: usize,
+    name: &str,
+    role: murmur::Role,
+    markers: &[String],
+) -> Result<Option<Vec<String>>, String> {
+    let target = members
+        .iter()
+        .find(|m| m.name == name)
+        .ok_or_else(|| format!("no member named {name} (`oy status --json` lists them)"))?;
+    if target.retired {
+        return Err(format!("{name} is retired (a leave or remove under way): finish that first"));
+    }
+    let mut wanted_markers = markers.to_vec();
+    wanted_markers.sort();
+    wanted_markers.dedup();
+    if target.role == role && target.markers == wanted_markers {
+        return Ok(None);
+    }
+    let mut by_id: Vec<&murmur::Member> = members.iter().collect();
+    by_id.sort_by_key(|m| m.id);
+    let role_after = |m: &murmur::Member| if m.id == target.id { role } else { m.role };
+    let now: Vec<&murmur::Member> = by_id.iter().copied().filter(|m| m.voter).collect();
+    let mut next: Vec<&murmur::Member> =
+        now.iter().copied().filter(|m| role_after(m) != murmur::Role::Learner).collect();
+    for wanted in [murmur::Role::Voter, murmur::Role::Auto] {
+        let mut pool: Vec<&murmur::Member> = by_id
+            .iter()
+            .copied()
+            .filter(|m| role_after(m) == wanted && m.live && !next.iter().any(|v| v.id == m.id))
+            .collect();
+        while next.len() < seats && !pool.is_empty() {
+            let held = |zone: &str| next.iter().filter(|v| v.zone == zone).count();
+            let i = (0..pool.len()).min_by_key(|&i| held(&pool[i].zone)).expect("not empty");
+            next.push(pool.remove(i));
+        }
+    }
+    let names = |set: &[&murmur::Member]| set.iter().map(|m| format!("{}/{}", m.name, m.zone)).collect::<Vec<_>>();
+    if next.len() < now.len() && next.len() < seats {
+        return Err(format!(
+            "refused: {name} as {role} would leave {} voter(s) ({}) where {} are configured and {} hold a seat now; \
+             first make another live member voter or auto, so that it can take the seat",
+            next.len(),
+            names(&next).join(", "),
+            seats,
+            now.len()
+        ));
+    }
+    let zones = |set: &[&murmur::Member]| weak_zones(&set.iter().map(|m| m.zone.as_str()).collect::<Vec<_>>());
+    let (weak_now, weak_next) = (zones(&now), zones(&next));
+    if weak_now.is_empty() && !weak_next.is_empty() {
+        return Err(format!(
+            "refused: {name} as {role} would leave the voters {} spread so that losing zone {} takes the majority",
+            names(&next).join(", "),
+            weak_next.join(", ")
+        ));
+    }
+    Ok(Some(next.iter().map(|m| m.name.clone()).collect()))
+}
+
+/// `oy grant --apply`, at the running hub: the role change checked (`check_grant`, on a member list after a read
+/// barrier) and handed to Murmur, which checks the operator's signature, this mesh and the member's key and name at
+/// the leader and writes it to the log; then it waits (up to 30 s) until the member has its role and the seats are
+/// as expected. The same change again is done already.
+async fn apply_grant(store: &crate::murmur::Store, text: &str) -> io::Result<String> {
+    let authorization = murmur::Authorization::from_text(text)?;
+    let grant: murmur::Grant = postcard::from_bytes(&authorization.grant)
+        .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("not a role change: {e}")))?;
+    if grant.mesh != store.mesh {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!("the role change is for mesh {:?}, this is {:?}", grant.mesh, store.mesh),
+        ));
+    }
+    if !grant.via.is_empty() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "a join authorization, not a role change: sign one with `oy grant NODE ROLE` (no --via)",
+        ));
+    }
+    let node = &store.handle;
+    node.read_barrier().await?;
+    let voters = match check_grant(&node.members(), store.voters, &grant.name, grant.role, &grant.markers) {
+        Err(why) => return Err(io::Error::new(ErrorKind::PermissionDenied, why)),
+        Ok(None) => return Ok(format!("ok: {} is {} already", grant.name, grant.role)),
+        Ok(Some(voters)) => voters,
+    };
+    node.apply_grant(&authorization).await?;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let members = node.members();
+        let mut now: Vec<String> = members.iter().filter(|m| m.voter).map(|m| m.name.clone()).collect();
+        let mut wanted = voters.clone();
+        now.sort();
+        wanted.sort();
+        let role = members.iter().find(|m| m.name == grant.name).map(|m| m.role);
+        if role == Some(grant.role) && now == wanted {
+            return Ok(format!("ok: {} is {}; voters {}", grant.name, grant.role, now.join(", ")));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(format!(
+                "ok: applied ({} is {}); voters {} so far, expected {} (the leader fills seats within seconds: \
+                 check `oy status --json`)",
+                grant.name,
+                role.map_or("?".into(), |r| r.to_string()),
+                now.join(", "),
+                wanted.join(", ")
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
 }
 
 pub struct Admin {
@@ -269,7 +466,8 @@ impl Admin {
             let mut bytes = Vec::new();
             let read = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
-                (&mut socket).take(1024).read_to_end(&mut bytes),
+                // A role change carries its authorization (~10 KB of text).
+                (&mut socket).take(64 * 1024).read_to_end(&mut bytes),
             )
             .await;
             if !matches!(read, Ok(Ok(_))) {
@@ -306,6 +504,8 @@ impl Admin {
                 ["reload"] => hub.reload_apps().map_err(io::Error::other),
                 // A rules file into an app's name rules (`oy names import FILE`), read by the hub: the same user.
                 ["names-import", path, app] => import_name_rules(hub, path, app).await,
+                // An operator's role change (`oy grant --apply`), checked here and at the leader.
+                ["grant", text] => apply_grant(store, text).await,
                 _ => Err(io::Error::other("invalid admin command")),
             };
             let quit = cmd == ["leave"] && result.is_ok();
@@ -488,5 +688,148 @@ async fn remove_id(store: &crate::murmur::Store, id: u64, generation: u64, name:
         )),
         Err(e) if !listed() => Ok(format!("ok: {what} is no member any more ({e})")),
         Err(e) => Err(io::Error::new(e.kind(), format!("removing {what}: {e}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use murmur::Role::{Auto, Learner, Voter};
+
+    fn member(id: u64, name: &str, zone: &str, role: murmur::Role, voter: bool) -> murmur::Member {
+        murmur::Member {
+            id,
+            name: name.into(),
+            zone: zone.into(),
+            live: true,
+            generation: 0,
+            retired: false,
+            role,
+            markers: Vec::new(),
+            voter,
+        }
+    }
+
+    /// The live mesh before the move: three voters in three zones, Frankfurt a learner.
+    fn live() -> Vec<murmur::Member> {
+        vec![
+            member(30, "hub-1", "fsn1", Auto, true),
+            member(10, "hub-4", "nrt", Auto, true),
+            member(20, "hub-5", "ord", Auto, true),
+            member(40, "hub-2", "fra", Learner, false),
+        ]
+    }
+
+    fn sorted(mut names: Vec<String>) -> Vec<String> {
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_learner_made_a_voter_waits_for_a_seat_and_takes_the_one_a_demoted_voter_frees() {
+        let mut mesh = live();
+        // Promoted: the seats are full, nobody is pushed out.
+        let after = check_grant(&mesh, 3, "hub-2", Voter, &[]).unwrap().unwrap();
+        assert_eq!(sorted(after), ["hub-1", "hub-4", "hub-5"]);
+        mesh[3].role = Voter;
+        // The swap: hub-1's seat goes to hub-2, three voters in three zones.
+        let after = check_grant(&mesh, 3, "hub-1", Learner, &[]).unwrap().unwrap();
+        assert_eq!(sorted(after), ["hub-2", "hub-4", "hub-5"]);
+    }
+
+    #[test]
+    fn a_demotion_nobody_can_take_the_seat_of_is_refused() {
+        // hub-2 is still a learner: demoting hub-1 would leave two voters of three configured.
+        let why = check_grant(&live(), 3, "hub-1", Learner, &[]).unwrap_err();
+        assert!(why.contains("would leave 2 voter(s)") && why.contains("3 are configured"), "{why}");
+        // A member that could take it but is down does not count.
+        let mut mesh = live();
+        mesh[3].role = Voter;
+        mesh[3].live = false;
+        assert!(check_grant(&mesh, 3, "hub-1", Learner, &[]).is_err());
+    }
+
+    #[test]
+    fn a_change_that_puts_two_seats_in_one_zone_is_refused() {
+        let mut mesh = live();
+        // The only member to take hub-1's seat is in Tokyo, where hub-4 votes already.
+        mesh[3] = member(40, "hub-6", "nrt", Voter, false);
+        let why = check_grant(&mesh, 3, "hub-1", Learner, &[]).unwrap_err();
+        assert!(why.contains("losing zone nrt"), "{why}");
+    }
+
+    #[test]
+    fn the_seat_goes_to_a_voter_before_an_auto_member_and_to_a_zone_without_a_seat() {
+        let mut mesh = live();
+        mesh[3].role = Auto;
+        mesh.push(member(50, "hub-3", "nrt", Voter, false));
+        mesh.push(member(5, "hub-0", "fra", Voter, false));
+        // hub-0 and hub-3 are both `voter`; hub-0's zone has no seat: it gets hub-1's.
+        let after = check_grant(&mesh, 3, "hub-1", Learner, &[]).unwrap().unwrap();
+        assert_eq!(sorted(after), ["hub-0", "hub-4", "hub-5"]);
+    }
+
+    #[test]
+    fn the_same_role_again_is_done_and_unknown_or_retired_members_are_refused() {
+        let mut mesh = live();
+        assert_eq!(check_grant(&mesh, 3, "hub-2", Learner, &[]), Ok(None));
+        assert_eq!(check_grant(&mesh, 3, "hub-1", Auto, &[]), Ok(None));
+        // Other markers are a change.
+        assert!(check_grant(&mesh, 3, "hub-2", Learner, &["backup".into()]).unwrap().is_some());
+        assert!(check_grant(&mesh, 3, "hub-9", Voter, &[]).unwrap_err().contains("no member named hub-9"));
+        mesh[3].retired = true;
+        assert!(check_grant(&mesh, 3, "hub-2", Voter, &[]).unwrap_err().contains("retired"));
+    }
+
+    #[test]
+    fn a_mesh_short_of_seats_may_change_as_long_as_it_keeps_what_it_has() {
+        // Two voters of three configured, no other member: a demotion would take one more away.
+        let mesh = vec![member(1, "a", "x", Auto, true), member(2, "b", "y", Auto, true)];
+        assert!(check_grant(&mesh, 3, "a", Learner, &[]).is_err());
+        // A learner made a voter takes the free seat.
+        let mut mesh = mesh;
+        mesh.push(member(3, "c", "z", Learner, false));
+        assert_eq!(sorted(check_grant(&mesh, 3, "c", Voter, &[]).unwrap().unwrap()), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn weak_zones_are_murmurs() {
+        assert!(weak_zones(&["a", "b", "c"]).is_empty());
+        assert_eq!(weak_zones(&["a", "a", "b"]), ["a"]);
+        assert_eq!(weak_zones(&["a"]), ["a"]);
+        assert_eq!(weak_zones(&["a", "b"]), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_role_change_is_signed_without_via_and_carries_its_role() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("operator.key");
+        let pin = murmur::new_operator_key(&file).unwrap();
+        let node = "ab".repeat(32);
+        let args = |role: &'static str, pin: String| {
+            vec![
+                "hub-2".to_owned(),
+                role.to_owned(),
+                "--operator-key".into(),
+                file.to_str().unwrap().to_owned(),
+                "--node-pub".into(),
+                node.clone(),
+                "--mesh".into(),
+                "yo".into(),
+                "--pin".into(),
+                pin,
+            ]
+        };
+        let a = args("voter", pin.clone());
+        let text = grant(&a.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+        let authorization = murmur::Authorization::from_text(&text).unwrap();
+        let signed: murmur::Grant = postcard::from_bytes(&authorization.grant).unwrap();
+        assert_eq!((signed.name.as_str(), signed.role, signed.mesh.as_str()), ("hub-2", Voter, "yo"));
+        assert!(signed.via.is_empty() && signed.expires > signed.issued && signed.expires - signed.issued == 600);
+        // A key the mesh does not pin signs nothing.
+        let wrong = args("learner", "00".repeat(32));
+        let refused = grant(&wrong.iter().map(String::as_str).collect::<Vec<_>>()).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::PermissionDenied);
+        assert!(grant(&["hub-2", "boss"]).is_err());
     }
 }

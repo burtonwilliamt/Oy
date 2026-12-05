@@ -721,6 +721,33 @@ fn startup_write(
     }
 }
 
+/// How long a starting node waits for its first synced write while the mesh says "later" (a catch-up); then it exits
+/// and systemd starts it again.
+const START_PATIENCE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+/// How long it retries any other failure of that write (as before: an election, a leader not known yet).
+const START_QUICK: std::time::Duration = std::time::Duration::from_secs(15);
+/// How often it says that it is still waiting.
+const START_SAY: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// A failure of the first synced write that only means "later": the node catching up, no majority yet, a holder or
+/// the leader out of reach (the kinds a request answers 503 for, `error.rs`).
+fn startup_later(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(
+        error.kind(),
+        NotConnected
+            | TimedOut
+            | ConnectionReset
+            | ConnectionRefused
+            | ConnectionAborted
+            | BrokenPipe
+            | UnexpectedEof
+            | WouldBlock
+            | ResourceBusy
+            | Interrupted
+    )
+}
+
 pub(crate) fn initialize(store: &crate::murmur::Store) -> rusqlite::Result<()> {
     let node = &store.handle;
     store
@@ -728,9 +755,12 @@ pub(crate) fn initialize(store: &crate::murmur::Store) -> rusqlite::Result<()> {
             use std::time::Duration;
             const SYNCED: &str = include_str!("db/synced.sql");
             const LOCAL: &str = include_str!("db/local.sql");
-            // A newly bootstrapped or joined node may still be learning who the leader is. A node that stopped on
-            // its own meanwhile (an older copy found, removed) will not answer: its fault ends the wait at once.
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            // A newly bootstrapped or joined node may still be learning who the leader is, and a node that joined a
+            // big mesh catches up for minutes ("home is catching up to a committed write", timeouts): it waits, saying
+            // so, instead of exiting and starting the catch-up over. A node that stopped on its own meanwhile (an
+            // older copy found, removed) will not answer: its fault ends the wait at once.
+            let start = tokio::time::Instant::now();
+            let mut said = start;
             let mut last = None;
             loop {
                 if let Some(fault) = crate::murmur::fault(node) {
@@ -742,13 +772,23 @@ pub(crate) fn initialize(store: &crate::murmur::Store) -> rusqlite::Result<()> {
                         Err(e) => last = Some(e),
                     }
                 }
-                if tokio::time::Instant::now() >= deadline {
+                let waited = start.elapsed();
+                // Past the first seconds only a "later" from a mesh whose leader is known is worth waiting for (a
+                // catch-up); no leader at all, or any other failure, ends it as before.
+                let later = node.leader().is_some() && last.as_ref().is_some_and(startup_later);
+                if waited >= START_PATIENCE || (waited >= START_QUICK && !later) {
                     return Err(last.unwrap_or_else(|| std::io::Error::other("no Murmur leader")));
+                }
+                if said.elapsed() >= START_SAY {
+                    said = tokio::time::Instant::now();
+                    let why = last.as_ref().map_or("no leader known yet".to_owned(), ToString::to_string);
+                    eprintln!("oy: waiting for the mesh ({} s): {why}", waited.as_secs());
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            // The schema committed: its own while to be applied here, not what the leader search left of the first.
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            // The schema committed: its own while to be applied here (behind a catch-up, that can be minutes), not
+            // what the leader search left of the first.
+            let deadline = tokio::time::Instant::now() + START_PATIENCE;
             let mut db = node.connection()?;
             startup_write(&mut db, |tx| tx.execute_batch(LOCAL)).map_err(std::io::Error::other)?;
             while !db

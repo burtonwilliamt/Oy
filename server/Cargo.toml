@@ -15,6 +15,8 @@ path = "src/main.rs"
 
 [dependencies]
 murmur = { workspace = true }
+# Murmur's encoding of a grant (`oy grant --apply` reads the role change it is asked to apply); Murmur's version.
+postcard = { version = "=1.2.0", default-features = false, features = ["alloc"] }
 toml = { workspace = true }
 tempfile = "=3.27.0"
 oyip = { path = "../protocol" }

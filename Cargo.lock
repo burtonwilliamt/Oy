@@ -2624,6 +2624,7 @@ dependencies = [
  "murmur",
  "ohttp",
  "oyip",
+ "postcard",
  "rand 0.9.5",
  "rcgen",
  "regex",
