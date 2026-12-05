@@ -10,7 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import config, run, steps
+from . import config, local, run, steps
 
 AUTH_KEY_ENV = ("OY_DEPLOY_TS_AUTHKEY", "TS_AUTHKEY")
 
@@ -524,6 +524,8 @@ def parser() -> argparse.ArgumentParser:
     st.add_argument("--watch", action="store_true", help="refresh in the TUI")
     st.add_argument("--plain", action="store_true", help=argparse.SUPPRESS)
     st.set_defaults(dry_run=False)
+
+    local.add_parser(sub)
     return p
 
 
@@ -540,6 +542,8 @@ def bundled_path(env: dict) -> None:
 def main(argv: list[str] | None = None) -> int:
     bundled_path(os.environ)
     a = parser().parse_args(argv)
+    if a.command == "local":  # this machine only: no network config
+        return local.main(a)
     s = config.load(a.config)
     try:
         return {"add": cmd_add, "remove": cmd_remove, "rotate": cmd_rotate, "found": cmd_found, "update": cmd_update, "apps": cmd_apps,

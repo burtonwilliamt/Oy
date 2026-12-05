@@ -3,8 +3,8 @@
 //!
 //! ```text
 //! oy-client [--state DIR] [--hub URL] [--hub-key B64]... [--trust-root B64]... [--zk-params B64]
-//!           [--ohttp-key B64]... COMMAND
-//!   register NAME     a new account named NAME in the app demo
+//!           [--ohttp-key B64]... [ACCOUNT] COMMAND
+//!   register [NAME]   a new account named NAME (default: ACCOUNT) in the app demo
 //!   whoami            this account's user id, name and device
 //!   send TO TEXT      a text to a user id or a name
 //!   ping TO           a message with nothing
@@ -13,6 +13,12 @@
 //! ```
 //! Every flag also comes from the environment: OY_STATE, OY_HUB, OY_HUB_KEYS, OY_TRUST_ROOTS, OY_ZK_PARAMS,
 //! OY_OHTTP_KEYS (comma-separated). With no OHTTP key every request goes straight to the hub.
+//!
+//! ACCOUNT (letters, digits, `-`, `_`) keeps its state in `$XDG_DATA_HOME/oy-client/ACCOUNT` (default
+//! `~/.local/share`) unless `--state` or OY_STATE says otherwise; without it, one account in `~/.local/share/oy-demo`.
+//! Without `--hub` or OY_HUB, the hub is the local mesh's first node (`oy-deploy local up`: the URL in the file `hub`
+//! of `$OY_LOCAL`, default `$XDG_DATA_HOME/oy-local`). So: `oy-client alice register`, `oy-client alice send bob Oy`,
+//! `oy-client bob sync`.
 
 use oy_client::demo::{Demo, APP};
 use oy_client::statedb::{DbStore, Loaded, StateDb};
@@ -31,6 +37,8 @@ const MAX_RESPONSE: u64 = 64 << 20;
 
 struct Config {
     state: PathBuf,
+    /// `--state` or OY_STATE was given: an ACCOUNT does not move it.
+    state_set: bool,
     hub: Option<String>,
     hub_keys: Vec<[u8; 32]>,
     trust_roots: Vec<[u8; 32]>,
@@ -61,6 +69,7 @@ fn parse(args: &[String]) -> (Config, Vec<String>) {
         state: std::env::var("OY_STATE")
             .map(PathBuf::from)
             .unwrap_or_else(|_| format!("{home}/.local/share/oy-demo").into()),
+        state_set: std::env::var_os("OY_STATE").is_some(),
         hub: std::env::var("OY_HUB").ok(),
         hub_keys: env_list("OY_HUB_KEYS").iter().map(|k| key32("OY_HUB_KEYS", k)).collect(),
         trust_roots: env_list("OY_TRUST_ROOTS").iter().map(|k| key32("OY_TRUST_ROOTS", k)).collect(),
@@ -72,7 +81,10 @@ fn parse(args: &[String]) -> (Config, Vec<String>) {
     while let Some(arg) = args.next() {
         let mut value = || args.next().cloned().unwrap_or_else(|| fail(format!("{arg}: a value")));
         match arg.as_str() {
-            "--state" => config.state = value().into(),
+            "--state" => {
+                config.state = value().into();
+                config.state_set = true;
+            }
             "--hub" => config.hub = Some(value()),
             "--hub-key" => config.hub_keys.push(key32("--hub-key", &value())),
             "--trust-root" => config.trust_roots.push(key32("--trust-root", &value())),
@@ -205,33 +217,61 @@ fn events(events: Vec<Event<Demo>>) -> Value {
     Value::Array(events.iter().map(event).collect())
 }
 
+/// The commands; a first word that is none of them names an account (`oy-client alice register`).
+const COMMANDS: [&str; 6] = ["register", "whoami", "send", "ping", "sync", "contacts"];
+
+/// `[ACCOUNT] COMMAND ...`: the account, if the first word names one, and the command's words.
+fn split_account<'a>(words: &'a [&'a str]) -> (Option<&'a str>, &'a [&'a str]) {
+    match words {
+        [first, rest @ ..] if !rest.is_empty() && !COMMANDS.contains(first) => (Some(*first), rest),
+        _ => (None, words),
+    }
+}
+
+/// An account's name is a directory's: letters, digits, `-` and `_`, at most 64.
+fn account_valid(account: &str) -> bool {
+    !account.is_empty()
+        && account.len() <= 64
+        && account.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// `$XDG_DATA_HOME` when it is an absolute path, else `$HOME/.local/share`.
+fn data_home(xdg: Option<&str>, home: &str) -> PathBuf {
+    match xdg {
+        Some(dir) if dir.starts_with('/') => dir.into(),
+        _ => PathBuf::from(home).join(".local/share"),
+    }
+}
+
+/// The local mesh's first node (`oy-deploy local up` writes its URL to `hub` in the local directory), if one is set up.
+fn local_hub(local_dir: &std::path::Path) -> Option<String> {
+    let url = std::fs::read_to_string(local_dir.join("hub")).ok()?;
+    let url = url.trim();
+    (!url.is_empty()).then(|| url.to_owned())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (config, command) = parse(&args);
+    let (mut config, command) = parse(&args);
     let words: Vec<&str> = command.iter().map(String::as_str).collect();
-    let out = match words.as_slice() {
-        ["register", name] => {
-            let key = state_key(&config);
-            let db = database(&config, key);
-            if db.registered::<Demo>().unwrap_or(false) {
-                fail("registered already");
-            }
-            let store = Arc::new(DbStore::new(db, None, None));
-            let mut client = Client::register_username_saved(
-                transport(&config),
-                store,
-                key,
-                name,
-                None,
-                None,
-                None,
-                Push::none(),
-                None,
-            )
-            .unwrap_or_else(|e| fail(e.to_string()));
-            configure(&mut client, &config);
-            json!({ "ok": true, "user": client.user_id(), "username": client.username(), "device": client.device_number() })
+    let (account, words) = split_account(&words);
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    let data = data_home(std::env::var("XDG_DATA_HOME").ok().as_deref(), &home);
+    if let Some(account) = account {
+        if !account_valid(account) {
+            fail("ACCOUNT: letters, digits, - and _");
         }
+        if !config.state_set {
+            config.state = data.join("oy-client").join(account);
+        }
+    }
+    if config.hub.is_none() {
+        let local = std::env::var("OY_LOCAL").map(PathBuf::from).unwrap_or_else(|_| data.join("oy-local"));
+        config.hub = local_hub(&local);
+    }
+    let out = match words {
+        ["register"] if account.is_some() => register(&config, account.unwrap_or_default()),
+        ["register", name] => register(&config, name),
         ["whoami"] => {
             let client = open(&config);
             json!({ "ok": true, "user": client.user_id(), "username": client.username(), "device": client.device_number() })
@@ -263,8 +303,63 @@ fn main() {
             json!({ "ok": true, "contacts": list })
         }
         _ => {
-            fail("usage: oy-client [flags] register NAME | whoami | send TO TEXT | ping TO | sync [WAIT_S] | contacts")
+            fail("usage: oy-client [flags] [ACCOUNT] register [NAME] | whoami | send TO TEXT | ping TO | sync [WAIT_S] | contacts")
         }
     };
     println!("{out}");
+}
+
+/// `register NAME`: a new account in the state directory.
+fn register(config: &Config, name: &str) -> Value {
+    let key = state_key(config);
+    let db = database(config, key);
+    if db.registered::<Demo>().unwrap_or(false) {
+        fail("registered already");
+    }
+    let store = Arc::new(DbStore::new(db, None, None));
+    let mut client =
+        Client::register_username_saved(transport(config), store, key, name, None, None, None, Push::none(), None)
+            .unwrap_or_else(|e| fail(e.to_string()));
+    configure(&mut client, config);
+    json!({ "ok": true, "user": client.user_id(), "username": client.username(), "device": client.device_number() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_first_word_that_is_no_command_names_the_account() {
+        assert_eq!(split_account(&["alice", "register"]), (Some("alice"), &["register"][..]));
+        assert_eq!(split_account(&["alice", "send", "bob", "Oy!"]), (Some("alice"), &["send", "bob", "Oy!"][..]));
+        assert_eq!(split_account(&["register", "alice"]), (None, &["register", "alice"][..]));
+        assert_eq!(split_account(&["sync", "5"]), (None, &["sync", "5"][..]));
+        assert_eq!(split_account(&["whoami"]), (None, &["whoami"][..]));
+        assert_eq!(split_account(&["alice"]), (None, &["alice"][..]), "a word alone is a (wrong) command");
+    }
+
+    #[test]
+    fn an_account_name_is_safe_as_a_directory() {
+        assert!(account_valid("alice") && account_valid("bob_2") && account_valid("x-y"));
+        for bad in ["", "..", "a/b", "a b", "ä", &"a".repeat(65)] {
+            assert!(!account_valid(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_data_home_is_xdg_when_absolute() {
+        assert_eq!(data_home(Some("/data"), "/home/u"), PathBuf::from("/data"));
+        assert_eq!(data_home(Some("rel"), "/home/u"), PathBuf::from("/home/u/.local/share"));
+        assert_eq!(data_home(None, "/home/u"), PathBuf::from("/home/u/.local/share"));
+    }
+
+    #[test]
+    fn the_local_hub_is_the_url_in_the_local_directory() {
+        let dir = std::env::temp_dir().join(format!("oy-client-local-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(local_hub(&dir), None, "no local mesh");
+        std::fs::write(dir.join("hub"), "http://127.0.0.1:8080\n").unwrap();
+        assert_eq!(local_hub(&dir).as_deref(), Some("http://127.0.0.1:8080"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

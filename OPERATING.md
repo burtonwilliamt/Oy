@@ -306,11 +306,11 @@ oy-deploy talks to the running hub as user `yo` with `YO_CONFIG` and `MURMUR_CON
 
 ### Try it locally
 
-Run two or three hubs on this machine, each in its own directory (`/tmp/oy-local/hub-N`) with its own ports. The
-first founds the mesh as in the README's quick start (`YO_MURMUR_NEW_MESH=1`); each other one joins with
-`oy node-key new`, `oy authorize` and `YO_MURMUR_JOIN` (above, What the hub must provide). Then a config with
-`ssh = "local"` nodes (`listen = "127.0.0.1:1800N"`, `etc = "/tmp/oy-local/hub-N"`, `bin = "…/target/debug/oy"`,
-`run_as = ""`) and `oy-deploy status`. Tests: `cd ops/deploy && uv run --with pytest --with textual python -m pytest`.
+`oy-deploy local up` runs a node on this machine (keys, `oy.toml`, `murmur.toml` and the test network's operator key
+in `$XDG_DATA_HOME/oy-local`, or `--dir`), `local add` joins one more with its own key and an operator-signed
+authorization, `local status` shows them, `local down` stops them (`--purge` deletes the directory). Every step is
+one of `oy`'s own commands, as on a server. Tests: `cd ops/deploy && uv run --with pytest --with textual python -m
+pytest`.
 
 ## Backups
 

@@ -30,68 +30,42 @@ copies it to the node where the recipient fetches it.
 
 ## Quick start
 
-Run two Oy nodes on your machine, send a message through them, and watch the mesh grow.
+Try a mesh of Oy nodes on your machine. You need Rust, `protoc` and [uv](https://docs.astral.sh/uv/).
 
-**1. Build.** You need Rust and `protoc`.
-
-```sh
-cargo build -p oy-hub --bin oy -p oy-cli --bin oy-client
-export OY="$PWD" PATH="$PWD/target/debug:$PATH"
-```
-
-**2. Start one node.** Make the keys, then the two config files: `murmur.toml` from the repo with the operator key's pin, and `oy.toml`.
+**1. Install** `oy`, `oy-client` and `oy-deploy`, from the repository's root:
 
 ```sh
-mkdir -p /tmp/oy/node-1/demo && cd /tmp/oy/node-1
-oy trust-root new ../root.key                        # the network's root
-oy hub-key new hub.key                               # signs server answers
-oy trust-root server ../root.key 1 demo/server.cert  # the app's certificate
-oy zk new demo/zk.params                             # the app's group keys
-PIN=$(oy operator-key new ../operator.key)           # admits new nodes
-sed "s/operator_keys = \[\]/operator_keys = [\"$PIN\"]/" "$OY/server/murmur.toml" > murmur.toml
+cargo install --locked --path server              # oy, the server
+cargo install --locked --path client/reference    # oy-client, the reference client
+uv tool install ./ops/deploy                      # oy-deploy
 ```
 
-Save this as `oy.toml` in the same directory. It says where the node listens and which app it serves:
-
-```toml
-listen = "127.0.0.1:8080"
-
-[mail]
-enabled = true
-
-[apps.demo]
-```
+**2. Start a node** on this machine, in the background:
 
 ```sh
-YO_MURMUR_NEW_MESH=1 oy --config oy.toml & sleep 3  # the first node of a new mesh
+oy-deploy local up
 ```
 
-**3. Two clients talk.** `oy-client` is the reference client, the smallest app on Oy.
+**3. Two clients talk** through it:
 
 ```sh
-oy-client --hub http://127.0.0.1:8080 --state /tmp/oy/alice register ALICEALICE
-oy-client --hub http://127.0.0.1:8080 --state /tmp/oy/bob register BOBBYBOBBY
-oy-client --hub http://127.0.0.1:8080 --state /tmp/oy/alice send BOBBYBOBBY 'Oy!'
-oy-client --hub http://127.0.0.1:8080 --state /tmp/oy/bob sync 5      # Bob gets "Oy!"
+oy-client alice register
+oy-client bob register
+oy-client alice send bob 'Oy!'
+oy-client bob sync                 # Bob gets "Oy!"
 ```
 
-**4. Add a second node.** It makes its own key, the operator key authorizes it, and it joins through node 1.
+**4. Add a second node** and send through it to Alice on the first:
 
 ```sh
-mkdir -p /tmp/oy/node-2 && cd /tmp/oy/node-2
-cp -r ../node-1/hub.key ../node-1/demo .             # the network's keys
-sed -e 's/hub-1/hub-2/' -e 's/:7400/:7401/' ../node-1/murmur.toml > murmur.toml
-sed 's/:8080/:8081/' ../node-1/oy.toml > oy.toml
-KEY=$(oy node-key new)                               # this node's own key
-VIA=127.0.0.1:7400=$(cd ../node-1 && oy node-key public)
-export YO_MURMUR_JOIN=$(oy authorize --operator-key ../operator.key \
-  --node-pub $KEY --name hub-2 --mesh local --via $VIA)    # signed: hub-2 may join
-oy --config oy.toml & sleep 3                        # joins the mesh
-oy status --json --config oy.toml                    # "members": hub-1 and hub-2
-oy-client --hub http://127.0.0.1:8081 --state /tmp/oy/carol register CAROLCAROL
-oy-client --hub http://127.0.0.1:8081 --state /tmp/oy/carol send ALICEALICE 'Oy from node 2'
-oy-client --hub http://127.0.0.1:8080 --state /tmp/oy/alice sync 5    # Alice gets it on node 1
+oy-deploy local add                # hub-2 joins, at http://127.0.0.1:8081
+oy-deploy local status             # both list hub-1 and hub-2 as members
+oy-client --hub http://127.0.0.1:8081 carol register
+oy-client --hub http://127.0.0.1:8081 carol send alice 'Oy from node 2'
+oy-client alice sync 5             # Alice gets it on node 1
 ```
+
+`oy-deploy local down` stops the nodes and keeps their data; `--purge` deletes it too.
 
 To run a network of servers, use `oy-deploy` ([ops/deploy](ops/deploy)). [OPERATING.md](OPERATING.md) has every step.
 
