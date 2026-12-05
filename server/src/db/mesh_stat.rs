@@ -14,6 +14,9 @@
 //! the row's, or its build newer on the same day: at most one write per device per day, plus its updates, whichever
 //! nodes see it. The first flushes of a node add what it holds (a few hundred devices a minute), so every node has
 //! every device's (`MESH_DEVICES`).
+//!
+//! Each user's signed requests per hour likewise (`local.stat_request` → `stat_mesh`, metric `request`, key the user's
+//! id): an hour once it is over, one write per user and hour, kept `REQUEST_HOURS`; readers sum over the nodes.
 use super::*;
 use crate::murmur::Statement;
 
@@ -27,6 +30,15 @@ const PER_BATCH: usize = 400;
 const REPORTS_PER_FLUSH: i64 = 200;
 /// Devices per flush (a node's first ones, from before, take a few minutes).
 const DEVICES_PER_FLUSH: i64 = 500;
+/// A user's signed requests per hour in the mesh (`stat_mesh`, metric `request`, key the user's id in hex): this
+/// node's hours kept this long (the admin's users table reads 24).
+const REQUEST_HOURS: i64 = 48;
+
+/// SQL: this node's finished hours of requests per user (?2 the running hour, ?3 the oldest kept) whose mesh row
+/// differs: each written once, after its hour.
+pub(crate) const REQUEST_CHANGES: &str = "SELECT lower(hex(l.user_id)), l.hour, l.n FROM local.stat_request l
+     LEFT JOIN stat_mesh m ON m.node = ?1 AND m.hour = l.hour AND m.metric = 'request' AND m.key = lower(hex(l.user_id))
+     WHERE l.hour < ?2 AND l.hour >= ?3 AND m.value IS NOT l.n";
 
 /// SQL: this node's devices whose mesh row is behind (`device_seen`): never there, an older day, or the same day with
 /// an older build. The same day's OHTTP alone is not a reason (it goes with the next day's write).
@@ -127,6 +139,7 @@ impl Db {
         if full && m.handle.leader() == Some(m.handle.id()) {
             self.prune_mesh_diag(now).await?;
             self.prune_device_seen().await?;
+            self.prune_requests().await?;
         }
         Ok(written)
     }
@@ -134,6 +147,28 @@ impl Db {
     /// Whether the mesh has `device_seen` (a release from before has not).
     pub(crate) fn has_device_seen(&self) -> rusqlite::Result<bool> {
         has_device_seen(&self.conn())
+    }
+
+    /// The leader: the request counts of accounts that are gone (as each node's local ones go with the account).
+    async fn prune_requests(&self) -> rusqlite::Result<()> {
+        let Some(m) = &self.murm else { return Ok(()) };
+        let gone: Vec<String> = self
+            .conn()
+            .prepare(
+                "SELECT DISTINCT key FROM stat_mesh s WHERE metric = 'request' AND NOT EXISTS
+                 (SELECT 1 FROM synchronized.account a WHERE lower(hex(a.id)) = s.key) LIMIT 500",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if gone.is_empty() {
+            return Ok(());
+        }
+        let batch = gone
+            .iter()
+            .map(|k| statement("DELETE FROM stat_mesh WHERE metric = 'request' AND key = ?1", params![k]))
+            .collect::<Result<_, _>>()?;
+        m.batch(batch).await?;
+        Ok(())
     }
 
     /// The leader: the rows of devices that are gone (their synced row deleted) out of `device_seen`.
@@ -260,6 +295,26 @@ impl Db {
             out.statements.push(statement(
                 "DELETE FROM stat_mesh_minute WHERE node = ?1 AND minute <= ?2",
                 params![node, minute - MESH_MINUTES as i64],
+            )?);
+        }
+        // Each user's signed requests per hour (local.stat_request, the admin's strangers' floods): an hour once it is
+        // over, one write per user and hour, whatever the requests; this node's older than REQUEST_HOURS out.
+        let rows: Vec<(String, i64, i64)> = conn
+            .prepare(REQUEST_CHANGES)?
+            .query_map(params![node, hour, hour - REQUEST_HOURS], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (user, h, n) in rows {
+            out.statements.push(upsert_hour(node, "request", &user, h, n)?);
+        }
+        let old: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM stat_mesh WHERE node = ?1 AND metric = 'request' AND hour < ?2)",
+            params![node, hour - REQUEST_HOURS],
+            |r| r.get(0),
+        )?;
+        if old {
+            out.statements.push(statement(
+                "DELETE FROM stat_mesh WHERE node = ?1 AND metric = 'request' AND hour < ?2",
+                params![node, hour - REQUEST_HOURS],
             )?);
         }
         // The devices whose mesh row is behind this node's activity.
@@ -771,5 +826,62 @@ mod device_tests {
         assert_eq!(seen[0], (vec![1; 16], day, "ios/202612050000".into(), Some(day)), "the mesh's, at node B");
         assert_eq!(seen[1], (vec![2; 16], day + 3 * HOUR, "android/100".into(), None), "B's own, later");
         assert_eq!(seen[2], (vec![3; 16], 1000, "ios/202611010000".into(), None), "nobody's: its registration");
+    }
+}
+
+#[cfg(test)]
+mod request_tests {
+    use super::REQUEST_CHANGES;
+    use rusqlite::{params, Connection};
+
+    /// A user's requests at a node, counted every request locally: into the mesh once their hour is over, one write
+    /// per user and hour however many requests; the running hour and hours past REQUEST_HOURS never.
+    #[test]
+    fn an_hour_of_a_users_requests_is_one_synced_write_after_it() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "ATTACH ':memory:' AS local;
+             CREATE TABLE local.stat_request(user_id BLOB, hour INTEGER, n INTEGER, PRIMARY KEY(user_id, hour));
+             CREATE TABLE stat_mesh(node TEXT, hour INTEGER, metric TEXT, key TEXT, value INTEGER,
+                 PRIMARY KEY(node, hour, metric, key));",
+        )
+        .unwrap();
+        let count = |hour: i64| {
+            c.execute(
+                "INSERT INTO local.stat_request VALUES(x'05', ?1, 1) ON CONFLICT DO UPDATE SET n = n + 1",
+                [hour],
+            )
+            .unwrap();
+        };
+        let flush = |now: i64| -> usize {
+            let rows: Vec<(String, i64, i64)> = c
+                .prepare(REQUEST_CHANGES)
+                .unwrap()
+                .query_map(params!["hub-1", now, now - 48], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            for (key, hour, n) in &rows {
+                c.execute(
+                    "INSERT INTO stat_mesh VALUES('hub-1', ?1, 'request', ?2, ?3)
+                     ON CONFLICT DO UPDATE SET value = excluded.value",
+                    params![hour, key, n],
+                )
+                .unwrap();
+            }
+            rows.len()
+        };
+        let mut writes = 0;
+        for _ in 0..500 {
+            count(100);
+            writes += flush(100); // every minute while the hour runs
+        }
+        assert_eq!(writes, 0, "the running hour: nothing");
+        writes += (0..60).map(|_| flush(101)).sum::<usize>();
+        assert_eq!(writes, 1, "the hour over: one write, its 500 requests");
+        let value: i64 = c.query_row("SELECT value FROM stat_mesh WHERE key = '05'", [], |r| r.get(0)).unwrap();
+        assert_eq!(value, 500);
+        c.execute("INSERT INTO local.stat_request VALUES(x'06', 40, 3)", []).unwrap();
+        assert_eq!(flush(101), 0, "older than its hours kept: never");
     }
 }

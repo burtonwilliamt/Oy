@@ -122,6 +122,26 @@ class MurmurTest(unittest.TestCase):
         anna = next(u for u in users.hub("live", self.dir.name)["users"] if u["name"] == "Anna")
         self.assertEqual((anna["last_seen"], anna["app"]), (7200000, "ios/202612020000"))
 
+    def test_a_users_requests_in_24_hours_are_the_meshs(self):
+        """The mesh's finished hours (each node's, metric "request") and this node's running hour; this node's own
+        finished hours are in the mesh's already, never twice. Without any in the mesh: this node's own."""
+        hour, user = 500_000, bytes(16)
+        local = sqlite3.connect(os.path.join(self.dir.name, "local.db"))
+        local.executemany("INSERT INTO stat_request VALUES (?, ?, ?)", [(user, hour - 2, 4), (user, hour, 2)])
+        local.commit()
+        local.close()
+        db = users.murmur_db(self.dir.name)
+        self.assertEqual(dict(users.requests_24h(db, hour)), {user: 6}, "no mesh rows: this node's own")
+        db.close()
+        app = sqlite3.connect(os.path.join(self.dir.name, "app.db"))
+        app.executemany("INSERT INTO stat_mesh VALUES (?, ?, 'request', ?, ?)", [
+            ("hub-1", hour - 2, user.hex(), 4), ("hub-4", hour - 2, user.hex(), 6), ("hub-4", hour - 30, user.hex(), 9)])
+        app.commit()
+        app.close()
+        db = users.murmur_db(self.dir.name)
+        self.assertEqual(dict(users.requests_24h(db, hour)), {user: 4 + 6 + 2})
+        db.close()
+
     def test_not_a_data_dir(self):
         os.remove(os.path.join(self.dir.name, "local.db"))
         with self.assertRaises(OSError):

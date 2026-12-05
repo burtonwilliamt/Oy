@@ -1329,6 +1329,40 @@ async fn a_devices_build_and_day_reach_every_node() {
     wait_for("its update at every node", Duration::from_secs(30), || (0..3).all(|at| seen(at) == newer)).await;
 }
 
+/// A user's signed requests counted at one node (its local stat_request) reach every node's mesh statistics once the
+/// hour is over (metric `request`, key the user's id), the running hour not before it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_users_requests_of_an_hour_reach_every_node_after_it() {
+    let cluster = MurmCluster::start_counting().await;
+    let hour = (now_ms() / 3_600_000) as i64;
+    {
+        let local = rusqlite::Connection::open(cluster.root.join("hub-1/local.db")).unwrap();
+        local.busy_timeout(Duration::from_secs(10)).unwrap();
+        local
+            .execute(
+                "INSERT INTO stat_request(user_id, hour, n) VALUES(x'0707', ?1, 5), (x'0707', ?2, 3)",
+                [hour - 2, hour],
+            )
+            .unwrap();
+    }
+    let request = |at: usize, h: i64| -> Option<i64> {
+        cluster
+            .db(at, "app")
+            .query_row(
+                "SELECT sum(value) FROM stat_mesh WHERE metric = 'request' AND key = '0707' AND hour = ?1",
+                [h],
+                |r| r.get(0),
+            )
+            .unwrap_or(None)
+    };
+    wait_for("the finished hour at every node", Duration::from_secs(30), || {
+        (0..3).all(|at| request(at, hour - 2) == Some(5))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!((0..3).map(|at| request(at, hour)).collect::<Vec<_>>(), [None, None, None], "the running hour: not yet");
+}
+
 /// A node of an older release writes nothing into the mesh's statistics; run as this one, its groups from before
 /// come into the mesh's once, with their installs and uuids, and the reports it queued meanwhile not a second time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

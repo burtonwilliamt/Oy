@@ -844,6 +844,30 @@ def levels(db, now: int, messages=None, blobs=None) -> dict:
 MESH_STRAY_FRESH_MS = 5 * 60_000
 
 
+def requests_24h(db, hour: int) -> list:
+    """[(user id, signed requests in the last 24 hours)]: where the mesh has them (Oy's db/mesh_stat.rs: each node's
+    per user and hour, once the hour is over, in stat_mesh as metric "request"), the mesh's finished hours and this
+    node's running one; else this node's own (stat_request, kept 25 hours)."""
+    local = (db.execute("SELECT user_id, hour, n FROM stat_request WHERE hour > ?", (hour - 24,)).fetchall()
+             if has_table(db, "stat_request") else [])
+    schemas = {r[1] for r in db.execute("PRAGMA database_list")}
+    mesh = []
+    if "synchronized" in schemas and db.execute(
+            "SELECT count(*) FROM synchronized.sqlite_schema WHERE type = 'table' AND name = 'stat_mesh'").fetchone()[0]:
+        mesh = db.execute("SELECT key, sum(value) FROM synchronized.stat_mesh WHERE metric = 'request' AND hour > ? "
+                          "AND hour < ? GROUP BY key", (hour - 24, hour)).fetchall()
+    if not mesh:
+        out = {}
+        for user, _, n in local:
+            out[user] = out.get(user, 0) + n
+        return list(out.items())
+    out = {bytes.fromhex(k): n for k, n in mesh}
+    for user, h, n in local:
+        if h == hour:
+            out[user] = out.get(user, 0) + n
+    return list(out.items())
+
+
 def mesh_stray(name: str, now: int) -> dict | None:
     try:
         with open(os.path.join(LEVELS_DIR, f"mesh-stray-{name}.json")) as f:
@@ -932,9 +956,7 @@ def hub(name: str, path: str) -> dict:
         # Signed requests (spec 3.3) each user sent in the last 24 hours: strangers' floods. The hub counts requests
         # only, per hour (request_hours, kept 25 hours); a contact's delivery is sealed and never counted by sender.
         hour = now // 3_600_000
-        requests = dict(part("requests_24h", lambda: db.execute(
-            "SELECT user_id, sum(n) FROM stat_request WHERE hour > ? GROUP BY user_id", (hour - 24,)).fetchall()
-            if has_table(db, "stat_request") else [], []))
+        requests = dict(part("requests_24h", lambda: requests_24h(db, hour), []))
         for u in users:
             u["requests_24h"] = requests.get(bytes.fromhex(u["id"]), 0)
         # Each account's attestation verdict (spec 4.2), measured only: "attested", "failed" (with its reason), none.

@@ -241,6 +241,11 @@ devices per build) and the page's device figures (builds, Multi-device, OHTTP) c
 mesh's devices, not only those this node served. A mesh of a release from before has no `device_seen`: each node's
 own, as before.
 
+Each user's signed requests (the users table's "24 h") the same way: each hub counts them per user and hour locally
+(`stat_request`) and writes an hour into `stat_mesh` (metric `request`, key the user's id) once it is over: one synced
+write per user and hour, kept 48 hours, a gone account's removed. The page adds the mesh's finished hours and the
+admin node's running one.
+
 The levels' history is the admin node's own (each hub samples them every hour into its `local.stat`). When the admin
 moves to another node, `--levels-from OLD` keeps the old node's levels (counts only, read there and copied to
 `/var/lib/yo-admin/levels-NAME.db` before the page restarts; run again, it replaces them): per hour the page takes the
