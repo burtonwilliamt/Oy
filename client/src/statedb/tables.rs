@@ -136,6 +136,21 @@ fn encode_state<C: AppContent>(state: &State<C>) -> Rows {
     rows
 }
 
+/// Whether two values are the same bytes, compared eight at a time. `==` on byte slices calls the C library's
+/// `memcmp`, which musl (the static builds the bots run) does a byte at a time, and a save compares megabytes of
+/// unchanged records: a fifth of a bot's processor went there.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let ((words_a, rest_a), (words_b, rest_b)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
+    let differ = words_a
+        .iter()
+        .zip(words_b)
+        .fold(0, |differ, (x, y)| differ | (u64::from_ne_bytes(*x) ^ u64::from_ne_bytes(*y)));
+    differ == 0 && rest_a.iter().zip(rest_b).all(|(x, y)| x == y)
+}
+
 /// libsignal's records against their rows, side by side (both in key order): the rows of records gone, and the
 /// records new or changed as rows. Unchanged ones, nearly all, are neither copied nor kept twice.
 fn signal_changes(rows: &Rows, records: &Entries) -> (Vec<Key>, Vec<(Key, Vec<u8>)>) {
@@ -150,7 +165,7 @@ fn signal_changes(rows: &Rows, records: &Entries) -> (Vec<Key>, Vec<(Key, Vec<u8
             (None, None) => break,
             (Some(((_, _, was), _)), Some((is, _))) if was == *is => {
                 let ((_, value_was), (name, value)) = (held.next().expect("peeked"), now.next().expect("peeked"));
-                if value_was != value {
+                if !same(value_was, value) {
                     changed.push((row(name), value.clone()));
                 }
             }
@@ -288,7 +303,7 @@ impl Writer<'_> {
 
     fn put(&mut self, rows: &mut Rows, row: Key, mut value: Vec<u8>) -> crate::Result<()> {
         match rows.get_mut(&row) {
-            Some(was) if *was == value => zeroize::Zeroize::zeroize(&mut value),
+            Some(was) if same(was, &value) => zeroize::Zeroize::zeroize(&mut value),
             was => {
                 let sealed = super::cipher::seal(self.key, aad(&row.0, &row.1, &row.2), &value)?;
                 self.upsert.execute(params![row.0, row.1, row.2, sealed]).map_err(sql)?;
@@ -311,6 +326,18 @@ impl Writer<'_> {
         }
         Ok(())
     }
+}
+
+/// The keys of the rows that are neither a contact's nor a libsignal record's: the key ranges around them (every kind
+/// that starts with `contacts` sorts before `contactt`; `signal` itself is the records', `signal.seen` is not).
+fn rest_keys(rows: &Rows) -> impl Iterator<Item = &Key> {
+    let at = |kind: &str| (kind.to_owned(), String::new(), String::new());
+    let (contacts, after_contacts) = (at(CONTACTS), at("contactt"));
+    let (signal, after_signal) = (at(SIGNAL), at(&format!("{SIGNAL}\0")));
+    rows.range(..contacts)
+        .chain(rows.range(after_contacts..signal))
+        .chain(rows.range(after_signal..))
+        .map(|(row, _)| row)
 }
 
 /// The kinds of contacts' own parts the rows have (`contacts.handles` …, also of a build before or after this one).
@@ -372,8 +399,7 @@ pub(super) fn write<C: AppContent>(
     let mut rest = crate::state::without_contacts(|| encode_state(state));
     let replays = records.iter().filter(|(name, _)| *name == "seen");
     signal_rows(&mut rest, &replays.map(|(name, value)| (name.clone(), value.clone())).collect());
-    let mine = |row: &Key| row.0 == SIGNAL && row.1.is_empty() || contact_of(row).is_some();
-    let old = rows.keys().filter(|row| !mine(row) && !rest.contains_key(*row)).cloned().collect();
+    let old = rest_keys(rows).filter(|row| !rest.contains_key(*row)).cloned().collect();
     writer.replace(rows, rest, old)?;
     // The contacts gone, and their rows.
     let kinds = contact_kinds(rows);
@@ -559,6 +585,31 @@ mod tests {
             self.0 ^= self.0 << 17;
             (self.0 % n as u64) as usize
         }
+    }
+
+    #[test]
+    fn same_is_byte_equality() {
+        let a: Vec<u8> = (0..100u8).collect();
+        for len in [0, 1, 7, 8, 9, 64, 100] {
+            assert!(same(&a[..len], &a[..len]));
+            assert!(!same(&a[..len], &a[..len.saturating_sub(1)]) || len == 0);
+            for at in 0..len {
+                let mut b = a[..len].to_vec();
+                b[at] ^= 1;
+                assert!(!same(&a[..len], &b), "{len} {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_rest_is_every_row_but_contacts_and_records() {
+        let (state, records) = bot(3);
+        let rows = encode(&state, &records);
+        let rest: Vec<&Key> = rest_keys(&rows).collect();
+        let expected: Vec<&Key> =
+            rows.keys().filter(|row| !(row.0 == SIGNAL && row.1.is_empty()) && contact_of(row).is_none()).collect();
+        assert_eq!(rest, expected);
+        assert!(rest.iter().any(|row| row.0 == ROOT) && rest.iter().any(|row| row.0 == "seen.all"));
     }
 
     /// Whatever changes between saves, a save that writes only the contacts that changed leaves the rows a save of
