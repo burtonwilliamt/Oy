@@ -203,7 +203,7 @@ def main():
     n1.mkdir(parents=True)
     import tomllib
     template = MURMUR_TOML.read_text()
-    tables = template[template.index("[tables."):]
+    tables = template[template.index("\n[tables") + 1:]
     peer1 = port()
     # The operator key (the operator's machine and password manager in a real mesh, never a server): every node
     # pins it, and it signs the joins of hub-2 and hub-3.
@@ -213,7 +213,7 @@ def main():
     def murmur_toml(d, ident, peer, seeds):
         d.joinpath("murmur.toml").write_text(
             f'[node]\nid = "{ident}"\nzone = "{ident}"\nlisten = "127.0.0.1:{peer}"\ndata_dir = "data"\n'
-            f'key = "node.key"\n\n[cluster]\nmesh = "rehearsal"\noperator_keys = {json.dumps([pin])}\nvoters = 3\n'
+            f'key = "node.key"\n\n[cluster]\nmesh = "rehearsal"\noperator_keys = {json.dumps([pin])}\nredundancy = 3\n'
             f'seeds = {json.dumps(seeds)}\n\n{tables}')
 
     murmur_toml(n1, "hub-1", peer1, [])

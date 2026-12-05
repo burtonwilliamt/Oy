@@ -8,13 +8,18 @@ import users
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, "..", "..", "server", "src", "db")
-TABLES = os.path.join(HERE, "..", "..", "murmur.toml")
+SERVER = os.path.join(HERE, "..", "..", "server", "src")
 
 
 def stray_schemas() -> str:
-    """The stray tables' SQL from the repo's murmur.toml (Oy's own table list)."""
-    text = open(TABLES).read()
-    return "\n".join(m for m in re.findall(r'schema = """(.*?)"""', text, re.S))
+    """The stray tables' SQL as Oy registers it with Murmur (`crate::murmur::STRAY_SCHEMAS`: constants beside their
+    code)."""
+    found = []
+    for name in ("support.rs", "db/inbox.rs", "blobs.rs"):
+        text = open(os.path.join(SERVER, name)).read()
+        found += re.findall(r'_SCHEMA: &str = "\\\n(.*?)";', text, re.S)
+    assert len(found) == 4, found
+    return "\n".join(found)
 
 
 def oy_node(path):

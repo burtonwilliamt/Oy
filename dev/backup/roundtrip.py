@@ -122,8 +122,8 @@ class Cli:
 def murmur_toml(path, ident, peer, data_dir):
     template = MURMUR_TOML.read_text()
     path.write_text(f'[node]\nid = "{ident}"\nzone = "eu"\nlisten = "127.0.0.1:{peer}"\ndata_dir = "{data_dir}"\n'
-                    f'key = "node.key"\n\n[cluster]\nvoters = 3\nseeds = []\n\n'
-                    + template[template.index("[tables."):])
+                    f'key = "node.key"\n\n[cluster]\nredundancy = 3\nseeds = []\n\n'
+                    + template[template.index("\n[tables") + 1:])
 
 
 PROCS = []
