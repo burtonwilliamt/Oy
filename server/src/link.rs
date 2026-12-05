@@ -74,10 +74,15 @@ pub(crate) async fn post_link(
     if links.values().filter(|link| link.app == app.name()).count() >= MOST_OPEN {
         return Err(refuse(StatusCode::SERVICE_UNAVAILABLE));
     }
+    // A v2 link (its key kept) answers `ID.pq`: the new device shows the v2 code; else the id as before.
+    let answer = match key.is_some() {
+        true => format!("{}.pq", oyip::b64(&id)),
+        false => oyip::b64(&id),
+    };
     let link =
         Link { app: app.name().to_owned(), until: now + api::LINK_MS, bundle: None, arrived: Arc::default(), key };
     links.insert(id, link);
-    Ok(oyip::b64(&id).into_response())
+    Ok(answer.into_response())
 }
 
 /// `PUT /v1/link/{id}`, signed: the sealed bundle, once.

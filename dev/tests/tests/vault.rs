@@ -30,9 +30,11 @@ fn hub() -> (String, Zk) {
             let mut solo = AppConfig::for_tests("solo");
             solo.vault = true;
             let alpha = AppConfig::for_tests("alpha");
+            let mut duo = AppConfig::for_tests("duo");
+            duo.add_devices = true;
             let zk: Vec<(String, Vec<u8>)> =
-                [&demo, &solo, &alpha].iter().map(|a| (a.name.clone(), a.zk_params.clone())).collect();
-            config.apps = vec![demo, solo, alpha];
+                [&demo, &solo, &alpha, &duo].iter().map(|a| (a.name.clone(), a.zk_params.clone())).collect();
+            config.apps = vec![demo, solo, alpha, duo];
             let hub = Hub::new(config, Arc::new(push::Recorder::default())).unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             tx.send((format!("http://{}", listener.local_addr().unwrap()), zk)).unwrap();
@@ -388,7 +390,7 @@ fn a_device_linked_by_ml_kem_takes_its_place_in_the_vault() {
     let transport = ohttp(&url, "demo");
     let mut a = register(transport.clone(), "HEIDIHEIDI", None, &zk);
     assert!(matches!(a.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
-    let request = oy_client::link::start_pq(transport.as_ref()).unwrap();
+    let request = oy_client::link::start(transport.as_ref()).unwrap();
     assert!(request.text.starts_with(oy_client::link::PREFIX_PQ));
     assert!(request.text.len() < 80, "the code stays small: {}", request.text);
     let offer = oy_client::link::offer(&request.text).unwrap();
@@ -409,8 +411,7 @@ fn a_device_linked_by_ml_kem_takes_its_place_in_the_vault() {
     b.sync(0).unwrap();
     assert_eq!(b.device_name(a.device_number()).as_deref(), Some("Kitchen iPad"));
     // A link v1 cannot carry an admit token: refused for an account with a vault.
-    let old = oy_client::link::start(transport.as_ref()).unwrap();
-    let offer = oy_client::link::offer(&old.text).unwrap();
+    let offer = oy_client::link::Offer { id: offer.id, key: [1; 32], pq: false };
     assert!(a.link_approve(&offer).is_err());
 }
 
@@ -435,4 +436,20 @@ fn the_backup_of_before_goes_with_the_migration() {
     // The recovery key's door opens the vault instead.
     let pool = oyip::seal::backup::parse_recovery_key(&code.to_string()).unwrap();
     assert!(Client::open_door(transport.as_ref(), &DoorSecret::recovery_key(&pool)).is_ok());
+}
+
+/// Without the vault a link stays v1 (the hub ignores the ML-KEM key the new device sends along) and works as before.
+#[test]
+fn without_the_vault_a_link_stays_v1() {
+    let (url, zk) = hub();
+    let zk = zk.of("duo").to_vec();
+    let transport = ohttp(&url, "duo");
+    let mut a = register(transport.clone(), "JUDYJUDYJU", None, &zk);
+    let request = oy_client::link::start(transport.as_ref()).unwrap();
+    assert!(request.text.starts_with(oy_client::link::PREFIX) && !request.pq);
+    a.link_approve(&oy_client::link::offer(&request.text).unwrap()).unwrap();
+    let linked = oy_client::link::wait(transport.as_ref(), &request, 5).unwrap().expect("the bundle");
+    assert!(linked.vault_key.is_none());
+    let b = register(transport, &linked.username, Some(linked.account_secret), &zk);
+    assert_eq!(b.user_id(), a.user_id());
 }

@@ -71,33 +71,28 @@ fn id_bytes(id: &str) -> Result<[u8; 16]> {
     unb64(id).ok().and_then(|id| id.try_into().ok()).ok_or(Error::Protocol("link id"))
 }
 
-/// Opens a link at the hub (anonymous) with a new one-time key. `Refused(404)`: the hub adds no devices.
+/// Opens a link at the hub (anonymous). The ML-KEM-1024 key of a v2 link goes with it (spec 2.5): a hub that keeps it
+/// (an app with the vault) answers `ID.pq` and the code is v2's, `yo-link2:<id>.<hash>`; any other hub ignores it and
+/// the code is v1's, `yo-link:<id>.<X25519 key>`, both from the same 32 random bytes. `Refused(404)`: the hub adds no
+/// devices.
 pub fn start(transport: &dyn Transport) -> Result<Request> {
-    let response = transport.request("POST", api::LINK, &[], &[]).map_err(Error::Network)?;
+    let secret = crate::identity::random::<32>();
+    let pq_public = pq_key(&secret).0.public();
+    let response = transport.request("POST", api::LINK, &[], &pq_public).map_err(Error::Network)?;
     if response.status != status::OK {
         return Err(Error::Refused(response.status));
     }
-    let id = String::from_utf8(response.body).map_err(|_| Error::Protocol("link id"))?;
+    let answer = String::from_utf8(response.body).map_err(|_| Error::Protocol("link id"))?;
+    let (id, pq) = match answer.strip_suffix(".pq") {
+        Some(id) => (id.to_owned(), true),
+        None => (answer, false),
+    };
     id_bytes(&id)?;
-    let secret = crate::identity::random::<32>();
-    let public = keys(&secret).1.to_bytes();
-    let text = format!("{PREFIX}{id}.{}", b64(&public));
-    Ok(Request { id, secret, text, pq: false })
-}
-
-/// Opens a v2 link (spec 2.5, an app with the vault): an ML-KEM-1024 key, posted with the link; the text holds its
-/// SHA-256 (`yo-link2:<id>.<hash>`), so the code stays small.
-pub fn start_pq(transport: &dyn Transport) -> Result<Request> {
-    let secret = crate::identity::random::<32>();
-    let public = pq_key(&secret).0.public();
-    let response = transport.request("POST", api::LINK, &[], &public).map_err(Error::Network)?;
-    if response.status != status::OK {
-        return Err(Error::Refused(response.status));
-    }
-    let id = String::from_utf8(response.body).map_err(|_| Error::Protocol("link id"))?;
-    id_bytes(&id)?;
-    let text = format!("{PREFIX_PQ}{id}.{}", b64(&oyip::sha256(&public)));
-    Ok(Request { id, secret, text, pq: true })
+    let text = match pq {
+        true => format!("{PREFIX_PQ}{id}.{}", b64(&oyip::sha256(&pq_public))),
+        false => format!("{PREFIX}{id}.{}", b64(&keys(&secret).1.to_bytes())),
+    };
+    Ok(Request { id, secret, text, pq })
 }
 
 /// Reads a link's text (`yo-link:<id>.<public key>`, or v2's `yo-link2:<id>.<hash>`). Nothing is sent: the owner
