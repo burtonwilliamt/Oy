@@ -496,3 +496,62 @@ impl Db {
         Ok(changed == 1)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::murmur::Store;
+
+    /// A single-node mesh (its own leader), as `Db::configured` opens one.
+    fn mesh(dir: &std::path::Path) -> Db {
+        let mut cfg: toml::Table = toml::from_str(include_str!("../../murmur.toml")).unwrap();
+        let node = cfg["node"].as_table_mut().unwrap();
+        node.insert("id".into(), "hub-0".into());
+        node.insert("listen".into(), "127.0.0.1:0".into());
+        node.insert("data_dir".into(), dir.join("data").to_str().unwrap().into());
+        let config = murmur::Config::from_toml(&toml::to_string(&cfg).unwrap()).unwrap();
+        let store = Store::start(config, None, true).unwrap();
+        crate::db::initialize(&store).unwrap();
+        let conn = store.read().unwrap();
+        Db { murm: Some(store), conn: std::sync::Mutex::new(conn), add_devices: false, linking: Default::default() }
+    }
+
+    /// A node that counted before the mesh's tables existed (its local `stat` from earlier releases) has that past in
+    /// them after its first full flush: the last `MESH_DAYS` days by the hour (`stat_mesh`), the days before by the
+    /// day (`stat_mesh_day`), each as the node's own total. Flushed again, nothing is written and nothing doubles.
+    #[test]
+    fn a_nodes_counts_from_before_are_the_meshs_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = mesh(dir.path());
+        let store = db.murm.as_ref().unwrap();
+        let now = 1_796_464_800_000u64; // 2026-12-05 10:00 UTC
+        let dec4 = (1_796_342_400_000u64 / HOUR_MS) as i64; // 2026-12-04 00:00 UTC, by the hour
+        let old = dec4 - 40 * 24; // before the hourly window
+        db.local_write(|tx| {
+            for (metric, hour, value) in
+                [("yo-out", dec4 + 3, 100), ("yo-out", dec4 + 20, 50), ("yo-out", old, 7), ("yo-out", old + 5, 2)]
+            {
+                tx.execute(
+                    "INSERT INTO local.stat(metric,key,hour,value) VALUES(?1,'',?2,?3)",
+                    params![metric, hour, value],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let written = store.wait(db.flush_mesh(now, true)).unwrap();
+        assert!(written >= 3, "the past written: {written}");
+        let sum = |sql: &str, a: i64, b: i64| -> i64 {
+            db.conn().query_row(sql, params!["hub-0", a, b], |r| r.get(0)).unwrap()
+        };
+        let hours = "SELECT coalesce(sum(value), 0) FROM stat_mesh WHERE node = ?1 AND metric = 'yo-out' AND hour >= ?2 AND hour < ?3";
+        let days = "SELECT coalesce(sum(value), 0) FROM stat_mesh_day WHERE node = ?1 AND metric = 'yo-out' AND day >= ?2 AND day < ?3";
+        assert_eq!(sum(hours, dec4, dec4 + 24), 150, "4 Dec by the hour");
+        assert_eq!(sum(days, old / 24, old / 24 + 1), 9, "40 days ago by the day");
+        assert_eq!(sum(hours, old, old + 24), 0, "not by the hour too");
+        // Again (the next start, the next hour): every row already as the node has it.
+        assert_eq!(store.wait(db.flush_mesh(now, true)).unwrap(), 0, "nothing written again");
+        assert_eq!(sum(hours, dec4, dec4 + 24), 150, "nothing twice");
+        assert_eq!(sum(days, old / 24, old / 24 + 1), 9, "nothing twice");
+    }
+}
