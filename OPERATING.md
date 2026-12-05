@@ -91,6 +91,21 @@ rotation, `oy remove` on a member, the hub off, the source's forwarding for it g
 Murmur keeps it in the member record: a `learner` never gets a voter seat (not among the first members, not when a
 voter is removed or leaves); a `voter` takes a free seat. `add` still checks the role once the node is online.
 
+### promote: a member's role, a voter swap
+
+`oy-deploy promote NAME [--replace OLD]` changes roles of members (`oy grant`): NAME becomes a `voter` (a free seat
+at once; with every seat taken it waits, nobody is pushed out); with `--replace`, OLD becomes a `learner` right after
+and its seat goes to NAME in the same change, so the mesh never has fewer voters. Each change is signed here with the
+operator key (its key id from the member itself, its markers as they are) and applied on NAME's hub, which refuses a
+change that would leave fewer voters than now and than `[cluster] voters`, or one zone holding the majority where none
+does now; Murmur's leader checks the signature, the mesh, the key and the name. The same role again is done already.
+OLD stays a member (a learner): `remove OLD` after, once it has handed over. Then the network config: NAME without
+`role = "learner"`, OLD gone or `role = "learner"`.
+
+By hand: `oy grant NAME voter|learner|auto --operator-key - --node-pub KEYID --mesh MESH [--pin PIN] [--marker L]`
+on the operator's machine (no `--via`: it admits no node), then `oy grant --apply FILE|-` on any member. A role change
+must be signed in a later second than the one that set the role.
+
 ### A lost or restored node never comes back
 
 A node's Murmur state (its data dir, `node.key` in it) is its own and is never restored, copied or reused:
@@ -302,7 +317,9 @@ oy-deploy talks to the running hub as user `yo` with `YO_CONFIG` and `MURMUR_CON
 - `YO_MURMUR_JOIN=<authorization>` at start (or `YO_MURMUR_JOIN_FILE`); a hub that is a member already starts as
   that member with it still set
 - on this machine: `oy authorize --operator-key - --node-pub KEYID --name NODE --mesh MESH --via HOST:PORT=KEYID
-  [--role auto|voter|learner] [--marker LABEL ...] [--valid 1h] [--pin PIN ...]` and `oy operator-key new|public`
+  [--role auto|voter|learner] [--marker LABEL ...] [--valid 1h] [--pin PIN ...]`, `oy grant NODE ROLE
+  --operator-key - --node-pub KEYID --mesh MESH [--pin PIN ...] [--marker LABEL ...] [--valid 10m]` and `oy
+  operator-key new|public`; on a node `oy grant --apply FILE|-` (the hub checks the seats, Murmur the signature)
 
 ### Try it locally
 

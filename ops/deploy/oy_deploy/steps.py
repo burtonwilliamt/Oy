@@ -8,6 +8,7 @@ is several of those, one per line. Nothing secret is ever part of a command line
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 from dataclasses import dataclass
@@ -288,16 +289,61 @@ printf '%s=%s\\n' {q(src.mesh)} "$k"
 """
 
 
+def local_oy(s: Settings) -> str:
+    """The oy that signs here: `local_binary`, else `binary`; a file there (`binary = "oy"`: the one in the current
+    directory) by its absolute path, as a bare name would be looked up on PATH instead (where there is none)."""
+    path = s.local_binary or s.binary
+    return os.path.abspath(path) if os.path.isfile(path) else path
+
+
 def sign(s: Settings, n: Node) -> str:
     """On the operator's machine: a join authorization for the new node's key, signed with the operator key (stdin's
     first line; then the node's key id and the contact). `--pin`: only an operator key the mesh pins signs. `--role`:
     the node's role, signed into its member record (Murmur never makes a learner a voter)."""
-    oy = q(s.local_binary or s.binary)
+    oy = q(local_oy(s))
     pins = "".join(f" --pin {q(p)}" for p in s.operator_keys)
     return f"""IFS= read -r op; IFS= read -r node; IFS= read -r via
 printf '%s\\n' "$op" | {oy} authorize --operator-key - --node-pub "$node" --name {q(n.id)} --mesh {q(s.mesh_name)} \\
   --via "$via" --role {q(n.role)} --valid {q(s.authorization_valid)}{pins}
 """
+
+
+def grant(s: Settings, n: Node, role: str, at: Node) -> list[Step]:
+    """Member `n`'s role (`oy grant`): its key id (from `n` itself) and its markers (as `at` knows them: a grant
+    replaces both, so they go along unchanged), a role change signed here with the operator key, applied on member
+    `at`, whose hub checks the seats (never fewer voters than `[cluster] voters`, never one zone holding the majority)
+    and hands it to Murmur. The same role again is done already."""
+    key, markers, signed = f"grant-{n.id}-key", f"grant-{n.id}-markers", f"grant-{n.id}-{role}"
+    pins = "".join(f" --pin {q(p)}" for p in s.operator_keys)
+    find = f'next((m.get("markers") or [] for m in s["members"] if m["id"] == {n.id!r}), None)'
+    return [
+        Step("grant", f"{n.id}'s key id", n, f"{mesh_cmd(n, 'status', '--json')} | {KEY_ID}\n", capture=key),
+        Step("grant", f"{n.id}'s markers (as {at.id} knows them)", at,
+             f"{mesh_cmd(at, 'status', '--json')} | "
+             + json_field(f'(lambda m: "-" if m is None else " ".join(m) or ".")({find})')
+             + f"\n", capture=markers),
+        Step("grant", f"sign: {n.id} {role} (here, operator key)", OPERATOR, f"""IFS= read -r op; IFS= read -r node; IFS= read -r markers
+[ "$markers" != - ] || {{ echo {q(f"refused: {n.id} is no member (as {at.id} knows them)")} >&2; exit 1; }}
+m=""; [ "$markers" = . ] || for x in $markers; do m="$m --marker $x"; done
+printf '%s\\n' "$op" | {q(local_oy(s))} grant {q(n.id)} {q(role)} --operator-key - --node-pub "$node" \\
+  --mesh {q(s.mesh_name)} --valid 10m{pins} $m
+""", stdin=("lines", [("secret", "operator-key"), ("value", key), ("value", markers)]), capture=signed),
+        Step("grant", f"{n.id} {role}, applied on {at.id}", at, f"{mesh_cmd(at, 'grant', '--apply', '-')}\n",
+             stdin=("value", signed)),
+    ]
+
+
+def promote_plan(s: Settings, n: Node, old: Node | None, at: Node) -> list[Step]:
+    """`oy-deploy promote N [--replace OLD]`: N made a `voter` (it takes a free seat, else the next one); with OLD, OLD
+    made a `learner` right after, and its seat goes to N in the same change (Murmur's), never fewer voters. Applied on
+    `at`; the final check reads the seats there."""
+    plan = grant(s, n, "voter", at)
+    if old is not None:
+        plan += grant(s, old, "learner", at)
+    seats = json_field('"voters " + ", ".join("%s/%s" % (v["id"], v["zone"]) for v in s["seats"]["voters"]) + '
+                       '"; survives the loss of a zone: %s" % s["seats"]["survives_zone_loss"]')
+    plan.append(Step("check", "the seats", at, f"{mesh_cmd(at, 'status', '--json')} | {seats}\n"))
+    return plan
 
 
 def join(s: Settings, src: Node, n: Node) -> list[Step]:
@@ -1232,7 +1278,10 @@ def ingress_plan(s: Settings, n: Node, to: Node | None, rotate: bool = True) -> 
     ig = s.ingress
     out: list[Step] = []
     host = n.mesh.rsplit(":", 1)[0]
-    if ig.forward:
+    if ig.forward and to is not None and to.id == n.id:
+        # The node that serves those ports itself: nothing to pass on (a forward there would take its own ports).
+        pass
+    elif ig.forward:
         if to is None:
             raise SystemExit("oy-deploy: [ingress] forward needs forward_to (the node that serves those ports)")
         to_host = to.mesh.rsplit(":", 1)[0]

@@ -121,6 +121,37 @@ def cmd_rotate(s: config.Settings, a) -> int:
     return 0
 
 
+def cmd_promote(s: config.Settings, a) -> int:
+    """`promote NODE [--replace OLD]`: NODE a voter (`oy grant`), and OLD's seat to it (OLD a learner) in the same
+    change; the hub refuses a change that would leave fewer voters or one zone with the majority."""
+    from . import addnode
+    n = s.node(a.name)
+    old = s.node(a.replace) if a.replace else None
+    if old is not None and old.id == n.id:
+        raise SystemExit("oy-deploy promote: --replace names the node itself")
+    if any(x.provider and x.ssh in ("", "auto") for x in (n, old) if x):
+        addnode.resolve(s)
+    at = n
+    print(f"oy-deploy promote {n.id}" + (f" --replace {old.id}" if old else "") + ":")
+    if not a.dry_run:
+        confirm([f"{n.id} ({n.zone}) becomes a voter: it takes a free seat, else waits for one",
+                 *([f"then {old.id} ({old.zone}) becomes a learner: its seat goes to {n.id} in the same change; it stays "
+                    "a member (remove it after, `oy-deploy remove`)"] if old else []),
+                 "signed here with the operator key; applied on " + at.id],
+                f"Promote {n.id}?", a.yes)
+    secrets = {}
+    if not a.dry_run:
+        local = steps.local_oy(s)
+        if not Path(local).is_file():
+            raise SystemExit(f"oy-deploy: {local}: no oy here to sign the role change (local_binary)")
+        secrets["operator-key"] = operator_key(s) or getpass.getpass("Operator key (from the password manager): ")
+    run.Runner(secrets, dry_run=a.dry_run, timeout=a.timeout).run(steps.promote_plan(s, n, old, at))
+    if not a.dry_run:
+        print(f"\nIn the network config: {n.id} without `role = \"learner\"`"
+              + (f", {old.id} with `role = \"learner\"` (or remove it)" if old else "") + ".")
+    return 0
+
+
 def cmd_add(s: config.Settings, a) -> int:
     if a.name:
         return cmd_add_node(s, a)
@@ -477,6 +508,13 @@ def parser() -> argparse.ArgumentParser:
     ro.add_argument("--yes", action="store_true", help="no confirmation")
     common(ro)
 
+    pr = sub.add_parser("promote", help="a member a voter (oy grant), optionally taking another's seat (that one a "
+                        "learner): never fewer voters, zones kept apart")
+    pr.add_argument("name", help="the node's id")
+    pr.add_argument("--replace", help="the voter whose seat it takes (made a learner; it stays a member)")
+    pr.add_argument("--yes", action="store_true", help="no confirmation")
+    common(pr)
+
     fo = sub.add_parser("found", help="the first node of a new network, keys and settings from a legacy Yo hub")
     fo.add_argument("--legacy", help="SSH login of the legacy hub (read only: keys from its /etc/yo)")
     fo.add_argument("--legacy-etc", default="/etc/yo", help="its key directory (default /etc/yo)")
@@ -549,7 +587,8 @@ def main(argv: list[str] | None = None) -> int:
         return local.main(a)
     s = config.load(a.config)
     try:
-        return {"add": cmd_add, "remove": cmd_remove, "rotate": cmd_rotate, "found": cmd_found, "update": cmd_update, "apps": cmd_apps,
+        return {"add": cmd_add, "remove": cmd_remove, "rotate": cmd_rotate, "promote": cmd_promote, "found": cmd_found,
+                "update": cmd_update, "apps": cmd_apps,
                 "admin": cmd_admin, "backup": cmd_backup, "restore": cmd_restore, "status": cmd_status}[a.command](s, a)
     except run.Failed as e:
         print(f"oy-deploy: failed: {e}", file=sys.stderr)
