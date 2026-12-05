@@ -1,27 +1,26 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 196" width="640" height="196" font-family="Inter, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="A message goes from Alice's phone through Cloudflare and the mesh of nodes to Bob's phone. It is open only on the two phones and sealed everywhere in between.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 196" width="640" height="196" font-family="Inter, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="A message goes from Alice's phone through Cloudflare and the mesh of nodes to Bob's phone. It is end-to-end encrypted: readable only on the two phones.">
 <style>
 .phone{fill:#efe6fa;stroke:#8a5cc4;stroke-width:3} .screen{fill:#8a5cc4} .cloud{fill:#ffffff;stroke:#a89eb8;stroke-width:3}
 .node{fill:#eef3f8;stroke:#3f7cab;stroke-width:3} .dot{fill:#3f7cab} .mesh{stroke:#c58a2c;stroke-width:3}
 .open{fill:#ffffff;stroke:#8a5cc4;stroke-width:3;stroke-linejoin:round} .sheet{fill:#ffffff;stroke:#8a5cc4;stroke-width:2} .ln{stroke:#8a5cc4;stroke-width:2}
 .sealed{fill:#ffffff;stroke:#2d7a4f;stroke-width:3;stroke-linejoin:round} .lockb{fill:#2d7a4f} .locks{fill:none;stroke:#2d7a4f;stroke-width:3}
 .arr{stroke:#c58a2c;stroke-width:3.5;fill:none} .fa{fill:#c58a2c}
-.label{font-size:22px;font-weight:700;fill:#1d1824} .tag{font-size:19px;font-weight:700} .tago{fill:#8a5cc4} .tags{fill:#2d7a4f}
+.label{font-size:22px;font-weight:700;fill:#1d1824} .bracket{fill:none;stroke:#2d7a4f;stroke-width:3;stroke-linejoin:round}
+.e2e{font-size:20px;font-weight:700;fill:#2d7a4f} .tag{font-size:19px;font-weight:700} .tago{fill:#8a5cc4} .tags{fill:#2d7a4f}
 @media (prefers-color-scheme: dark) {
 .phone{fill:#2b2238;stroke:#c79bf0} .screen{fill:#c79bf0} .cloud{fill:#241e2e;stroke:#a89eb8} .node{fill:#1f2a38;stroke:#6fa8d0}
 .dot{fill:#6fa8d0} .mesh{stroke:#e3a84c} .open,.sheet{fill:#0d1117;stroke:#c79bf0} .ln{stroke:#c79bf0}
 .sealed{fill:#0d1117;stroke:#6cc28e} .lockb{fill:#6cc28e} .locks{stroke:#6cc28e} .arr{stroke:#e3a84c} .fa{fill:#e3a84c}
-.label{fill:#ece6f3} .tago{fill:#c79bf0} .tags{fill:#6cc28e} }
+.label{fill:#ece6f3} .tago{fill:#c79bf0} .tags{fill:#6cc28e} .bracket{stroke:#6cc28e} .e2e{fill:#6cc28e} }
 </style>
 <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5L0 10z" class="fa"/></marker></defs>
 <line class="arr" x1="124" y1="118" x2="194" y2="118" marker-end="url(#a)"/>
 <line class="arr" x1="284" y1="118" x2="354" y2="118" marker-end="url(#a)"/>
 <line class="arr" x1="444" y1="118" x2="514" y2="118" marker-end="url(#a)"/>
 <rect class="phone" x="63" y="88" width="34" height="60" rx="7"/><rect class="screen" x="69" y="97" width="22" height="36" rx="2" opacity=".3"/><circle class="screen" cx="80" cy="140" r="3"/>
-<path class="open" d="M56 38 L80 18 L104 38"/><rect class="sheet" x="64" y="24" width="32" height="26" rx="2"/><line class="ln" x1="70" y1="32" x2="90" y2="32"/><line class="ln" x1="70" y1="39" x2="86" y2="39"/><path class="open" d="M56 38 V62 H104 V38 L80 52 Z"/>
-<text class="tag tago" x="110" y="46">open</text>
+<path class="sheet" d="M66 26 H86 L94 34 V62 H66 Z"/><path class="sheet" d="M86 26 V34 H94" fill="none"/><line class="ln" x1="72" y1="38" x2="88" y2="38"/><line class="ln" x1="72" y1="45" x2="88" y2="45"/><line class="ln" x1="72" y1="52" x2="83" y2="52"/>
 <rect class="phone" x="543" y="88" width="34" height="60" rx="7"/><rect class="screen" x="549" y="97" width="22" height="36" rx="2" opacity=".3"/><circle class="screen" cx="560" cy="140" r="3"/>
-<path class="open" d="M536 38 L560 18 L584 38"/><rect class="sheet" x="544" y="24" width="32" height="26" rx="2"/><line class="ln" x1="550" y1="32" x2="570" y2="32"/><line class="ln" x1="550" y1="39" x2="566" y2="39"/><path class="open" d="M536 38 V62 H584 V38 L560 52 Z"/>
-<text class="tag tago" x="590" y="46">open</text>
+<path class="sheet" d="M546 26 H566 L574 34 V62 H546 Z"/><path class="sheet" d="M566 26 V34 H574" fill="none"/><line class="ln" x1="552" y1="38" x2="568" y2="38"/><line class="ln" x1="552" y1="45" x2="568" y2="45"/><line class="ln" x1="552" y1="52" x2="563" y2="52"/>
 <path class="cloud" d="M206 136 a16 16 0 0 1 4 -31 a22 22 0 0 1 41 -8 a17 17 0 0 1 27 20 a12 12 0 0 1 -2 19 Z"/>
 <line class="mesh" x1="374" y1="134" x2="426" y2="134"/>
 <line class="mesh" x1="426" y1="134" x2="400" y2="94"/>
@@ -29,9 +28,9 @@
 <circle class="node" cx="374" cy="134" r="12"/><circle class="dot" cx="374" cy="134" r="5"/>
 <circle class="node" cx="426" cy="134" r="12"/><circle class="dot" cx="426" cy="134" r="5"/>
 <circle class="node" cx="400" cy="94" r="12"/><circle class="dot" cx="400" cy="94" r="5"/>
-<rect class="sealed" x="212" y="30" width="48" height="32" rx="3"/><path class="sealed" d="M212 31 L236 48 L260 31" fill="none"/><path class="locks" d="M252 54 v-4 a6 6 0 0 1 12 0 v4"/><rect class="lockb" x="248" y="54" width="20" height="15" rx="3"/>
-<rect class="sealed" x="372" y="30" width="48" height="32" rx="3"/><path class="sealed" d="M372 31 L396 48 L420 31" fill="none"/><path class="locks" d="M412 54 v-4 a6 6 0 0 1 12 0 v4"/><rect class="lockb" x="408" y="54" width="20" height="15" rx="3"/>
-<text class="tag tags" x="320.0" y="50" text-anchor="middle">sealed</text>
+<path class="bracket" d="M178 74 V62 H462 V74"/>
+<path class="locks" d="M216.0 38 v-5 a7 7 0 0 1 14 0 v5"/><rect class="lockb" x="212.0" y="38" width="22" height="17" rx="3"/>
+<text class="e2e" x="242.0" y="53">end-to-end encrypted</text>
 <text class="label" x="80" y="182" text-anchor="middle">Alice</text>
 <text class="label" x="240" y="182" text-anchor="middle">Cloudflare</text>
 <text class="label" x="400" y="182" text-anchor="middle">Nodes</text>

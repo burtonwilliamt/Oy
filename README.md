@@ -24,7 +24,7 @@ on Oy.
 
 ## How a message travels
 
-<p align="center"><img src="dev/img/journey.svg?v=5" width="640" alt="A message goes from Alice's phone through Cloudflare and the mesh of nodes to Bob's phone. It is open only on the two phones and sealed everywhere in between."></p>
+<p align="center"><img src="dev/img/journey.svg?v=6" width="640" alt="A message goes from Alice's phone through Cloudflare and the mesh of nodes to Bob's phone. It is end-to-end encrypted: readable only on the two phones."></p>
 
 Who sees what:
 
