@@ -1,23 +1,32 @@
 <h1 align="center">Oy</h1>
 
 <p align="center">
-<b>Oy is a meshable server for the Signal protocol, with a reference client.<br>Its database spreads across servers worldwide with <a href="https://github.com/chriopter/murmur">Murmur</a>. <a href="https://github.com/YoAgain/yo">Yo</a> runs on it.</b>
+<b>Oy is a server for the Signal protocol.<br>Run it on one machine, or on several as a mesh near your users.</b>
 </p>
 
 <p align="center"><a href="protocol/SPEC.md">Spec</a> · <a href="OPERATING.md">Operating</a> · <a href="https://github.com/chriopter/Oy/releases">Releases</a> · <a href="https://github.com/chriopter/murmur">Murmur</a> · <a href="https://github.com/YoAgain/yo">Yo</a></p>
 
+Oy is a private messaging backend you run yourself. Your app gets the same encryption Signal uses through the Oy
+client, a library for iOS, Android and the command line; a reference client lets you try it in minutes. Start with
+one node, and add nodes around the world later without changing the app. [Yo](https://github.com/YoAgain/yo) runs
+on Oy.
+
 <p align="center"><img src="dev/img/layers.svg?v=3" width="800" alt="On the phone: the app on the Oy client. It talks to the Oy server, which runs on Murmur. There are many servers."></p>
 
-Apps link the Oy client for accounts, encryption and delivery. The servers cannot read messages. They share
-one database through Murmur. One network of servers can serve many apps.
+- 🔒 **End-to-end encrypted** with libsignal, the library inside Signal. The servers store messages they cannot read.
+- 🌍 **One node or a mesh:** nodes share one database through [Murmur](https://github.com/chriopter/murmur), so each
+  user is served by a node nearby. One network can serve many apps.
+- 🛡️ **Post-quantum:** key exchanges built to resist future quantum computers: libsignal's PQXDH between phones,
+  ML-KEM-1024 between servers and, as apps move over, for every request.
+- 🧅 **Hidden from the proxy:** each request is encrypted once more, to the server itself (Oblivious HTTP), so
+  Cloudflare in front sees only the IP, the time and the size.
 
 ## How a message travels
 
 <p align="center"><img src="dev/img/path.svg?v=3" width="800" alt="A message goes from the phone through Cloudflare to the nearest Oy node, which shares it with the other nodes of the mesh."></p>
 
-The app encrypts the message with libsignal, as Signal does, and wraps the request in Oblivious HTTP: Cloudflare
-sees only the IP, the time and the size. The nearest node stores the message, and Murmur copies it to the node where
-the recipient fetches it.
+The app encrypts the message and sends it through Cloudflare to the nearest node. That node stores it, and Murmur
+copies it to the node where the recipient fetches it.
 
 ## Quick start
 
