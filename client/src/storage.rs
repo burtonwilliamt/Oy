@@ -527,43 +527,64 @@ impl<C: AppContent> Client<C> {
     /// The storage sealed within the hub's limit: the contacts' profile keys go first (oldest first; they come again),
     /// then groups left, then removed friends, longest gone first. Blocked entries are never dropped.
     fn sealed_within_limit(&mut self, next: &mut Storage) -> Result<Vec<u8>> {
-        loop {
-            let sealed = match self.vault_storage_key() {
-                Some(key) => storage::seal_under(&key, &self.user_id_bytes(), next, crate::identity::random)
-                    .map_err(|_| Error::Protocol("too large")),
-                None => seal(&self.state.account_secret, &self.user_id_bytes(), next),
-            };
-            if let Ok(data) = sealed {
-                self.state.storage.friends.clone_from(&next.friends);
-                self.state.storage.keys.clone_from(&next.keys);
-                self.state.storage.groups.clone_from(&next.groups);
-                return Ok(data);
-            }
-            if !next.keys.is_empty() {
-                let drop = (next.keys.len() / 8).max(1);
-                let mut by_age: Vec<(u64, String)> = next.keys.iter().map(|(u, f)| (f.at, u.clone())).collect();
-                by_age.sort_unstable();
-                for (_, user) in by_age.into_iter().take(drop) {
-                    next.keys.remove(&user);
-                }
-                continue;
-            }
-            let left = next.groups.iter().filter(|(_, g)| g.removed.value).min_by_key(|(_, g)| g.removed.at);
-            if let Some(id) = left.map(|(id, _)| id.clone()) {
-                next.groups.remove(&id);
-                continue;
-            }
-            let oldest = next
-                .friends
-                .iter()
-                .filter(|(_, f)| f.removed.value && !f.blocked.value)
-                .min_by_key(|(_, f)| f.removed.at)
-                .map(|(user, _)| user.clone())
-                .ok_or(Error::Protocol("storage full"))?;
-            next.friends.remove(&oldest);
-        }
+        let (key, user) = (self.vault_storage_key(), self.user_id_bytes());
+        let secret = self.state.account_secret;
+        let data = within_limit(next, |storage| match &key {
+            Some(key) => storage::seal_under(key, &user, storage, crate::identity::random)
+                .map_err(|_| Error::Protocol("too large")),
+            None => seal(&secret, &user, storage),
+        })?;
+        self.state.storage.friends.clone_from(&next.friends);
+        self.state.storage.keys.clone_from(&next.keys);
+        self.state.storage.groups.clone_from(&next.groups);
+        Ok(data)
     }
+}
 
+/// `next` sealed by `seal` (an error: too large), with what may go dropped until it fits (`sealed_within_limit`).
+/// When even the storage without all of that would not fit (a bot's thousands of friends), "storage full" at once:
+/// every sync of such an account went through dozens of seals of the whole storage before it said so.
+fn within_limit(next: &mut Storage, mut seal: impl FnMut(&Storage) -> Result<Vec<u8>>) -> Result<Vec<u8>> {
+    let mut tried = false;
+    loop {
+        if let Ok(data) = seal(next) {
+            return Ok(data);
+        }
+        if !std::mem::replace(&mut tried, true) {
+            let mut least = next.clone();
+            least.keys.clear();
+            least.groups.retain(|_, g| !g.removed.value);
+            least.friends.retain(|_, f| !f.removed.value || f.blocked.value);
+            if seal(&least).is_err() {
+                return Err(Error::Protocol("storage full"));
+            }
+        }
+        if !next.keys.is_empty() {
+            let drop = (next.keys.len() / 8).max(1);
+            let mut by_age: Vec<(u64, String)> = next.keys.iter().map(|(u, f)| (f.at, u.clone())).collect();
+            by_age.sort_unstable();
+            for (_, user) in by_age.into_iter().take(drop) {
+                next.keys.remove(&user);
+            }
+            continue;
+        }
+        let left = next.groups.iter().filter(|(_, g)| g.removed.value).min_by_key(|(_, g)| g.removed.at);
+        if let Some(id) = left.map(|(id, _)| id.clone()) {
+            next.groups.remove(&id);
+            continue;
+        }
+        let oldest = next
+            .friends
+            .iter()
+            .filter(|(_, f)| f.removed.value && !f.blocked.value)
+            .min_by_key(|(_, f)| f.removed.at)
+            .map(|(user, _)| user.clone())
+            .ok_or(Error::Protocol("storage full"))?;
+        next.friends.remove(&oldest);
+    }
+}
+
+impl<C: AppContent> Client<C> {
     /// `sync_storage` where it is a side matter: "not now" waits for the next call, a refusal is noted.
     pub(crate) fn sync_storage_quietly(&mut self) -> Result<()> {
         match self.sync_storage() {
@@ -575,5 +596,83 @@ impl<C: AppContent> Client<C> {
             }
             Ok(()) => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod limit {
+    use super::*;
+
+    /// "Too large" past `limit` bytes of JSON; counts the tries.
+    fn sealer(limit: usize, tries: &std::cell::Cell<usize>) -> impl FnMut(&Storage) -> Result<Vec<u8>> + '_ {
+        move |storage| {
+            tries.set(tries.get() + 1);
+            let json = serde_json::to_vec(storage).unwrap();
+            if json.len() <= limit {
+                Ok(json)
+            } else {
+                Err(Error::Protocol("too large"))
+            }
+        }
+    }
+
+    fn friends(storage: &mut Storage, from: usize, n: usize, removed: bool, blocked: bool) {
+        for i in from..from + n {
+            let friend = Friend {
+                removed: Field { value: removed, at: i as u64 },
+                blocked: Field { value: blocked, at: 1 },
+                ..Friend::default()
+            };
+            storage.friends.insert(format!("{i:032x}"), friend);
+        }
+    }
+
+    fn keys(storage: &mut Storage, n: usize) {
+        for i in 0..n {
+            storage.keys.insert(format!("k{i:031x}"), Field { value: Some("a".repeat(43)), at: i as u64 });
+        }
+    }
+
+    /// A bot's storage: more friends than any seal holds. Said at once, not after a seal per drop.
+    #[test]
+    fn a_storage_that_can_never_fit_is_full_after_two_tries() {
+        let mut storage = Storage::default();
+        friends(&mut storage, 0, 1500, false, false);
+        friends(&mut storage, 1500, 300, true, false);
+        keys(&mut storage, 700);
+        let tries = std::cell::Cell::new(0);
+        let before = storage.clone();
+        let full = within_limit(&mut storage, sealer(60 * 1024, &tries));
+        assert!(matches!(full, Err(Error::Protocol("storage full"))));
+        assert_eq!(tries.get(), 2);
+        assert_eq!(storage, before);
+    }
+
+    /// One that fits once some of what may go is gone: the oldest profile keys first, then removed friends, longest
+    /// gone first; blocked and kept friends stay.
+    #[test]
+    fn a_storage_that_can_fit_drops_what_may_go_oldest_first() {
+        let mut storage = Storage::default();
+        friends(&mut storage, 0, 100, false, false);
+        friends(&mut storage, 100, 50, true, false);
+        friends(&mut storage, 150, 10, true, true);
+        keys(&mut storage, 100);
+        let all = serde_json::to_vec(&storage).unwrap().len();
+        let tries = std::cell::Cell::new(0);
+        let mut fitted = storage.clone();
+        let sealed = within_limit(&mut fitted, sealer(all - 2000, &tries)).unwrap();
+        assert!(sealed.len() <= all - 2000);
+        assert!(fitted.keys.len() < storage.keys.len());
+        // The keys that stayed are the newest.
+        let oldest_kept = fitted.keys.values().map(|f| f.at).min().unwrap();
+        assert!(storage.keys.values().filter(|f| f.at < oldest_kept).all(|f| !fitted.keys.values().any(|g| g == f)));
+        let kept = |storage: &Storage, removed: bool, blocked: bool| {
+            storage.friends.values().filter(|f| f.removed.value == removed && f.blocked.value == blocked).count()
+        };
+        assert_eq!((kept(&fitted, false, false), kept(&fitted, true, true)), (100, 10));
+        // Fits as it is: one try.
+        let tries = std::cell::Cell::new(0);
+        within_limit(&mut storage.clone(), sealer(all, &tries)).unwrap();
+        assert_eq!(tries.get(), 1);
     }
 }
