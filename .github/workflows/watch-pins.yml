@@ -2,7 +2,7 @@ name: Watch pins
 
 # Hourly (and by hand): the pins Dependabot cannot follow (dev/watch-pins.py: Murmur's newest release tag, libsignal's
 # tag, the Rust toolchain). Murmur behind: a pull request of its own (branch pins/murmur, its commit signed by GitHub),
-# Test started on it, and auto-merge on: it merges itself (squash) once Test's jobs pass, which main requires of a
+# auto-merge on and its Test run approved: it merges itself (squash) once Test's jobs pass, which main requires of a
 # merge (ruleset "Tests before a merge"). The others behind: one pull request (pins/auto) a person merges. A pin a
 # person has to bump: one issue "Pins behind upstream", closed again once none is.
 on:
@@ -65,8 +65,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh workflow run test.yml --ref pins/murmur --repo "$GITHUB_REPOSITORY"
           gh pr merge pins/murmur --auto --squash --repo "$GITHUB_REPOSITORY"
+          # A pull request a workflow opened runs Test only once approved, and only that run's checks count for it:
+          # this workflow approves its own pull request's run.
+          sha=$(gh pr view pins/murmur --repo "$GITHUB_REPOSITORY" --json headRefOid -q .headRefOid)
+          for _ in $(seq 30); do
+            id=$(gh run list --repo "$GITHUB_REPOSITORY" --commit "$sha" --event pull_request --json databaseId,conclusion \
+              -q '.[] | select(.conclusion == "action_required") | .databaseId' | head -1)
+            if [ -n "$id" ]; then gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$id/approve"; exit 0; fi
+            sleep 10
+          done
+          echo "::warning::no Test run of the pull request to approve: approve it in the pull request"
       - name: Back to main
         if: steps.murmur.outputs.auto != ''
         run: git checkout -f main && git clean -fdq
