@@ -136,36 +136,38 @@ then run `oy reload`. Details: [SPEC §4.4](protocol/SPEC.md#44-apps).
 <details>
 <summary><b>Secrets</b></summary>
 
-No secret is ever in git. Config files name only the command that reads a secret from your password manager.
-"Pinned" means the apps ship with its public half. [YoAgain/yo#20](https://github.com/YoAgain/yo/issues/20): one
-service seed (plus a spare) from which `oy service-keys` derives the service keys on your machine (OPERATING.md, The
-service seed); 🌱 = comes from that seed (today's keys are kept until rotated), ✂️ = will be removed.
+No secret is ever in git. The model is [YoAgain/yo#20](https://github.com/YoAgain/yo/issues/20); details in
+[OPERATING.md](OPERATING.md#the-service-seed-issue-20).
 
-| Secret | Purpose | Lives in | Rotate |
-|---|---|---|---|
-| **Mesh** | | | |
-| Operator key | signs each new server's join | password manager | new key, new pin on every server |
-| Node key | a server's identity in the mesh | its server (`node.key`), never copied | remove the server, join again |
-| **Service keys** | | | |
-| Service seed + spare seed | derives the keys marked 🌱; never on a server | password manager | derive from the spare |
-| Trust root + spare 🌱 | signs server certificates; pinned | password manager | switch to the spare |
-| Server certificate 🌱 | signs sender certificates, per app | each server, `/etc/yo/APP/` | issue a new one |
-| zkgroup params 🌱 | group credentials, per app; pinned | each server, `/etc/yo/APP/` | only with an app update |
-| OHTTP key + spare 🌱 | decrypts requests (ML-KEM-1024); pinned | each server; spare offline | switch to the spare |
-| X25519 OHTTP key + spare ✂️ | decrypts requests of apps before ML-KEM; pinned | each server; spare offline | removed at the cutoff |
-| Hub key + spare ✂️ | signs answers with keys; pinned | each server; spare offline | optional after `YO_DIRECT_GONE=1` |
-| Admin token ✂️ | the server's admin routes | each server, admin page | replaced by `YO_ADMIN_SOCKET` |
-| **Push and vendors** | | | |
-| APNs key, FCM account | push, per app | each server, `/etc/yo/APP/` | at Apple / Google |
-| Play Integrity keys ✂️ | Android attestation, per app | each server, `/etc/yo/APP/` | in the Play Console |
-| Cloudflare tunnel token | connects servers to Cloudflare | password manager, servers with ingress | at Cloudflare |
-| Tailscale auth key | adds a server to the private network | password manager | in Tailscale |
-| Vultr API token | creates servers | password manager | at Vultr |
-| **Operations** | | | |
-| Backup key (age) | decrypts backups | your machine and offline, never a server | new pair, `backup install` |
-| Off-site storage keys | uploads backups to R2 / S3 | password manager, each server | new token, `backup install` |
-| Admin page login | login, session key, Cloudflare Access | admin server, `admin.env` | edit, restart |
-| SSH keys | your access to the servers | your machine | new key on every server |
+**Stored: 3 secrets**, in your password manager and nowhere else.
+
+| Secret | Does | Rotate |
+|---|---|---|
+| Operator key | signs each new server's join (Murmur) | new key, its pin on every server |
+| Service seed | derives the service keys below | switch to the spare seed |
+| Spare seed | derives the spare keys the apps already pin | only used when the seed leaks |
+
+**Derived from the seed, never stored:** the OHTTP key (ML-KEM-1024), the trust root (signs the server certificates,
+then forgotten), and each app's server certificate and zkgroup params. The spare seed gives the spare OHTTP key and
+trust root. Servers hold them as files; `oy service-keys hub` makes them again. Keys made before the seed stay valid
+until you rotate them.
+
+**Per server, never copied:** the node key (`node.key`), the server's identity in the mesh. Rotate: remove the server
+and join it again.
+
+**From vendors and operations**, rotated where they come from:
+
+| Secret | For | Lives in |
+|---|---|---|
+| APNs key, FCM account | push, per app | each server, `/etc/yo/APP/` |
+| Cloudflare tunnel token | connects servers to Cloudflare | password manager, servers with ingress |
+| Tailscale auth key | adds a server to the private network | password manager |
+| Backup storage keys | upload backups to R2 / S3 | password manager, each server |
+| Backup key (age) | decrypts backups | your machine and offline, never a server |
+| Vultr token, SSH keys, admin login | servers, access, the admin page | password manager, your machine |
+
+**Going away (#20):** the X25519 OHTTP key (once all apps use ML-KEM), the hub key (with the direct routes), the
+admin token (replaced by a local socket), and the Play Integrity keys.
 
 </details>
 
