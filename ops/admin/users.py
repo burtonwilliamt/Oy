@@ -283,6 +283,21 @@ def is_murmur(path: str) -> bool:
     return os.path.isdir(path)
 
 
+# The devices as the whole mesh saw them, where the mesh has device_seen (Oy's db/mesh_stat.rs MESH_DEVICES: each
+# device's last build, day and OHTTP day, from every node): last seen, build and OHTTP from whichever is newer, this
+# node's own activity or the mesh's row (its day's start), else the synced row's.
+MESH_ACCOUNT_DEVICE = """SELECT d.id, d.user_id, d.home_node, d.device_key, d.auth_key, d.push_platform, d.push_token,
+    d.created_at,
+    max(coalesce(a.last_seen_at, 0), coalesce(m.seen_day * 86400000, 0), coalesce(d.last_seen_at, 0)) AS last_seen_at,
+    CASE WHEN {mesh_newer} THEN m.app ELSE coalesce(a.app, d.app) END AS app, d.registration_id, d.number, d.prekey_max,
+    CASE WHEN {mesh_newer} THEN m.version WHEN a.app IS NOT NULL THEN a.version ELSE d.version END AS version,
+    nullif(max(coalesce(a.ohttp_at, 0), coalesce(m.ohttp_day * 86400000, 0), coalesce(d.ohttp_at, 0)), 0) AS ohttp_at
+    FROM synchronized.account_device d LEFT JOIN local.device_activity a ON a.id = d.id
+    LEFT JOIN synchronized.device_seen m ON m.id = d.id""".format(mesh_newer="""m.app IS NOT NULL AND (a.app IS NULL
+    OR a.last_seen_at IS NULL OR m.seen_day > a.last_seen_at / 86400000
+    OR (m.seen_day = a.last_seen_at / 86400000 AND m.app >= a.app))""")
+
+
 def murmur_db(path: str):
     """A read-only connection to an Oy node's data dir, its three files attached by Murmur's names."""
     from urllib.parse import quote
@@ -292,8 +307,12 @@ def murmur_db(path: str):
     db = sqlite3.connect("file::memory:", uri=True, timeout=5)
     for name, file in MURMUR_FILES:
         db.execute(f"ATTACH DATABASE ? AS {name}", ("file:" + quote(os.path.join(path, file)) + "?mode=ro",))
+    has = lambda schema, table: db.execute(  # noqa: E731
+        f"SELECT count(*) FROM {schema}.sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()[0]
     for view, ((schema, table), sql) in MURMUR_VIEWS.items():
-        if db.execute(f"SELECT count(*) FROM {schema}.sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()[0]:
+        if view == "account_device" and has("synchronized", "device_seen") and has(schema, table):
+            sql = MESH_ACCOUNT_DEVICE
+        if has(schema, table):
             db.execute(f"CREATE TEMP VIEW {view} AS {sql}")
     return db
 
@@ -358,21 +377,58 @@ COUNTER_SQL = ("(key = '' AND (metric IN (" + ",".join(f"'{k}'" for k in COUNTER
                " OR metric GLOB 'rtt-*' OR metric GLOB 'diagnostics:*') OR metric = 'diag')")
 
 
+# The levels' history (active users, builds, the queue, ...) is the admin node's own local stat: each node samples
+# them every hour. When the admin moves to another node, `oy-deploy admin --levels-from NODE` keeps the node it ran on
+# before's history here (LEVELS_DIR/levels-ENV.db, counts only): per hour, the levels from whichever of the two counted
+# more devices then (their `build:` levels), so an hour this node saw only part of the mesh in (before the mesh's
+# device_seen) takes the fuller one.
+LEVELS_DIR = os.environ.get("ADMIN_LEVELS_DIR", "/var/lib/yo-admin")
+
+
+def levels_archive(db, name: str) -> bool:
+    """The environment's kept level history attached as `archive`, if there is one."""
+    path = os.path.join(LEVELS_DIR, f"levels-{name}.db")
+    if not os.path.isfile(path):
+        return False
+    from urllib.parse import quote
+    db.execute("ATTACH DATABASE ? AS archive", ("file:" + quote(path) + "?mode=ro",))
+    if not db.execute("SELECT count(*) FROM archive.sqlite_master WHERE name = 'stat'").fetchone()[0]:
+        db.execute("DETACH DATABASE archive")
+        return False
+    weight = "sum(CASE WHEN metric GLOB 'build:*' THEN value ELSE 0 END)"
+    db.execute(f"""CREATE TEMP TABLE level_from_archive AS SELECT ar.hour FROM
+        (SELECT hour, {weight} AS w FROM archive.stat GROUP BY hour) ar LEFT JOIN
+        (SELECT hour, {weight} AS w FROM local.stat WHERE NOT {COUNTER_SQL} GROUP BY hour) lo ON lo.hour = ar.hour
+        WHERE lo.hour IS NULL OR ar.w > lo.w""")
+    return True
+
+
 def mesh_views(db, name: str, now: int) -> list[dict]:
-    """The mesh's counts and problems in place of this node's (see above); what was counted: per member of the
-    environment its id, the hour of its newest counts in the mesh and an error ("no counts in the mesh", "stale")."""
+    """The mesh's counts and problems in place of this node's (see above), the levels with their kept history
+    (levels_archive); what was counted: per member of the environment its id, the hour of its newest counts in the
+    mesh and an error ("no counts in the mesh", "stale")."""
     has = lambda t: db.execute("SELECT count(*) FROM synchronized.sqlite_schema WHERE type = 'table' AND name = ?",  # noqa: E731
                                (t,)).fetchone()[0] if "synchronized" in {r[1] for r in db.execute("PRAGMA database_list")} else 0
     own = [{"id": "this node", "at": now, "error": None}]
-    if not (has("stat_mesh") and has("stat_mesh_day") and has("stat_mesh_minute") and has("mesh_diag")):
+    if "local" not in {r[1] for r in db.execute("PRAGMA database_list")}:
         return own
-    newest_minute = db.execute("SELECT max(minute) FROM synchronized.stat_mesh_minute").fetchone()[0]
-    if newest_minute is None or newest_minute < now // 60_000 - MESH_FRESH_MINUTES:
+    archive = levels_archive(db, name)
+    mesh = has("stat_mesh") and has("stat_mesh_day") and has("stat_mesh_minute") and has("mesh_diag")
+    if mesh:
+        newest_minute = db.execute("SELECT max(minute) FROM synchronized.stat_mesh_minute").fetchone()[0]
+        mesh = newest_minute is not None and newest_minute >= now // 60_000 - MESH_FRESH_MINUTES
+    if not (mesh or archive):
         return own
-    db.execute(f"""CREATE TEMP VIEW stat (metric, key, hour, value) AS
-        SELECT metric, key, hour, value FROM local.stat WHERE NOT {COUNTER_SQL}
-        UNION ALL SELECT metric, key, hour, sum(value) FROM synchronized.stat_mesh GROUP BY metric, key, hour
-        UNION ALL SELECT metric, key, day * 24, sum(value) FROM synchronized.stat_mesh_day GROUP BY metric, key, day""")
+    levels = f"SELECT metric, key, hour, value FROM local.stat WHERE NOT {COUNTER_SQL}"
+    if archive:
+        levels += """ AND hour NOT IN (SELECT hour FROM temp.level_from_archive)
+        UNION ALL SELECT metric, key, hour, value FROM archive.stat WHERE hour IN (SELECT hour FROM temp.level_from_archive)"""
+    counters = ("""SELECT metric, key, hour, sum(value) FROM synchronized.stat_mesh GROUP BY metric, key, hour
+        UNION ALL SELECT metric, key, day * 24, sum(value) FROM synchronized.stat_mesh_day GROUP BY metric, key, day"""
+                if mesh else f"SELECT metric, key, hour, value FROM local.stat WHERE {COUNTER_SQL}")
+    db.execute(f"CREATE TEMP VIEW stat (metric, key, hour, value) AS {levels} UNION ALL {counters}")
+    if not mesh:
+        return own
     db.execute("""CREATE TEMP VIEW stat_minute (kind, minute, n) AS
         SELECT kind, minute, sum(n) FROM synchronized.stat_mesh_minute GROUP BY kind, minute""")
     # A group's id is its signature: the same at every node (a local group's id is this node's alone).

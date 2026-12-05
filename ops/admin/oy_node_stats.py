@@ -39,6 +39,8 @@ CONFIG = os.environ.get("OY_HUB_CONFIG", "/etc/oy/hub.toml")
 DATA = os.environ.get("OY_DATA", "/var/lib/oy/murmur")
 PROBE_URL = os.environ.get("OY_PROBE_URL", "")  # the service's public health URL (oy-deploy: [ingress] hostname); "" none
 STATE = os.environ.get("STATE_DIRECTORY", ".")
+# oy-deploy's "out of rotation" (rotate NODE off, add --no-rotation): the node's tunnel connector is stopped on purpose.
+ROTATION_OFF = os.environ.get("OY_ROTATION_OFF", "/etc/oy-deploy/rotation-off")
 REGIONS = ("eu", "am", "as", "other")
 RTT_KINDS = tuple(f"rtt-{r}-{b}" for r in REGIONS for b in range(5))
 COUNT_KINDS = ("http", "http-4xx", "http-5xx", "error", "yo-in", "yo-out", "media-in") + RTT_KINDS
@@ -88,9 +90,10 @@ _edge = {"conn": None}
 
 def units(names: str) -> dict:
     """OY_NODE_UNITS "oy.service cloudflared-oy.service" -> {unit: {state, sub, since, restarts}} (systemctl show,
-    no privileges needed): the admin's Status lists the mesh's services from these."""
+    no privileges needed): the admin's Status lists the mesh's services from these. The units after the first (the
+    hub's) are its tunnel connector: stopped while the node is out of rotation (ROTATION_OFF) it is "off", not down."""
     out = {}
-    for name in names.split():
+    for i, name in enumerate(names.split()):
         try:
             text = subprocess.run(["systemctl", "show", name, "--timestamp=unix", "-p",
                                    "ActiveState,SubState,ActiveEnterTimestamp,NRestarts,LoadState"],
@@ -103,6 +106,8 @@ def units(names: str) -> dict:
         out[name] = {"state": d.get("ActiveState") if d.get("LoadState") != "not-found" else "not-found",
                      "sub": d.get("SubState"), "since": int(since[1:]) if since.startswith("@") else None,
                      "restarts": int(d["NRestarts"]) if d.get("NRestarts", "").isdigit() else None}
+        if i > 0 and out[name]["state"] != "active" and os.path.exists(ROTATION_OFF):
+            out[name]["off"] = "off: not in rotation"
     return out
 
 

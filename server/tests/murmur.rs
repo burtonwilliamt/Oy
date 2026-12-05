@@ -1292,6 +1292,43 @@ async fn every_nodes_counts_and_reports_are_the_meshs() {
         .await;
 }
 
+/// A device seen through one node is the mesh's (`device_seen`, db/mesh_stat.rs): its build and its day at every
+/// node within a minute; seen again the same day through another node, its row stays as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_devices_build_and_day_reach_every_node() {
+    let cluster = MurmCluster::start_counting().await;
+    let phone = Phone::register_with_prekeys(&cluster.urls[0], "seenhere", [0x5e; 16], 1).await;
+    let ask = |at: usize, app: &'static str| {
+        let path = api::inbox_path(0);
+        let headers = phone.headers("GET", &path, &[]);
+        let mut req = reqwest::Client::new().get(format!("{}{path}", cluster.urls[at])).header(api::HEADER_APP, app);
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        req.send()
+    };
+    assert_eq!(ask(1, "ios/202612050000 1.0.0").await.unwrap().status(), 200);
+    let seen = |at: usize| -> Option<(String, String, i64)> {
+        cluster
+            .db(at, "app")
+            .query_row("SELECT app, version, seen_day FROM device_seen WHERE id = ?1", [[0x5e_u8; 16]], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .ok()
+    };
+    let today = (now_ms() / 86_400_000) as i64;
+    let want = Some(("ios/202612050000".to_string(), "1.0.0".to_string(), today));
+    wait_for("the device's build and day at every node", Duration::from_secs(30), || (0..3).all(|at| seen(at) == want))
+        .await;
+    // Through node 2, the same build that day: nothing new; a newer build: at every node.
+    assert_eq!(ask(2, "ios/202612050000 1.0.0").await.unwrap().status(), 200);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(seen(0), want);
+    assert_eq!(ask(2, "ios/202612060000 1.0.1").await.unwrap().status(), 200);
+    let newer = Some(("ios/202612060000".to_string(), "1.0.1".to_string(), today));
+    wait_for("its update at every node", Duration::from_secs(30), || (0..3).all(|at| seen(at) == newer)).await;
+}
+
 /// A node of an older release writes nothing into the mesh's statistics; run as this one, its groups from before
 /// come into the mesh's once, with their installs and uuids, and the reports it queued meanwhile not a second time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -265,6 +265,17 @@ CREATE TABLE IF NOT EXISTS mesh_diag_seen (
     uuid TEXT PRIMARY KEY,
     signature TEXT NOT NULL
 ) WITHOUT ROWID;
+-- Each device's last app build (and its version), the UTC day it was last seen and the last day it came inside OHTTP,
+-- for every node alike (db/mesh_stat.rs): a node's own per-request activity stays local (local.device_activity);
+-- once a minute each node writes a device's row here only when its day is newer than this one's, or its build newer on
+-- the same day: at most one write per device per day, plus its updates. Coarse days, never times.
+CREATE TABLE IF NOT EXISTS device_seen (
+    id BLOB PRIMARY KEY,
+    app TEXT,
+    version TEXT,
+    seen_day INTEGER NOT NULL,
+    ohttp_day INTEGER
+) WITHOUT ROWID;
 -- A node's groups from before the mesh's (its local diag), each added once (`backfill_diag`).
 CREATE TABLE IF NOT EXISTS mesh_diag_backfill (
     node TEXT NOT NULL,

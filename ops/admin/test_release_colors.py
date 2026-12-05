@@ -21,5 +21,25 @@ class ReleaseColorTests(unittest.TestCase):
         self.assertEqual(hue[4], 4)  # below the minimum: red
 
 
+    def test_bands_coloured_by_where_they_stand(self):
+        """With each build's state (users.py app_builds): the current release green, a fresher one lighter green, one
+        release behind yellow, two amber, below the minimum red; the newest band is not green just for being newest."""
+        src = Path(__file__).with_name("app.js").read_text()
+        fn = "".join(re.search(rf"// @{k}\n(.*?)// @end", src, re.S).group(1) for k in ("release-color", "release-groups"))
+        apps = {"android/202612051232": ["1.0.3-RC1", "fresh"], "android/202612032353": ["1.0.2", "current"],
+                "android/202612012153": ["1.0.0-RC46", "update"], "android/202611261721": ["1.0.0-RC46", "update"],
+                "android/202611201200": ["1.0.0-RC40", "update"], "android/202610010000": ["1.0.0-RC1", "update"]}
+        js = (fn + f"const a = {json.dumps(apps)};"
+              "const g = releaseGroups(Object.keys(a), (x) => a[x][0], (x) => x < 'android/202611000000', (x) => a[x][1]);"
+              "console.log(JSON.stringify(g.map((x) => [x.name, x.color])));")
+        out = dict(json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, check=True).stdout))
+        hue = {k: int(re.search(r"hsl\((\d+)", v).group(1)) for k, v in out.items()}
+        self.assertEqual(list(out), ["1.0.3-RC1", "1.0.2", "1.0.0-RC46", "1.0.0-RC40", "Below minimum"])
+        self.assertEqual(hue["1.0.2"], 135)  # the current release
+        self.assertTrue(hue["1.0.3-RC1"] > 135)  # fresher: a lighter green
+        self.assertTrue(60 >= hue["1.0.0-RC46"] > hue["1.0.0-RC40"] > hue["Below minimum"])  # behind: yellow, amber
+        self.assertEqual(hue["Below minimum"], 4)
+
+
 if __name__ == "__main__":
     unittest.main()

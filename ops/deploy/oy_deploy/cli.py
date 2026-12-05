@@ -255,7 +255,7 @@ def cmd_admin(s: config.Settings, a) -> int:
         raise SystemExit("oy-deploy admin: name the node(s)")
     runner = run.Runner(dry_run=a.dry_run, timeout=a.timeout)
     for ident in a.nodes:
-        runner.run(steps.admin_plan(admin_envs(s, a, ident)))
+        runner.run(steps.admin_plan(admin_envs(s, a, ident), getattr(a, "levels_from", None)))
     return 0
 
 
@@ -540,6 +540,9 @@ def parser() -> argparse.ArgumentParser:
     ad.add_argument("nodes", nargs="+", help="node ids")
     ad.add_argument("--with", dest="with_", action="append", metavar="CONFIG",
                     help="another service's TOML shown as an environment too (its node on the same server)")
+    ad.add_argument("--levels-from", metavar="NODE",
+                    help="keep NODE's hourly levels (the page's histories; counts only) for the page: when the admin "
+                         "moves to another node")
     common(ad)
 
     bk = sub.add_parser("backup", help="hourly encrypted backups: install, now, status, fetch, pull")

@@ -199,3 +199,56 @@ def test_an_other_service_needs_a_node_on_the_same_server(tmp_path):
         assert "has no node on hub-1" in str(e)
     else:
         raise AssertionError("an environment without a node on the admin's server was taken")
+
+
+def test_levels_from_the_node_the_admin_ran_on_kept_for_the_page(tmp_path, capsys):
+    """--levels-from NODE: per environment with that node, its levels (counts only) read there and kept on the admin's
+    node before the page restarts; the export and the import as they run, on a real local.db."""
+    import sqlite3
+    import subprocess
+    e = envs(tmp_path)
+    plan = steps.admin_plan(e, "hub-1")
+    levels = [st for st in plan if st.title.startswith("levels of")]
+    assert [(st.title, st.node.id) for st in levels] == [
+        ("levels of yo from hub-1", "hub-1"), ("levels of yo kept", "hub-1"),
+        ("levels of yo-dev from hub-1", "hub-1"), ("levels of yo-dev kept", "hub-1")]
+    assert levels[0].capture == "levels-yo" and levels[1].stdin == ("value", "levels-yo")
+    assert "/var/lib/oy/murmur/local.db" in levels[0].script and "/var/lib/oy-dev/murmur/local.db" in levels[2].script
+    assert "/var/lib/yo-admin/levels-yo-dev.db" in levels[3].script
+    assert plan.index(levels[-1]) < next(i for i, st in enumerate(plan) if st.title == "swap in, start, check")
+    # The scripts themselves: a node's local.db (levels and counters) in, the levels alone out.
+    local = tmp_path / "local.db"
+    db = sqlite3.connect(local)
+    db.execute("CREATE TABLE stat (metric TEXT, key TEXT NOT NULL DEFAULT '', hour INTEGER, value INTEGER, "
+               "PRIMARY KEY (metric, key, hour))")
+    db.executemany("INSERT INTO stat VALUES (?, '', ?, ?)", [
+        ("build:ios/202612010000", 499000, 700), ("active-48h", 499000, 650), ("queue-age-1h", 499000, 3),
+        ("yo-out", 499000, 5478), ("http", 499001, 9)])
+    db.execute("INSERT INTO stat VALUES ('diag', '7', 499000, 1)")
+    db.commit()
+    db.close()
+    out = subprocess.run(["python3", "-I", "-c", steps.levels_export(str(local))], capture_output=True, text=True,
+                         check=True).stdout
+    kept = tmp_path / "levels-yo.db"
+    for _ in range(2):  # again: replaced, the same
+        said = subprocess.run(["python3", "-I", "-c", steps.LEVELS_LOAD, str(kept)], input=out, capture_output=True,
+                              text=True, check=True).stdout
+    assert said.strip() == "levels kept: 3 rows, 1 hours, hours 499000..499000"
+    rows = sorted(sqlite3.connect(kept).execute("SELECT metric, hour, value FROM stat"))
+    assert rows == [("active-48h", 499000, 650), ("build:ios/202612010000", 499000, 700), ("queue-age-1h", 499000, 3)]
+    assert not (tmp_path / "levels-yo.db.new").exists()
+
+
+def test_levels_from_a_node_of_no_environment_is_refused(tmp_path):
+    import pytest
+    with pytest.raises(SystemExit, match="no environment has that node"):
+        steps.admin_plan(envs(tmp_path), "hub-9")
+
+
+def test_the_cli_takes_levels_from(tmp_path, capsys):
+    (tmp_path / "yo.toml").write_text(LIVE)
+    (tmp_path / "yo-dev.toml").write_text(DEV)
+    assert cli.main(["--config", str(tmp_path / "yo.toml"), "admin", "hub-1", "--with", str(tmp_path / "yo-dev.toml"),
+                     "--levels-from", "hub-1", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "# [admin] levels of yo from hub-1" in out and "# stdin: levels-yo (from an earlier step, not shown)" in out

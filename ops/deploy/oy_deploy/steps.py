@@ -771,10 +771,69 @@ WantedBy=multi-user.target
 """
 
 
-def admin_plan(envs: list[Env]) -> list[Step]:
+# The levels each hub samples every hour into its local stat (db.rs sample_levels): the page's histories (active
+# users, builds, the queue, the problems). Counts only. `--levels-from NODE` keeps the node's in the admin's state
+# (ops/admin/users.py levels_archive), for an admin that moves to another node.
+LEVELS_SQL = ("SELECT metric, key, hour, value FROM stat WHERE metric IN ('active-24h', 'active-48h', 'active-30d', "
+              "'queue-envelopes', 'queue-media-bytes', 'open-errors', 'open-crashes', 'attested') OR metric GLOB 'build:*' "
+              "OR metric GLOB 'phones-24h*' OR metric GLOB 'problem-installs-24h*' OR metric GLOB 'queue-age-*'")
+ADMIN_STATE = "/var/lib/yo-admin"
+# On the admin's node: the export (stdin, tab separated) as ADMIN_STATE/levels-ENV.db (argv[1]), replacing the one
+# before in one rename.
+LEVELS_LOAD = """import os, sqlite3, sys
+path = sys.argv[1]
+rows = [line.split("\\t") for line in sys.stdin.read().splitlines() if line]
+if os.path.exists(path + ".new"):
+    os.remove(path + ".new")
+db = sqlite3.connect(path + ".new")
+db.execute("CREATE TABLE stat (metric TEXT NOT NULL, key TEXT NOT NULL, hour INTEGER NOT NULL, value INTEGER NOT NULL, "
+           "PRIMARY KEY (metric, key, hour))")
+db.executemany("INSERT INTO stat VALUES (?, ?, ?, ?)", [(m, k, int(h), int(v)) for m, k, h, v in rows])
+db.commit()
+db.close()
+os.chmod(path + ".new", 0o644)
+os.replace(path + ".new", path)
+hours = sorted({int(r[2]) for r in rows})
+print("levels kept:", len(rows), "rows,", len(hours), "hours" + (f", hours {hours[0]}..{hours[-1]}" if hours else ""))
+"""
+
+
+def levels_export(local: str) -> str:
+    """Python, on a node: its levels (LEVELS_SQL) from `local` (its local.db, read only), tab separated."""
+    return f"""import sqlite3, sys
+from urllib.parse import quote
+try:
+    rows = sqlite3.connect("file:" + quote({local!r}) + "?mode=ro", uri=True, timeout=30).execute({LEVELS_SQL!r}).fetchall()
+except sqlite3.OperationalError:  # its hub stopped (no -shm to read it with): the file as it lies
+    rows = sqlite3.connect("file:" + quote({local!r}) + "?immutable=1", uri=True).execute({LEVELS_SQL!r}).fetchall()
+for row in rows:
+    sys.stdout.write("\\t".join(map(str, row)) + "\\n")
+"""
+
+
+def levels_plan(envs: list[Env], source: str) -> list[Step]:
+    """Each environment that has node `source`: its levels (local.db's stat, read only) into the admin's
+    ADMIN_STATE/levels-ENV.db, replacing the kept ones (a run again takes the newest)."""
+    out = []
+    for e in envs:
+        m = next((m for m in e.s.nodes if m.id == source), None)
+        if m is None:
+            continue
+        path = f"{ADMIN_STATE}/levels-{e.name}.db"
+        export = f"python3 -I -c {q(levels_export(f'{m.data}/murmur/local.db'))}\n"
+        load = f"install -d -m 0755 {ADMIN_STATE}\npython3 -I -c {q(LEVELS_LOAD)} {q(path)}\n"
+        # The export (counts only) kept in memory between the two steps.
+        out.append(Step("admin", f"levels of {e.name} from {source}", m, export, capture=f"levels-{e.name}"))
+        out.append(Step("admin", f"levels of {e.name} kept", e.n, load, stdin=("value", f"levels-{e.name}")))
+    if not out:
+        raise SystemExit(f"oy-deploy admin: --levels-from {source}: no environment has that node")
+    return out
+
+
+def admin_plan(envs: list[Env], levels_from: str | None = None) -> list[Step]:
     """The admin page on the first environment's node, showing every environment; then oy-node-stats on every member
     of each environment that has node stats ([admin] node_stats_port). Needs the operator's /etc/yo/admin.env on the
-    node (refused without)."""
+    node (refused without). With `levels_from`: that node's level history kept for the page first (levels_plan)."""
     first = envs[0]
     stats = []
     for e in envs:
@@ -782,7 +841,7 @@ def admin_plan(envs: list[Env]) -> list[Step]:
             members = e.members()
             stats += node_stats_plan(e.n, e, members)
             stats += [st for m in members if m is not e.n for st in node_stats_plan(m, e, members)]
-    return admin_files_plan(envs) + stats
+    return (levels_plan(envs, levels_from) if levels_from else []) + admin_files_plan(envs) + stats
 
 
 def admin_files_plan(envs: list[Env]) -> list[Step]:

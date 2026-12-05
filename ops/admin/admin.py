@@ -500,6 +500,19 @@ def unit(name: str) -> dict:
             "tasks": num("TasksCurrent")}
 
 
+# oy-deploy's "out of rotation" on this node (rotate NODE off, add --no-rotation): its connector stopped on purpose.
+ROTATION_OFF = os.environ.get("OY_ROTATION_OFF", "/etc/oy-deploy/rotation-off")
+
+
+def tunnel(name: str) -> dict:
+    """The tunnel connector on this node (`unit`); stopped while this node is out of rotation it is "off", not down
+    (the page also shows it "on" the members whose connector runs: node stats)."""
+    u = unit(name)
+    if u.get("state") != "active" and os.path.exists(ROTATION_OFF):
+        u["off"] = "off: not in rotation"
+    return u
+
+
 def reserved_request(hub, method="GET", data=None, name=None, kind=None):
     base, auth = hub_admin(hub)
     from urllib.parse import quote
@@ -823,7 +836,7 @@ def stats_now(hub: str) -> dict:
         "env": hub,
         "hub": section("hub", lambda: hub_unit(hub)),
         "hubs": {name: section("hub " + name, lambda name=name: hub_unit(name)) for name in envs.names() if name != hub},
-        "tunnel": section("tunnel", lambda: unit(envs.setting("tunnel_unit", "cloudflared.service"))),
+        "tunnel": section("tunnel", lambda: tunnel(envs.setting("tunnel_unit", "cloudflared.service"))),
         "services": [{"label": u.get("label") or u.get("unit"), **(section("service", lambda u=u: unit(u["unit"])) or {})}
                      for u in services if u.get("unit")],
         "failed_units": section("failed_units", failed_unit_count),

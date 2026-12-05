@@ -199,7 +199,7 @@ direct routes: with `YO_DIRECT_GONE=1` a hub runs without `hub.key`.
 
 ### admin
 
-`oy-deploy --config SERVICE.toml admin NODE [--with OTHER.toml ...] [--dry-run]`: the admin page
+`oy-deploy --config SERVICE.toml admin NODE [--with OTHER.toml ...] [--levels-from NODE] [--dry-run]`: the admin page
 ([`ops/admin`](ops/admin)) on that node, one instance for several **environments**: this config's service (the page's
 default) and each `--with` service that has a node on the same server (the same id or ssh). The page has a switcher
 in its top bar (remembered per browser; key 0 the next one): every card shows the selected environment. Each
@@ -231,6 +231,20 @@ mesh's). The levels (active users, the queue, builds) stay each hub's own. The p
 node's synced database, summed over the nodes, and says under the header which members have no current counts there
 (a node of an older release writes none). The first release-7 start of a node adds its problem groups from before
 once (`mesh_diag_backfill`); its counters of the last 30 days by the hour and the days before by the day.
+
+The devices likewise: each hub keeps its per-request activity local (`local.device_activity`: last seen to the hour,
+the build the app named, OHTTP), and once a minute writes a device's row in the synced `device_seen` (its last build
+and version, the UTC day it was last seen, the last day it came inside OHTTP; days, never times) only when its day is
+newer than the row's, or its build newer the same day: at most one synced write per device per day, plus its updates,
+however many nodes see it. A node's first flushes add the devices it holds. The hourly levels (active users, phones,
+devices per build) and the page's device figures (builds, Multi-device, OHTTP) count from it on every node: the
+mesh's devices, not only those this node served. A mesh of a release from before has no `device_seen`: each node's
+own, as before.
+
+The levels' history is the admin node's own (each hub samples them every hour into its `local.stat`). When the admin
+moves to another node, `--levels-from OLD` keeps the old node's levels (counts only, read there and copied to
+`/var/lib/yo-admin/levels-NAME.db` before the page restarts; run again, it replaces them): per hour the page takes the
+fuller of the two (more devices in its builds). Run it while the old node's data dir is still there.
 
 The run takes over what the admin installed before environments: it stops and removes `oy-admin-status.service` and
 the one `oy-node-stats.service`/`.socket` per node (its probe history moved to the environment's), and deletes

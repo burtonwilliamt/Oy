@@ -90,6 +90,38 @@ class MurmurTest(unittest.TestCase):
         users.hub("live", self.dir.name)
         self.assertEqual(sorted(os.listdir(self.dir.name)), before)
 
+    def test_the_devices_as_the_mesh_saw_them(self):
+        """Every node's devices (device_seen): the mesh's day and build where newer than this node's own activity,
+        its OHTTP day; a device this node never saw by the mesh's row, not its registration."""
+        day = 86_400_000
+        app = sqlite3.connect(os.path.join(self.dir.name, "app.db"))
+        app.execute("INSERT INTO account(id, account_key, created_at, bot) VALUES(?, x'0c', 3000, 0)", (b"\x02" * 16,))
+        app.execute("INSERT INTO account_device(id, user_id, home_node, device_key, auth_key, push_platform, push_token,"
+                    " created_at, last_seen_at, app) VALUES(?, ?, 'hub-1', x'0d', x'00', 1, x'01', 3000, 3000,"
+                    " 'android/202611010000')", (b"\x0c" * 16, b"\x02" * 16))
+        app.executemany("INSERT INTO device_seen VALUES(?, ?, ?, ?, ?)", [
+            (b"\x0a" * 16, "ios/202612050000", "1.0.2", 20, 20),  # seen later at another node
+            (b"\x0c" * 16, "android/202612050000", "1.0.2", 21, None)])  # never at this one
+        app.commit()
+        app.close()
+        db = users.murmur_db(self.dir.name)
+        rows = dict(((i, (seen, a, o)) for i, seen, a, o in db.execute(
+            "SELECT id, last_seen_at, app, ohttp_at FROM account_device")))
+        self.assertEqual(rows[b"\x0a" * 16], (20 * day, "ios/202612050000", 20 * day))
+        self.assertEqual(rows[b"\x0c" * 16], (21 * day, "android/202612050000", None))
+        self.assertEqual(rows[b"\x0b" * 16], (3600000, "cli/1", None), "no mesh row: as before")
+        self.assertEqual(users.ohttp_share(db, 22 * day), {"ios": {"seen": 1, "ohttp": 1},
+                                                           "android": {"seen": 1, "ohttp": 0}})
+        db.close()
+
+    def test_without_device_seen_this_nodes_own_activity(self):
+        app = sqlite3.connect(os.path.join(self.dir.name, "app.db"))
+        app.execute("DROP TABLE device_seen")
+        app.commit()
+        app.close()
+        anna = next(u for u in users.hub("live", self.dir.name)["users"] if u["name"] == "Anna")
+        self.assertEqual((anna["last_seen"], anna["app"]), (7200000, "ios/202612020000"))
+
     def test_not_a_data_dir(self):
         os.remove(os.path.join(self.dir.name, "local.db"))
         with self.assertRaises(OSError):

@@ -270,6 +270,20 @@ class ReservedTests(unittest.TestCase):
             finally:
                 server.shutdown(); server.server_close(); thread.join()
 
+    def test_the_tunnel_stopped_out_of_rotation_is_off_not_down(self):
+        import tempfile
+        admin = self.admin
+        with tempfile.TemporaryDirectory() as d:
+            marker = os.path.join(d, "rotation-off")
+            with patch.object(admin, "ROTATION_OFF", marker), \
+                    patch.object(admin, "unit", side_effect=lambda name: {"state": "inactive"}):
+                self.assertEqual(admin.tunnel("cloudflared-oy.service"), {"state": "inactive"})  # no marker: down
+                open(marker, "w").close()
+                self.assertEqual(admin.tunnel("cloudflared-oy.service"), {"state": "inactive", "off": "off: not in rotation"})
+            with patch.object(admin, "ROTATION_OFF", marker), \
+                    patch.object(admin, "unit", side_effect=lambda name: {"state": "active"}):
+                self.assertEqual(admin.tunnel("cloudflared-oy.service"), {"state": "active"})
+
     def test_writes_require_login_origin_and_valid_hub(self):
         import http.client
         import json

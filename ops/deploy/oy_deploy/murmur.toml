@@ -89,6 +89,9 @@ type = "synced"
 type = "synced"
 [tables.mesh_diag_backfill]
 type = "synced"
+# Each device's last build, last-seen day and OHTTP day, for every node (db/mesh_stat.rs).
+[tables.device_seen]
+type = "synced"
 
 # Stray — two holders in distinct zones.
 [tables.support_report]

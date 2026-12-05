@@ -48,6 +48,20 @@ class CountsTests(unittest.TestCase):
         self.assertEqual(u["gone.service"]["state"], "not-found")
         self.assertEqual(ns.units(""), {})
 
+    def test_a_connector_stopped_out_of_rotation_is_off_not_down(self):
+        """The units after the hub's are its tunnel connector: stopped while oy-deploy's rotation-off marker is there,
+        "off" (grey on the page); without the marker, or the hub itself stopped, as it is (down)."""
+        stopped = "LoadState=loaded\nActiveState=inactive\nSubState=dead\nActiveEnterTimestamp=\nNRestarts=0\n"
+        run = lambda args, **kw: type("R", (), {"stdout": stopped})  # noqa: E731
+        with tempfile.TemporaryDirectory() as d, patch.object(ns.subprocess, "run", run):
+            marker = os.path.join(d, "rotation-off")
+            with patch.object(ns, "ROTATION_OFF", marker):
+                self.assertNotIn("off", ns.units("oy.service cloudflared-oy.service")["cloudflared-oy.service"])
+                Path(marker).write_text("2026-12-05T11:27:51Z\n")
+                u = ns.units("oy.service cloudflared-oy.service")
+        self.assertEqual(u["cloudflared-oy.service"]["off"], "off: not in rotation")
+        self.assertNotIn("off", u["oy.service"])
+
     def test_peers_from_the_environment(self):
         self.assertEqual(ns.peers("hub-1=100.76.56.87:7400 bad hub-4=100.70.185.21:7400"),
                          {"hub-1": ("100.76.56.87", 7400), "hub-4": ("100.70.185.21", 7400)})

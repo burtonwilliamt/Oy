@@ -2055,12 +2055,15 @@ impl Db {
             OTHERS[4],
         ];
         let is_murm = self.murm.is_some();
-        let others: &[_] = if problems_only {
-            &[]
+        // The devices as the whole mesh saw them where it has them (`device_seen`), else as this hub did.
+        let devices = if is_murm && self.has_device_seen()? { mesh_stat::MESH_DEVICES } else { "account_device" };
+        let on_devices = |sql: &str| sql.replace("FROM account_device", &format!("FROM {devices}"));
+        let others: Vec<(&str, String)> = if problems_only {
+            vec![]
         } else if is_murm {
-            &OTHERS_MURM
+            OTHERS_MURM.iter().map(|(k, q)| (*k, on_devices(q))).collect()
         } else {
-            &OTHERS
+            OTHERS.iter().map(|(k, q)| (*k, q.to_string())).collect()
         };
         let hour = (now / 3_600_000) as i64;
         self.local_write(|tx| {
@@ -2069,7 +2072,7 @@ impl Db {
             } else {
                 "INSERT OR IGNORE INTO stat (metric, hour, value) VALUES (?1, ?2, ?3)"
             })?;
-            for (kind, sql) in problems.iter().map(|(k, q)| (*k, q.as_str())).chain(others.iter().copied()) {
+            for (kind, sql) in problems.iter().map(|(k, q)| (*k, q.as_str())).chain(others.iter().map(|(k, q)| (*k, q.as_str()))) {
                 let mut query = tx.prepare_cached(sql)?;
                 let value: i64 = if query.parameter_count() == 1 {
                     query.query_row([now as i64], |r| r.get(0))
@@ -2084,14 +2087,14 @@ impl Db {
                 // `NETWORK_ERRORS`): the error-free share of who is still here, in all and per platform.
                 let net = network_errors_sql();
                 for (suffix, like) in [("", "%"), (":ios", "ios/%"), (":android", "android/%")] {
-                    let phones = "SELECT count(*) FROM account_device WHERE last_seen_at > ?1 - 86400000 AND app LIKE ?2 \
-                         AND (app LIKE 'ios/%' OR app LIKE 'android/%')";
+                    let phones = on_devices("SELECT count(*) FROM account_device WHERE last_seen_at > ?1 - 86400000 AND app LIKE ?2 \
+                         AND (app LIKE 'ios/%' OR app LIKE 'android/%')");
                     let hit = format!(
                         "SELECT count(DISTINCT i.install) FROM {installs} i JOIN {groups} d ON {same} \
                          WHERE coalesce(i.at, i.day * 86400000) > ?1 - 86400000 AND d.os NOT LIKE 'mac%' \
                          AND d.app LIKE ?2 AND (d.app LIKE 'ios/%' OR d.app LIKE 'android/%') AND {net}"
                     );
-                    for (kind, sql) in [("phones-24h", phones.to_owned()), ("problem-installs-24h", hit)] {
+                    for (kind, sql) in [("phones-24h", phones.clone()), ("problem-installs-24h", hit)] {
                         let value: i64 = tx.prepare_cached(&sql)?.query_row(params![now as i64, like], |r| r.get(0))?;
                         put.execute(params![format!("{kind}{suffix}"), hour, value])?;
                     }
@@ -2100,10 +2103,10 @@ impl Db {
                 // hours, of the apps' (bots and the CLI left out): the operator's releases over time. Counts only.
                 // 48 hours, not 24: last seen is written once a day, so a phone used every day stays in the window
                 // and the hourly shares move smoothly instead of stepping each time a day-old touch ages out.
-                let mut builds = tx.prepare_cached(
+                let mut builds = tx.prepare_cached(&on_devices(
                     "SELECT 'build:' || coalesce(app, 'unknown'), count(*) FROM account_device WHERE last_seen_at > ?1 - 172800000 \
                      AND (app IS NULL OR app LIKE 'ios/%' OR app LIKE 'android/%') GROUP BY 1",
-                )?;
+                ))?;
                 let rows = builds
                     .query_map([now as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;

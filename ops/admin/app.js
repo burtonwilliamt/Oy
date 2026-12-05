@@ -195,7 +195,7 @@ if (document.body.classList.contains("login")) {
     if (!n) return;
     const down = SVCS.filter(([id]) => $(id)?.classList.contains("bad")).map(([, name]) => name)
       .concat(MESH_SVCS.filter(([id]) => svcInfo[id]?.ok === false).map(([, name]) => name));
-    const known = SVCS.every(([id]) => $(id)?.classList.contains("ok"));
+    const known = SVCS.every(([id]) => $(id)?.classList.contains("ok") || svcInfo[id.slice(2)]?.off);
     const failed = srvNow?.failed_units;
     const reboot = srvNow?.reboot?.needed ?? (!updData?.stale && updData?.reboot);
     const level = down.length || failed > 0 ? "bad" : reboot || updData?.level || MESH_WARN.length ? "warn" : null;
@@ -354,13 +354,16 @@ if (document.body.classList.contains("login")) {
   // The tab's title counts only what does not run (a service down), never reports or crash groups.
   const svcDown = {};
   const drawTitle = () => { const n = Object.values(svcDown).filter(Boolean).length, t = `${envOf(which).label} · Oy admin`; document.title = n ? `(${n} down) ${t}` : t; };
+  // A unit stopped on purpose (`off`: its node out of rotation, or the tunnel served by connectors on other members)
+  // is grey, never down.
   const service = (id, u) => {
     u = u || {};
-    const ok = u.state ? u.state === "active" : null;
+    const off = u.off || null;
+    const ok = off ? null : u.state ? u.state === "active" : null;
     svcDown[id] = ok === false; drawTitle();
     if ($(`t-${id}`)) state(`t-${id}`, ok == null ? null : ok ? "ok" : "bad");
-    svcInfo[id] = { ok, rows: [
-      ["State", ok ? "running" : u.state || "unknown", ok == null ? "" : ok ? "ok" : "bad"],
+    svcInfo[id] = { ok, off, rows: [
+      ["State", off || (ok ? "running" : u.state || "unknown"), off || ok == null ? "" : ok ? "ok" : "bad"],
       ["Up", ok && u.since ? span(Date.now() / 1000 - u.since) : "–"],
       ["Memory", u.memory != null ? bytes(u.memory) : "–"],
       ["Restarts", num(u.restarts || 0), u.restarts ? "warn" : ""],
@@ -370,9 +373,15 @@ if (document.body.classList.contains("login")) {
   };
   // Each node's oy and tunnel connector as services (oy-node-stats: their states once a minute); a node that does not
   // answer, or whose numbers are older than 3 minutes, is down as a whole.
+  let tunnelNow = null;
   const meshServices = (list) => {
     MESH_SVCS = [];
     const now = Date.now();
+    // This node's tunnel connector stopped while the members' connectors (the same tunnel) run: "on" them, not down.
+    const fresh = (list || []).filter((n) => !n.unreachable && now - (n.at_ms || 0) <= 180000);
+    const runs = fresh.filter((n) => Object.entries(n.units || {}).some(([unit, u]) => /cloudflared/.test(unit) && u.state === "active"));
+    if (tunnelNow && tunnelNow.state !== "active" && !tunnelNow.off && runs.length)
+      service("tunnel", { ...tunnelNow, off: `on ${runs.map(nodeLabel).join(", ")}` });
     MESH_WARN = nodeWarnings(list, now);
     for (const n of list || []) {
       const label = nodeLabel(n);
@@ -487,7 +496,7 @@ if (document.body.classList.contains("login")) {
       service("hub", s.hub);
       set("foot-hub", version ? ` · hub ${version.split(" ")[0]}` : "");
     });
-    part(() => service("tunnel", s.tunnel));
+    part(() => { tunnelNow = s.tunnel; service("tunnel", s.tunnel); });
     part(() => {
       drawBots(s.services, s.hubs);
       const people = last?.[which]?.bot_contacts;
@@ -2483,9 +2492,12 @@ if (document.body.classList.contains("login")) {
   // The App card's bands, newest first, the same in the chart and its hover: one per release (its version; in All iOS
   // and Android together); a build of main counts with the last release of its platform before it ("RC38 +": what
   // it builds on), only one before any release as "Dev builds"; builds without a date "Unknown"; then "Below minimum"
-  // (YO_MIN_APP: refused, must update), always last. Each band its own shade: the builds the hub takes go green
-  // (newest) to yellow (oldest), below the minimum red.
-  const releaseGroups = (apps, versionOf, below) => {
+  // (YO_MIN_APP: refused, must update), always last. With `state` (a build's: "current", "fresh", "update"; users.py
+  // app_builds) the colours say where a band stands: on the current release (or a fresher one) green, one release
+  // behind yellow, two amber, more orange; else each band its own shade, the newest green through the oldest yellow.
+  // Below the minimum red, unknown grey.
+  const RELEASE_STAND = { current: "hsl(135 60% 40%)", fresh: "hsl(160 50% 55%)", behind: ["hsl(60 70% 45%)", "hsl(40 80% 50%)", "hsl(22 75% 50%)"] };
+  const releaseGroups = (apps, versionOf, below, state) => {
     const stamp = (app) => (app || "").split("/").pop(), dated = (app) => /^\d{12}$/.test(stamp(app));
     const groups = [], byVersion = new Map(), add = (name, kind) => { const g = { name, kind, apps: [] }; groups.push(g); return g; };
     let dev = null, unknown = null;
@@ -2509,8 +2521,15 @@ if (document.body.classList.contains("login")) {
     for (const app of apps.filter(a => !dated(a)).sort()) (unknown ||= add("Unknown", "unknown")).apps.push(app);
     groups.push(low);
     const taken = groups.filter(g => g.kind !== "below" && g.kind !== "unknown");
-    for (const g of groups) g.color = g.kind === "below" ? releaseColor(0, 1, true) : g.kind === "unknown" ? "var(--muted)"
-      : releaseColor(taken.indexOf(g), taken.length);
+    const on = (g) => g.apps.some(a => state(a) === "current" || state(a) === "fresh");
+    const top = state ? taken.reduce((k, g, j) => (on(g) ? j : k), -1) : -1;
+    for (const g of groups) {
+      const j = taken.indexOf(g);
+      g.color = g.kind === "below" ? releaseColor(0, 1, true) : g.kind === "unknown" ? "var(--muted)"
+        : top < 0 ? releaseColor(j, taken.length)
+        : j <= top ? (g.apps.every(a => state(a) === "fresh") ? RELEASE_STAND.fresh : RELEASE_STAND.current)
+        : RELEASE_STAND.behind[Math.min(j - top, 3) - 1];
+    }
     return groups;
   };
   // A hover's rows ({kind, …}, newest first): past `most` the oldest the hub still takes fold into one "Older" (their
@@ -2560,15 +2579,16 @@ if (document.body.classList.contains("login")) {
     for (const [, , row] of slots) {
       for (const [app, count] of Object.entries(row || {})) if (count > 0 && mine(app)) apps.add(app);
     }
-    const releases = releaseBands(h);
-    const bands = releaseGroups([...apps], versionOf, belowMin);
+    const current = (app) => !belowMin(app) && ["current", "fresh"].includes(appInfo(app)?.state);
+    const bands = releaseGroups([...apps], versionOf, belowMin, (app) => (belowMin(app) ? "update" : appInfo(app)?.state || null));
     const rows = slots.map(([, , row]) => {
       const counts = bands.map(b => b.apps.reduce((sum, app) => sum + (row?.[app] || 0), 0));
       return counts.some(v => v > 0) ? counts : null;
     });
-    // Per slot the devices on a build the hub still takes and under 24 hours old: the card's "current".
+    // Per slot the devices on the current release of their platform or newer (users.py app_builds: the newest build
+    // two users report, or fresher): the card's "current".
     const fresh = slots.map(([, , row]) => Object.entries(row || {}).reduce((sum, [app, count]) =>
-      sum + (mine(app) && !belowMin(app) && releases.get(app)?.ageH < 24 ? count : 0), 0));
+      sum + (mine(app) && current(app) ? count : 0), 0));
     return { slots, bands, rows, fresh };
   };
   // A monotone cubic through points sorted by x (Fritsch–Carlson): smooth, never overshooting between two points.
@@ -2646,7 +2666,15 @@ if (document.body.classList.contains("login")) {
         .map(([p, v]) => `${p} ${pct(v)}`).join(" · ") || null;
       return { head: d.slots[i][1], rows: rows.map((x) => ({ color: x.color, label: x.name, sub: split(x), value: pct(x.n), cls: x.lit ? "on" : "" })) };
     }, (i) => { if (!(i >= 0)) light(-1); });
-    const card = dcard(titleText, share, s, axis);
+    // The legend: the newest slot's bands, newest first, with their shares (the oldest folded past five).
+    const legend = el("div", "hc-legend rlegend");
+    const latest = d.rows[have[have.length - 1]];
+    for (const r of foldRows(d.bands.flatMap((b, j) => (latest[j] > 0 ? [{ kind: b.kind, name: b.name, color: b.color, n: latest[j] }] : [])), 5)) {
+      const item = el("span", null, `${r.name} ${Math.round(100 * r.n / pickAll) || "<1"} %`);
+      item.style.setProperty("--c", r.color);
+      legend.append(item);
+    }
+    const card = dcard(titleText, share, s, axis, legend);
     return card;
   };
   // A small pill of choices in a card's header (the chosen one lit); `change(value)` when another is chosen.

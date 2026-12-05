@@ -121,6 +121,57 @@ class MeshTests(unittest.TestCase):
         self.assertEqual([c["id"] for c in h["counted"]], ["this node"])
 
 
+class LevelHistoryTests(unittest.TestCase):
+    """The levels' history kept from the node the admin ran on before (oy-deploy admin --levels-from): per hour the
+    fuller of the two (more devices in its builds), counters never from it."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.data = os.path.join(self.dir, "murmur")
+        env = patch.dict(os.environ, {"ADMIN_LEVELS_DIR": self.dir, "ADMIN_CONFIG": write_config(self.dir, live={
+            "data": self.data, "nodes": [{"id": "hub-1", "zone": "fsn1"}]})})
+        env.start()
+        self.addCleanup(env.stop)
+        self.users = load("users")
+        data_dir(self.data)
+        local = sqlite3.connect(os.path.join(self.data, "local.db"))
+        # This node since an hour ago: part of the mesh's devices (before device_seen) in that hour, all now.
+        local.executemany("INSERT INTO stat VALUES (?, '', ?, ?)", [
+            ("build:ios/202612050000", HOUR - 1, 40), ("active-48h", HOUR - 1, 41),
+            ("build:ios/202612050000", HOUR, 900)])
+        local.commit()
+        local.close()
+        kept = sqlite3.connect(os.path.join(self.dir, "levels-live.db"))
+        kept.execute("CREATE TABLE stat (metric TEXT, key TEXT, hour INTEGER, value INTEGER, PRIMARY KEY (metric, key, hour))")
+        kept.executemany("INSERT INTO stat VALUES (?, '', ?, ?)", [
+            ("build:ios/202612010000", HOUR - 48, 700), ("active-48h", HOUR - 48, 650),
+            ("build:ios/202612050000", HOUR - 1, 800), ("active-48h", HOUR - 1, 820),
+            ("build:ios/202612050000", HOUR, 300)])
+        kept.commit()
+        kept.close()
+
+    def test_each_hour_from_the_fuller_source(self):
+        db = self.users.murmur_db(self.data)
+        self.users.mesh_views(db, "live", NOW)
+        got = {(m, h): v for m, h, v in db.execute(
+            "SELECT metric, hour, value FROM stat WHERE metric GLOB 'build:*' OR metric = 'active-48h'")}
+        self.assertEqual(got[("build:ios/202612010000", HOUR - 48)], 700)  # only kept: from before this node
+        self.assertEqual((got[("build:ios/202612050000", HOUR - 1)], got[("active-48h", HOUR - 1)]), (800, 820))
+        self.assertEqual(got[("build:ios/202612050000", HOUR)], 900)  # this node's, fuller now
+        self.assertEqual(got[("active-48h", HOUR)], 300)  # this node's own level (data_dir), the whole hour its
+        # Counters stay the mesh's: 4 Dec as before.
+        self.assertEqual(db.execute("SELECT sum(value) FROM stat WHERE metric = 'yo-out' AND hour / 24 = ?",
+                                    (YESTERDAY // 24,)).fetchone()[0], 5478 + 23709 + 2476)
+        db.close()
+
+    def test_the_page_sees_the_history_from_before(self):
+        with patch.object(self.users.time, "time", return_value=NOW / 1000):
+            h = self.users.hub("live", self.data)
+        self.assertEqual(h["build_levels"][str(HOUR - 48)], {"ios/202612010000": 700})
+
+
 class DoneTests(unittest.TestCase):
     def test_a_group_marked_done_by_its_signature_or_a_hubs_own_by_its_id(self):
         with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {

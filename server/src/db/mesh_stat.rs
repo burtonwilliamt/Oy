@@ -8,6 +8,12 @@
 //! differ from what the mesh holds for this node are written. Readers sum over the nodes. A node of an older release
 //! writes none of it (its counts are missing until it runs this one); the local tables stay as they were, so a
 //! rollback reads them as before.
+//!
+//! The devices the same way (`device_seen`): each node keeps its per-request activity local (`local.device_activity`,
+//! written by `touch`) and adds a device's day, build and OHTTP day to the mesh's row only when its day is newer than
+//! the row's, or its build newer on the same day: at most one write per device per day, plus its updates, whichever
+//! nodes see it. The first flushes of a node add what it holds (a few hundred devices a minute), so every node has
+//! every device's (`MESH_DEVICES`).
 use super::*;
 use crate::murmur::Statement;
 
@@ -19,6 +25,43 @@ const MESH_MINUTES: u64 = 120;
 const PER_BATCH: usize = 400;
 /// Reports from the queue per flush (a backlog takes a few minutes, never one huge entry).
 const REPORTS_PER_FLUSH: i64 = 200;
+/// Devices per flush (a node's first ones, from before, take a few minutes).
+const DEVICES_PER_FLUSH: i64 = 500;
+
+/// SQL: this node's devices whose mesh row is behind (`device_seen`): never there, an older day, or the same day with
+/// an older build. The same day's OHTTP alone is not a reason (it goes with the next day's write).
+pub(crate) const DEVICE_CHANGES: &str =
+    "SELECT a.id, a.app, a.version, a.last_seen_at / 86400000, a.ohttp_at / 86400000
+     FROM local.device_activity a LEFT JOIN synchronized.device_seen m ON m.id = a.id
+     WHERE a.last_seen_at IS NOT NULL
+       AND (m.id IS NULL OR a.last_seen_at / 86400000 > m.seen_day
+            OR (a.last_seen_at / 86400000 = m.seen_day AND coalesce(a.app, '') > coalesce(m.app, '')))
+       AND EXISTS (SELECT 1 FROM synchronized.account_device d WHERE d.id = a.id)
+     ORDER BY a.id LIMIT ?1";
+
+/// SQL: a device's row in the mesh, from one node's (`DEVICE_CHANGES`): the newer day wins with its build, the same
+/// day the newer build (builds are dated, so two nodes never take turns); the latest OHTTP day stays. A row already
+/// ahead (another node's, written meanwhile) is left as it is.
+pub(crate) const DEVICE_UPSERT: &str = "INSERT INTO device_seen(id,app,version,seen_day,ohttp_day) VALUES(?1,?2,?3,?4,?5)
+     ON CONFLICT(id) DO UPDATE SET
+       app = CASE WHEN excluded.app IS NOT NULL AND (excluded.seen_day > seen_day OR excluded.app > coalesce(app, ''))
+             THEN excluded.app ELSE app END,
+       version = CASE WHEN excluded.app IS NOT NULL AND (excluded.seen_day > seen_day OR excluded.app > coalesce(app, ''))
+                 THEN excluded.version ELSE version END,
+       seen_day = max(seen_day, excluded.seen_day),
+       ohttp_day = CASE WHEN ohttp_day IS NULL OR excluded.ohttp_day > ohttp_day THEN excluded.ohttp_day ELSE ohttp_day END
+     WHERE excluded.seen_day > seen_day OR coalesce(excluded.app, '') > coalesce(app, '')";
+
+/// SQL: the devices as the mesh knows them, in place of `account_device` where it counts them for the operator
+/// (`sample_levels`; the admin page reads the same): last seen, build and OHTTP from whichever is newer, this node's
+/// own activity or the mesh's row (its day's start), else the synced row's.
+pub(crate) const MESH_DEVICES: &str = "(SELECT d.id, d.user_id,
+       max(coalesce(a.last_seen_at, 0), coalesce(m.seen_day * 86400000, 0), coalesce(d.last_seen_at, 0)) AS last_seen_at,
+       CASE WHEN m.app IS NOT NULL AND (a.app IS NULL OR a.last_seen_at IS NULL OR m.seen_day > a.last_seen_at / 86400000
+            OR (m.seen_day = a.last_seen_at / 86400000 AND m.app >= a.app)) THEN m.app ELSE coalesce(a.app, d.app) END AS app,
+       nullif(max(coalesce(a.ohttp_at, 0), coalesce(m.ohttp_day * 86400000, 0), coalesce(d.ohttp_at, 0)), 0) AS ohttp_at
+     FROM synchronized.account_device d LEFT JOIN local.device_activity a ON a.id = d.id
+     LEFT JOIN synchronized.device_seen m ON m.id = d.id)";
 
 /// SQL: whether a local `stat` row (alias `l`) is a counter (the hub's events, the bots' media, the round trips,
 /// deliveries, the reports per kind): what the nodes add up. Not the levels (an hour's sample of synced or held
@@ -31,6 +74,15 @@ fn counters(alias: &str) -> String {
          OR {a}.metric GLOB 'diagnostics:*')",
         kinds.join(","),
         a = alias
+    )
+}
+
+/// Whether the mesh has `device_seen` (`conn`: the hub's, its lock held).
+pub(crate) fn has_device_seen(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT count(*) = 1 FROM synchronized.sqlite_schema WHERE type = 'table' AND name = 'device_seen'",
+        [],
+        |r| r.get(0),
     )
 }
 
@@ -74,8 +126,39 @@ impl Db {
         }
         if full && m.handle.leader() == Some(m.handle.id()) {
             self.prune_mesh_diag(now).await?;
+            self.prune_device_seen().await?;
         }
         Ok(written)
+    }
+
+    /// Whether the mesh has `device_seen` (a release from before has not).
+    pub(crate) fn has_device_seen(&self) -> rusqlite::Result<bool> {
+        has_device_seen(&self.conn())
+    }
+
+    /// The leader: the rows of devices that are gone (their synced row deleted) out of `device_seen`.
+    async fn prune_device_seen(&self) -> rusqlite::Result<()> {
+        let Some(m) = &self.murm else { return Ok(()) };
+        if !self.has_device_seen()? {
+            return Ok(());
+        }
+        let gone: Vec<Vec<u8>> = self
+            .conn()
+            .prepare(
+                "SELECT s.id FROM synchronized.device_seen s WHERE NOT EXISTS
+                 (SELECT 1 FROM synchronized.account_device d WHERE d.id = s.id) LIMIT ?1",
+            )?
+            .query_map([DEVICES_PER_FLUSH], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if gone.is_empty() {
+            return Ok(());
+        }
+        let batch = gone
+            .iter()
+            .map(|id| statement("DELETE FROM device_seen WHERE id = ?1", params![id]))
+            .collect::<Result<_, _>>()?;
+        m.batch(batch).await?;
+        Ok(())
     }
 
     pub(crate) fn has_mesh_tables(&self) -> rusqlite::Result<bool> {
@@ -178,6 +261,17 @@ impl Db {
                 "DELETE FROM stat_mesh_minute WHERE node = ?1 AND minute <= ?2",
                 params![node, minute - MESH_MINUTES as i64],
             )?);
+        }
+        // The devices whose mesh row is behind this node's activity.
+        if has_device_seen(&conn)? {
+            type Row = (Vec<u8>, Option<String>, Option<String>, i64, Option<i64>);
+            let rows: Vec<Row> = conn
+                .prepare(DEVICE_CHANGES)?
+                .query_map([DEVICES_PER_FLUSH], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            for (id, app, version, day, ohttp) in rows {
+                out.statements.push(statement(DEVICE_UPSERT, params![id, app, version, day, ohttp])?);
+            }
         }
         // The reports taken since, into the mesh's groups (none while the groups from before are not all in).
         if !self.backfill_left(&conn, node)? {
@@ -553,5 +647,129 @@ mod tests {
         assert_eq!(store.wait(db.flush_mesh(now, true)).unwrap(), 0, "nothing written again");
         assert_eq!(sum(hours, dec4, dec4 + 24), 150, "nothing twice");
         assert_eq!(sum(days, old / 24, old / 24 + 1), 9, "nothing twice");
+    }
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::{DEVICE_CHANGES, DEVICE_UPSERT, MESH_DEVICES};
+    use rusqlite::{params, Connection};
+
+    const DAY: i64 = 86_400_000;
+    const HOUR: i64 = 3_600_000;
+
+    /// A node: its own local tables, the mesh's synced ones shared with the other nodes (one in-memory database).
+    fn node(mesh: &str) -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(&format!(
+            "ATTACH 'file:{mesh}?mode=memory&cache=shared' AS synchronized; ATTACH ':memory:' AS local;
+             CREATE TABLE local.device_activity(id BLOB PRIMARY KEY,last_seen_at INTEGER,app TEXT,version TEXT,ohttp_at INTEGER) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS synchronized.account_device(id BLOB PRIMARY KEY, user_id BLOB, last_seen_at INTEGER,
+                 app TEXT, version TEXT, ohttp_at INTEGER);
+             CREATE TABLE IF NOT EXISTS synchronized.device_seen(id BLOB PRIMARY KEY, app TEXT, version TEXT,
+                 seen_day INTEGER NOT NULL, ohttp_day INTEGER) WITHOUT ROWID;"
+        ))
+        .unwrap();
+        c
+    }
+
+    /// `touch` as the hub does it (the hour; the build when named; OHTTP when inside).
+    fn touch(c: &Connection, id: u8, at: i64, app: &str, ohttp: bool) {
+        c.execute(
+            "INSERT INTO local.device_activity(id,last_seen_at,app,version,ohttp_at) VALUES(?1,?2,?3,'1.0',?4)
+             ON CONFLICT(id) DO UPDATE SET last_seen_at=excluded.last_seen_at, app=excluded.app, version=excluded.version,
+             ohttp_at=coalesce(excluded.ohttp_at, ohttp_at)",
+            params![vec![id; 16], at - at % HOUR, app, ohttp.then_some(at - at % HOUR)],
+        )
+        .unwrap();
+    }
+
+    type Change = (Vec<u8>, Option<String>, Option<String>, i64, Option<i64>);
+
+    /// One flush of a node: the synced writes it makes.
+    fn flush(c: &Connection) -> usize {
+        let rows: Vec<Change> = c
+            .prepare(DEVICE_CHANGES)
+            .unwrap()
+            .query_map([500], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for (id, app, version, day, ohttp) in &rows {
+            c.execute(
+                &DEVICE_UPSERT.replace("INTO device_seen", "INTO synchronized.device_seen"),
+                params![id, app, version, day, ohttp],
+            )
+            .unwrap();
+        }
+        rows.len()
+    }
+
+    fn row(c: &Connection) -> (String, i64, Option<i64>) {
+        c.query_row("SELECT app, seen_day, ohttp_day FROM synchronized.device_seen", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap()
+    }
+
+    /// Two nodes seeing one device over two days, flushing every minute: one synced write per day, plus its update;
+    /// the nodes never take turns over the same day; a device without a synced row (gone) is never written.
+    #[test]
+    fn a_device_costs_one_synced_write_a_day_plus_its_updates() {
+        let (a, b) = (node("devices_a"), node("devices_a"));
+        a.execute("INSERT INTO synchronized.account_device(id, user_id) VALUES(?1, x'00')", [vec![1u8; 16]]).unwrap();
+        let day = 20_792 * DAY;
+        let mut writes = 0;
+        let flushes = |n: usize| -> usize { (0..n).map(|_| flush(&a) + flush(&b)).sum() };
+        touch(&a, 1, day + HOUR, "ios/202612010000", false);
+        writes += flushes(3);
+        assert_eq!(writes, 1, "seen: one write");
+        touch(&a, 1, day + 5 * HOUR, "ios/202612010000", true);
+        touch(&b, 1, day + 6 * HOUR, "ios/202612010000", false);
+        writes += flushes(3);
+        assert_eq!(writes, 1, "again the same day, through OHTTP, at another node: nothing");
+        touch(&a, 1, day + 7 * HOUR, "ios/202612050000", true);
+        writes += flushes(3);
+        assert_eq!(writes, 2, "its update: one write");
+        assert_eq!(row(&a), ("ios/202612050000".into(), 20_792, Some(20_792)), "the day's OHTTP rides along");
+        touch(&b, 1, day + 8 * HOUR, "ios/202612010000", false);
+        writes += flushes(5);
+        assert_eq!(writes, 2, "a node with the older build that day: no turns");
+        touch(&b, 1, day + DAY + HOUR, "ios/202612050000", false);
+        touch(&a, 1, day + DAY + 2 * HOUR, "ios/202612050000", false);
+        writes += flushes(3);
+        assert_eq!(writes, 3, "the next day: one write, whichever node");
+        assert_eq!(row(&b), ("ios/202612050000".into(), 20_793, Some(20_792)), "the last OHTTP day stays");
+        touch(&a, 9, day + DAY, "ios/202612050000", false);
+        assert_eq!(flushes(2), 0, "a device without its synced row: never");
+    }
+
+    /// What the operator counts: the mesh's day and build where this node did not see the device, this node's own
+    /// where it saw it later, the synced row's (its registration) where nobody did.
+    #[test]
+    fn the_mesh_devices_take_the_newest_of_local_mesh_and_registration() {
+        let (a, b) = (node("devices_b"), node("devices_b"));
+        for id in [1u8, 2, 3] {
+            a.execute(
+                "INSERT INTO synchronized.account_device(id, user_id, last_seen_at, app) VALUES(?1, x'00', 1000, 'ios/202611010000')",
+                [vec![id; 16]],
+            )
+            .unwrap();
+        }
+        let day = 20_792 * DAY;
+        touch(&a, 1, day + HOUR, "ios/202612050000", true);
+        touch(&a, 2, day - DAY, "ios/202611200000", false);
+        flush(&a);
+        touch(&b, 2, day + 3 * HOUR, "android/100", false);
+        let seen: Vec<(Vec<u8>, i64, String, Option<i64>)> = b
+            .prepare(&format!("SELECT id, last_seen_at, app, ohttp_at FROM {MESH_DEVICES} ORDER BY id"))
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(seen[0], (vec![1; 16], day, "ios/202612050000".into(), Some(day)), "the mesh's, at node B");
+        assert_eq!(seen[1], (vec![2; 16], day + 3 * HOUR, "android/100".into(), None), "B's own, later");
+        assert_eq!(seen[2], (vec![3; 16], 1000, "ios/202611010000".into(), None), "nobody's: its registration");
     }
 }
