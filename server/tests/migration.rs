@@ -83,7 +83,7 @@ async fn imports_schema_11_without_modifying_the_source() {
     drop(db);
     let before = fs::read(&old).unwrap();
     let dst = dir.path().join("new");
-    let mut cfg: toml::Table = toml::from_str(include_str!("../../murmur.toml")).unwrap();
+    let mut cfg: toml::Table = toml::from_str(include_str!("fixtures/node.toml")).unwrap();
     cfg["node"]["data_dir"] = "new".into();
     cfg["node"]["listen"] = format!("127.0.0.1:{}", ports::free_port()).into();
     fs::write(dir.path().join("murmur.toml"), toml::to_string(&cfg).unwrap()).unwrap();
@@ -115,7 +115,8 @@ async fn imports_schema_11_without_modifying_the_source() {
     // Help threads are synced: every node has them, ids kept (the operator's done marks name them).
     assert_eq!(text("SELECT group_concat(id || ':' || text || ':' || app, ',') FROM support"), "31:help:yo,32:here:yo");
     cfg["node"]["data_dir"] = dst.to_str().unwrap().into();
-    let config = murmur::Config::from_toml(&toml::to_string(&cfg).unwrap()).unwrap();
+    let config =
+        murmur::Config::from_parts(include_str!("../../murmur.toml"), &toml::to_string(&cfg).unwrap()).unwrap();
     let node = murmur::Node::start(config).await.unwrap();
     let mut file = node.open_stray_file_from("message_blob", &"07".repeat(16), None).await.unwrap();
     let mut bytes = Vec::new();

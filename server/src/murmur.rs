@@ -265,8 +265,16 @@ pub(crate) fn say_misplaced_tables(node: &Node) {
     }
 }
 
+/// Oy's tables (the repo's murmur.toml): which are stray and which local, every other synced, and the redundancy Oy
+/// recommends. Part of the release, the same on every node; a server's own murmur.toml holds its node and mesh, and
+/// may set the redundancy and a stray table's parity, never a type (Murmur's `Config::from_parts` refuses that).
+pub(crate) const TABLES: &str = include_str!("../../murmur.toml");
+
+/// A server's murmur.toml (its node and mesh: what oy-deploy writes; one of a release before lists every table, which
+/// reads as it is) with Oy's tables.
 pub(crate) fn load_config(path: &std::path::Path) -> std::io::Result<murmur::Config> {
-    let mut config = murmur::Config::from_toml(&std::fs::read_to_string(path)?)?;
+    let mut config = murmur::Config::from_parts(TABLES, &std::fs::read_to_string(path)?)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
     if let Some(parent) = path.parent() {
         config.node.data_dir = parent.join(config.node.data_dir);
     }
@@ -631,21 +639,30 @@ mod tests {
 mod table_tests {
     use super::*;
 
-    fn config(text: &str, dir: &std::path::Path) -> murmur::Config {
+    const NODE: &str = include_str!("../tests/fixtures/node.toml");
+    const RELEASE_8: &str = include_str!("../tests/fixtures/murmur-release-8.toml");
+
+    // `text` (a server's murmur.toml) for a node here, as `parse` reads it: with Oy's tables (`from_parts`, as the hub
+    // does), or alone (`from_toml`, as release-8's hub did).
+    fn node_text(text: &str, dir: &std::path::Path) -> String {
         let mut cfg: toml::Table = toml::from_str(text).unwrap();
         let node = cfg["node"].as_table_mut().unwrap();
         node.insert("id".into(), "hub-0".into());
         node.insert("listen".into(), "127.0.0.1:0".into());
         node.insert("data_dir".into(), dir.join("data").to_str().unwrap().into());
-        murmur::Config::from_toml(&toml::to_string(&cfg).unwrap()).unwrap()
+        toml::to_string(&cfg).unwrap()
+    }
+    fn config(text: &str, dir: &std::path::Path) -> murmur::Config {
+        murmur::Config::from_parts(TABLES, &node_text(text, dir)).unwrap()
     }
 
-    /// Every table the hub makes lives where murmur.toml says (Murmur's report has nothing to say): the synced
-    /// ones by default, the twelve local ones listed, the four stray ones with Oy's schemas and two copies in two zones.
+    /// Oy's tables and the code agree: every table the hub makes lives where murmur.toml says (Murmur's report has
+    /// nothing to say): the synced ones by default, the twelve local ones listed, the four stray ones with Oy's schemas
+    /// and two copies in two zones; and every table murmur.toml lists, the hub makes.
     #[test]
     fn every_table_the_hub_makes_is_where_murmur_toml_says() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::start(config(include_str!("../../murmur.toml"), dir.path()), None, true).unwrap();
+        let store = Store::start(config(NODE, dir.path()), None, true).unwrap();
         crate::db::initialize(&store).unwrap();
         let tables = store.handle.tables().unwrap();
         let problems: Vec<String> = tables.iter().filter(|t| t.problem.is_some()).map(|t| t.line()).collect();
@@ -661,16 +678,32 @@ mod table_tests {
         assert_eq!(count("local"), 12);
         assert!(count("synced") >= 28, "{tables:#?}");
         assert!(tables.iter().all(|t| t.kind != "synced" || t.by == "default"));
+        let listed: toml::Table = toml::from_str(TABLES).unwrap();
+        for name in listed["tables"].as_table().unwrap().keys().filter(|n| *n != "default") {
+            let made = tables.iter().find(|t| &t.name == name).and_then(|t| t.place);
+            assert!(made.is_some(), "murmur.toml lists {name}, the hub makes no such table");
+        }
     }
 
-    /// The lean murmur.toml, with the schemas Oy registers, is release-8's in effect: the same voters, every table
-    /// of release-8 the same kind, each stray table the same parity, and its schema exactly release-8's statements
-    /// (the stray databases they made stay as they are).
+    /// Oy's tables with a node of today (its node and mesh only), and the schemas Oy registers, are release-8's
+    /// murmur.toml as release-8 read it, in effect: the same voters, every table of release-8 the same kind, each stray
+    /// table the same parity, and its schema exactly release-8's statements (the stray databases they made stay).
     #[test]
     fn the_lean_config_with_oys_schemas_is_release_8s() {
         let dir = tempfile::tempdir().unwrap();
-        let old = config(include_str!("../tests/fixtures/murmur-release-8.toml"), dir.path());
-        let mut new = config(include_str!("../../murmur.toml"), dir.path());
+        let old = murmur::Config::from_toml(&node_text(RELEASE_8, dir.path())).unwrap();
+        let mut new = config(NODE, dir.path());
+        register_stray(&mut new).unwrap();
+        same_in_effect(&old, &new);
+    }
+
+    /// A server updated before its murmur.toml (oy-deploy update, then oy-deploy murmur): release-8's file, every
+    /// table listed with its type and the stray ones' parity and schema, reads with Oy's tables as it read alone.
+    #[test]
+    fn a_servers_murmur_toml_of_release_8_reads_with_oys_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = murmur::Config::from_toml(&node_text(RELEASE_8, dir.path())).unwrap();
+        let mut new = config(RELEASE_8, dir.path());
         register_stray(&mut new).unwrap();
         same_in_effect(&old, &new);
     }
@@ -684,7 +717,8 @@ mod table_tests {
             murmur::Config::from_toml(include_str!("../../ops/deploy/tests/fixtures/murmur-release-8-rendered.toml"))
                 .unwrap();
         let mut new =
-            murmur::Config::from_toml(include_str!("../../ops/deploy/tests/fixtures/murmur-rendered.toml")).unwrap();
+            murmur::Config::from_parts(TABLES, include_str!("../../ops/deploy/tests/fixtures/murmur-rendered.toml"))
+                .unwrap();
         register_stray(&mut new).unwrap();
         same_in_effect(&old, &new);
     }
@@ -741,8 +775,9 @@ mod table_tests {
     #[test]
     fn a_config_without_one_of_oys_stray_tables_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let text = include_str!("../../murmur.toml").replace("blob_done      = { type = \"stray\" }\n", "");
-        let error = register_stray(&mut config(&text, dir.path())).unwrap_err().to_string();
+        let tables = TABLES.replace("blob_done      = { type = \"stray\" }\n", "");
+        let mut cfg = murmur::Config::from_parts(&tables, &node_text(NODE, dir.path())).unwrap();
+        let error = register_stray(&mut cfg).unwrap_err().to_string();
         assert!(error.starts_with("murmur.toml: blob_done is not a stray table here"), "{error}");
     }
 }

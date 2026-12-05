@@ -257,7 +257,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_app_another_node_serves_is_later_here() {
         let dir = tempfile::tempdir().unwrap();
-        let mut cfg: toml::Table = toml::from_str(include_str!("../../murmur.toml")).unwrap();
+        let mut cfg: toml::Table = toml::from_str(include_str!("../tests/fixtures/node.toml")).unwrap();
         let node = cfg["node"].as_table_mut().unwrap();
         node.insert("id".into(), "hub-0".into());
         node.insert("listen".into(), "127.0.0.1:0".into());

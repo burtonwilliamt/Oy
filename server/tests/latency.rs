@@ -154,7 +154,7 @@ struct Mesh {
     attest: bool,
     /// The hub binary its nodes start from (`oy()`, or another release's for an upgrade).
     bin: String,
-    /// The murmur.toml its nodes' tables come from (this build's, or another release's for an upgrade).
+    /// The murmur.toml its nodes' files are made from (a node of today, or another release's whole file).
     tables: String,
 }
 
@@ -177,15 +177,29 @@ fn with_voters(config: &mut toml::Table, voters: u64) {
     let cluster = config["cluster"].as_table_mut().unwrap();
     cluster.remove("redundancy");
     cluster.insert("voters".into(), toml::Value::Integer(voters as i64));
-    for (_, table) in config["tables"].as_table_mut().unwrap().iter_mut() {
-        if let Some(table) = table.as_table_mut().filter(|t| t.get("type").and_then(|t| t.as_str()) == Some("stray")) {
-            let parity: toml::Table = [("nodes", 2), ("zones", 2)]
-                .into_iter()
-                .map(|(k, v)| (k.to_owned(), toml::Value::Integer(v)))
-                .collect();
-            table.entry("parity").or_insert(parity.into());
+    let parity: toml::Table =
+        [("nodes", 2), ("zones", 2)].into_iter().map(|(k, v)| (k.to_owned(), toml::Value::Integer(v))).collect();
+    if config.contains_key("tables") {
+        // A release's file of before: every table in it, the stray ones with their parity.
+        for (_, table) in config["tables"].as_table_mut().unwrap().iter_mut() {
+            if let Some(table) =
+                table.as_table_mut().filter(|t| t.get("type").and_then(|t| t.as_str()) == Some("stray"))
+            {
+                table.entry("parity").or_insert(parity.clone().into());
+            }
+        }
+        return;
+    }
+    // Today's: the node and mesh only; Oy's stray tables (its murmur.toml) get the parity as the operator's.
+    let oy: toml::Table = toml::from_str(include_str!("../../murmur.toml")).unwrap();
+    let mut tables = toml::Table::new();
+    for (name, table) in oy["tables"].as_table().unwrap() {
+        if table.get("type").and_then(|t| t.as_str()) == Some("stray") {
+            let entry: toml::Table = [("parity".to_owned(), toml::Value::from(parity.clone()))].into_iter().collect();
+            tables.insert(name.clone(), entry.into());
         }
     }
+    config.insert("tables".into(), tables.into());
 }
 
 impl Mesh {
@@ -215,7 +229,7 @@ impl Mesh {
         fs::create_dir_all(&root).unwrap();
         assert!(Command::new(&bin).env_clear().arg("test-keys").arg(root.join("keys")).status().unwrap().success());
         let mesh_name = format!("latency-{}", std::process::id());
-        let tables = tables.unwrap_or_else(|| include_str!("../../murmur.toml").to_owned());
+        let tables = tables.unwrap_or_else(|| include_str!("fixtures/node.toml").to_owned());
         let mut mesh = Self { root, hubs: vec![], urls: vec![], mesh: mesh_name, attest, bin, tables };
         let pin = mesh.run(None, &["operator-key", "new", mesh.root.join("operator.key").to_str().unwrap()]);
         for i in 0..NODES.len() {
@@ -249,18 +263,15 @@ impl Mesh {
         fs::write(dir.join("hub.toml"), config).unwrap();
     }
 
-    /// Node `i`'s murmur.toml with the tables of `tables` (another release's), its node kept: what oy-deploy's update
-    /// writes before a restart. A release whose murmur.toml sets `redundancy` brings it, in place of `voters`.
-    fn set_tables(&self, i: usize, tables: &str) {
+    /// Node `i`'s murmur.toml in today's form, its node and mesh kept: no tables (they are Oy's, built into oy), the
+    /// redundancy in place of `voters` (what `oy-deploy murmur` writes).
+    fn set_node_only(&self, i: usize) {
         let path = self.root.join(format!("config-{}/murmur.toml", NODES[i].0));
         let mut config: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        let new: toml::Table = toml::from_str(tables).unwrap();
-        config.insert("tables".into(), new["tables"].clone());
-        if let Some(redundancy) = new["cluster"].get("redundancy") {
-            let cluster = config["cluster"].as_table_mut().unwrap();
-            cluster.remove("voters");
-            cluster.insert("redundancy".into(), redundancy.clone());
-        }
+        config.remove("tables");
+        let cluster = config["cluster"].as_table_mut().unwrap();
+        cluster.remove("voters");
+        cluster.insert("redundancy".into(), toml::Value::Integer(3));
         fs::write(path, toml::to_string(&config).unwrap()).unwrap();
     }
 
@@ -1327,8 +1338,9 @@ async fn upgrade_in_place() {
 
 /// A release on a new Murmur of the same wire version, node by node (golive/RELEASE7.md): a mesh of three voters on
 /// `OY_BIN_OLD` with that release's murmur.toml (`OY_MURMUR_OLD`), under load through all three hubs. In the live
-/// order (hub-1, the leader, first), each node is stopped, gets this build's `[tables.*]` (new synced tables), starts
-/// on this build, and the mesh is three voters at lag 0 again before the next, a sign-up through every hub meanwhile
+/// order (hub-1, the leader, first), each node is stopped, gets its murmur.toml in today's form (its node and mesh,
+/// `redundancy`; the tables are this build's own), starts on this build, and the mesh is three voters at lag 0 again
+/// before the next, a sign-up through every hub meanwhile
 /// (old and new nodes together). Nothing lost or twice, no apply error in any node's log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn rolling_upgrade() {
@@ -1354,7 +1366,7 @@ async fn rolling_upgrade() {
     for i in 0..NODES.len() {
         let at = Instant::now();
         mesh.stop(i);
-        mesh.set_tables(i, include_str!("../../murmur.toml"));
+        mesh.set_node_only(i);
         mesh.bin = oy();
         mesh.launch(i, None);
         mesh.wait_serving(i).await;
@@ -1457,5 +1469,98 @@ async fn a_node_cut_off_from_the_leader_stops_serving() {
             ms(healed.elapsed()),
         );
         drop(mesh);
+    }
+}
+
+/// A planned restart of the leader (SIGTERM, as `systemctl restart` and oy-deploy's update): the hub hands leadership
+/// to another voter first, so the mesh writes on without an election. Three voters with the live round trips; through
+/// the two other hubs Yos (stray: taken where they arrive) and synced writes (each phone's push token, every 50 ms,
+/// which wait for the leader); the leader restarted. This build: no synced write failed and none waited a second; no
+/// Yo refused, lost or twice.
+/// With `OY_BIN_OLD` and `OY_MURMUR_OLD` (release-8's oy and murmur.toml) the same restart of before is measured
+/// first, on a mesh of that release (an election: measured, not asserted).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_leader_restart_under_load_fails_and_loses_nothing() {
+    if !netem() {
+        return;
+    }
+    let old = match (std::env::var("OY_BIN_OLD"), std::env::var("OY_MURMUR_OLD")) {
+        (Ok(bin), Ok(tables)) => Some((bin, fs::read_to_string(tables).unwrap())),
+        _ => None,
+    };
+    for (label, release) in [("release before (OY_BIN_OLD)", old), ("this build", None)] {
+        if label != "this build" && release.is_none() {
+            continue;
+        }
+        let mut mesh = match release {
+            Some((bin, tables)) => Mesh::start_old(3, bin, tables).await,
+            None => Mesh::start(3).await,
+        };
+        let healthy = |r: &[String]| r.iter().filter(|r| *r == "follower").count() == 2;
+        mesh.wait_roles("three voters", 60, healthy).await;
+        let leader = mesh.leader().expect("a leader");
+        let through: Vec<usize> = (0..NODES.len()).filter(|&i| i != leader).collect();
+        let mut phones = vec![];
+        for &i in &through {
+            let (phone, _) = Phone::register(&mesh.urls[i], &format!("lr{i}x{}", std::process::id() % 10000)).await;
+            phones.push((Arc::new(phone), i));
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let synced: Vec<_> = phones
+            .iter()
+            .map(|(phone, i)| {
+                let (phone, url, stop) = (phone.clone(), mesh.urls[*i].clone(), stop.clone());
+                tokio::spawn(async move {
+                    let mut out = vec![];
+                    while !stop.load(Ordering::Relaxed) {
+                        let body = oyip::encode(&api::Push::none());
+                        let sent = phone.signed(&url, reqwest::Method::PUT, api::PUSH, body).send().await;
+                        out.push((sent.map_or(0, |r| r.status().as_u16()), Instant::now()));
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    out
+                })
+            })
+            .collect();
+        let load = Load::start(mesh.urls.clone(), through.clone(), phones);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let started = Instant::now();
+        mesh.restart(leader).await;
+        let back = started.elapsed();
+        let roles = mesh.wait_roles("three voters again", 60, healthy).await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let gap = load.gap(started);
+        let (taken, lost, twice, refused) = load.finish().await;
+        stop.store(true, Ordering::Relaxed);
+        let mut writes = vec![];
+        for task in synced {
+            writes.extend(task.await.unwrap());
+        }
+        let failed = writes.iter().filter(|(status, _)| *status != 204).count();
+        let mut ok: Vec<Instant> =
+            writes.iter().filter(|(s, at)| *s == 204 && *at >= started).map(|(_, at)| *at).collect();
+        ok.sort();
+        let stall =
+            std::iter::once(started).chain(ok).collect::<Vec<_>>().windows(2).map(|w| w[1] - w[0]).max().unwrap();
+        let log = fs::read_to_string(mesh.root.join(format!("{}.log", NODES[leader].0))).unwrap_or_default();
+        let handed = log.lines().find(|l| l.contains("leadership handed")).unwrap_or("no handoff").to_owned();
+        eprintln!(
+            "leader restart, {label}: {} back in {} ms, roles {roles:?}; synced writes {} ({failed} failed), longest \
+             without one {} ms; {taken} Yos, {lost} lost, {twice} twice, {refused} refused, longest without one {} ms; \
+             {handed}",
+            NODES[leader].0,
+            ms(back),
+            writes.len(),
+            ms(stall),
+            ms(gap)
+        );
+        if label == "this build" {
+            assert_eq!(failed, 0, "synced writes failed");
+            assert!(stall < Duration::from_secs(1), "no synced write for {stall:?}");
+            assert_eq!((lost, twice, refused), (0, 0, 0));
+            assert!(gap < Duration::from_secs(1), "no Yo taken for {gap:?}");
+            assert!(handed.contains("leadership handed"), "{handed}");
+        }
     }
 }

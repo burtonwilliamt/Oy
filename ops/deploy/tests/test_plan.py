@@ -88,7 +88,7 @@ def test_update_is_one_node_in_place(tmp_path, capsys):
     titles = [line.split("] ", 1)[1].split(" -- ")[0] for line in out.splitlines() if line.startswith("# [")]
     assert titles == ["safe to update (upgrade blockers)", "upload binary (checksum checked on the node)",
                       steps.SAME_WIRE, "swap binary (the one before kept as .prev)",
-                      "restart", "wait healthy", "catch up"]
+                      "hand leadership over (if it leads)", "restart", "wait healthy", "catch up"]
     assert "-- hub-1" not in out, "only the node named"
     assert " leave" not in out, "never oy leave: it is final"
     assert "sha256sum -c" in out and ".prev" in out
@@ -354,7 +354,8 @@ def test_murmur_writes_one_node_s_murmur_toml_and_restarts_it(tmp_path, capsys):
     out = dry(tmp_path, capsys, "murmur", "hub-2", "--dry-run")
     titles = [line.split("] ", 1)[1].split(" -- ")[0] for line in out.splitlines() if line.startswith("# [")]
     assert titles == ["safe to update (upgrade blockers)", "an oy that reads this murmur.toml",
-                      "murmur.toml (the one before kept as .prev)", "restart", "wait healthy", "catch up"]
+                      "murmur.toml (the one before kept as .prev)", "hand leadership over (if it leads)", "restart",
+                      "wait healthy", "catch up"]
     assert "-- hub-1" not in out, "only the node named"
     with pytest.raises(SystemExit, match="one node at a time"):
         dry(tmp_path, capsys, "murmur", "hub-1", "hub-2", "--dry-run")
@@ -380,7 +381,7 @@ def test_murmur_writes_what_the_config_renders_and_keeps_the_one_before(tmp_path
     (tmp_path / "murmur.toml").write_text(before)
     done = sh(write)
     assert done.returncode == 0, done.stderr
-    assert "+message_blob = { type = \"stray\", parity = { nodes = 3, zones = 3 } }" in done.stdout
+    assert "+message_blob = { parity = { nodes = 3, zones = 3 } }" in done.stdout
     assert (tmp_path / "murmur.toml.prev").read_text() == before
     assert (tmp_path / "murmur.toml").read_text() == config.murmur_toml(s, n, s.nodes)
     again = sh(write)

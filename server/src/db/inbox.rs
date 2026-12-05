@@ -489,12 +489,12 @@ mod tests {
     use super::*;
 
     fn store(dir: &std::path::Path) -> Store {
-        let mut cfg: toml::Table = toml::from_str(include_str!("../../../murmur.toml")).unwrap();
+        let mut cfg: toml::Table = toml::from_str(include_str!("../../tests/fixtures/node.toml")).unwrap();
         let node = cfg["node"].as_table_mut().unwrap();
         node.insert("id".into(), "hub-0".into());
         node.insert("listen".into(), "127.0.0.1:0".into());
         node.insert("data_dir".into(), dir.join("data").to_str().unwrap().into());
-        let config = murmur::Config::from_toml(&toml::to_string(&cfg).unwrap()).unwrap();
+        let config = murmur::Config::from_parts(crate::murmur::TABLES, &toml::to_string(&cfg).unwrap()).unwrap();
         let store = Store::start(config, None, true).unwrap();
         crate::db::initialize(&store).unwrap();
         store

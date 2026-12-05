@@ -1057,6 +1057,14 @@ fi
     return Step("update", "safe to update (upgrade blockers)", n, check)
 
 
+def handoff(n: Node) -> Step:
+    """Before a restart: the hub, if it leads, hands leadership to another voter (`oy leader-handoff`; the hub does it
+    on SIGTERM too), so that the mesh writes on without an election. A hub of before has no such command: then the
+    mesh elects, as it did."""
+    return Step("update", "hand leadership over (if it leads)", n,
+                f'{mesh_cmd(n, "leader-handoff")} || echo "no handoff (an oy of before): the mesh elects"\n')
+
+
 def murmur_plan(s: Settings, n: Node) -> list[Step]:
     """One node's murmur.toml written again as this config renders it (Oy's tables under the operator's [murmur]: a
     changed redundancy or parity), then a restart, as `update` does one: refused unless the mesh is safe to update now,
@@ -1075,6 +1083,7 @@ def murmur_plan(s: Settings, n: Node) -> list[Step]:
         Step("murmur", "an oy that reads this murmur.toml", n, reads),
         Step("murmur", "murmur.toml (the one before kept as .prev)", n, write,
              stdin=("text", murmur_toml(s, n, s.nodes))),
+        handoff(n),
         Step("update", "restart", n, f"systemctl restart {n.service}\n"),
         Step("online", "wait healthy", n, wait="online"),
         Step("sync", "catch up", n, wait="sync"),
@@ -1123,6 +1132,7 @@ def update_plan(n: Node, binary: str, sha256: str, alone: bool) -> list[Step]:
         steps.append(Step("update", SAME_WIRE, n, same_wire(cur, new)))
     steps += [
         Step("update", "swap binary (the one before kept as .prev)", n, f"cp -a {cur} {prev}\nmv -f {new} {cur}\n"),
+        handoff(n),
         Step("update", "restart", n, f"systemctl restart {n.service}\n"),
         Step("online", "wait healthy", n, wait="online"),
         Step("sync", "catch up", n, wait="sync"),
@@ -1179,7 +1189,8 @@ def tables_of(src: Node) -> Step:
 def murmur_header(s: Settings, n: Node, peers: list[Node]) -> str:
     """murmur.toml without its tables ([node], [cluster]), as `murmur_toml` writes it."""
     text = murmur_toml(s, n, peers)
-    return text[:TABLES_START.search(text).start()].rstrip("\n") + "\n"
+    found = TABLES_START.search(text)
+    return text[:found.start() if found else len(text)].rstrip("\n") + "\n"
 
 
 def node_files_from(s: Settings, src: Node, n: Node, peers: list[Node], binary: str) -> list[Step]:

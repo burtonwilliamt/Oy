@@ -63,8 +63,7 @@ def test_murmur_toml_matches_repo_tables():
                          "data_dir": "/var/lib/yo/murmur", "key": "node.key"}
     assert m["cluster"] == {"mesh": "test", "operator_keys": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
                             "seeds": ["hub-1:7400", "198.51.100.2:7400"], "redundancy": 5}
-    repo = tomllib.loads(config.TABLES.read_text())
-    assert m["tables"] == repo["tables"]  # the shared table list, unchanged
+    assert "tables" not in m  # Oy's tables are built into oy; no parity of the operator's
 
 
 def test_unit_passes_every_key_as_credential():
@@ -195,17 +194,28 @@ def rendered(raw: dict) -> str:
     return config.murmur_toml(s, s.nodes[0], s.nodes)
 
 
-def effective(text: str):
-    """A node's murmur.toml as Murmur reads it (Config::resolve): its voters, and each table's kind and parity."""
+def effective(text: str, oy: str | None = None):
+    """A node's murmur.toml as Murmur reads it, alone (Config::from_toml, release-8's whole file) or with Oy's tables
+    (Config::from_parts: `oy`, the operator's parity over them): its voters, and each table's kind and parity."""
     m = tomllib.loads(text)
-    c, t = m["cluster"], m["tables"]
+    c, t = m["cluster"], m.get("tables", {})
+    app = tomllib.loads(oy) if oy else {}
+    if oy:
+        overrides = t
+        t = {k: dict(v) for k, v in app["tables"].items() if isinstance(v, dict)} | {"default": app["tables"].get("default")}
+        for name, o in overrides.items():
+            if isinstance(o, dict) and "parity" in o:
+                t[name]["parity"] = {**t[name].get("parity", {}), **o["parity"]}
+        if "redundancy" not in c and "voters" not in c:
+            c = {**c, "redundancy": app.get("redundancy")}
     default = t.get("default") if isinstance(t.get("default"), str) else None
     tables = {k: v for k, v in t.items() if isinstance(v, dict)}
     redundancy, voters = c.get("redundancy"), c.get("voters", 0)
     derived = voters == 0 or redundancy is not None or default is not None
     n = redundancy or voters or 3
     kinds = {k: v["type"] for k, v in tables.items()}
-    parity = {k: v.get("parity") or ({"nodes": config.copies(n), "zones": config.copies(n)} if derived else {})
+    base = {"nodes": config.copies(n), "zones": config.copies(n)} if derived else {}
+    parity = {k: ({**base, **v["parity"]} if oy and "parity" in v else v.get("parity") or base)
               for k, v in tables.items() if v["type"] == "stray"}
     return voters or n, default or "local", kinds, parity
 
@@ -219,7 +229,7 @@ def test_a_node_s_murmur_toml_is_release_8s_in_effect():
     for raw in (NEUTRAL, {**NEUTRAL, "murmur": {"redundancy": 3}}):
         text = rendered(raw)
         assert text == (FIXTURES / "murmur-rendered.toml").read_text()  # what server/src/murmur.rs checks with Murmur
-        voters, default, kinds, parity = effective(text)
+        voters, default, kinds, parity = effective(text, config.TABLES.read_text())
         assert (voters, parity) == (old_voters, old_parity) == (3, {t: {"nodes": 2, "zones": 2} for t in old_parity})
         for name, kind in old_kinds.items():
             assert kinds.get(name, default) == kind, name
@@ -233,9 +243,9 @@ def test_the_operator_sets_redundancy_and_parity_over_oy_s_and_never_a_type():
     assert s.voters == 5
     m = tomllib.loads(config.murmur_toml(s, s.nodes[0], s.nodes))
     assert m["cluster"]["redundancy"] == 5 and "voters" not in m["cluster"]
-    assert m["tables"]["message_blob"] == {"type": "stray", "parity": {"nodes": 4}}
-    assert m["tables"]["message"] == {"type": "stray"}  # redundancy's: 3 copies in 3 zones
-    assert m["tables"]["default"] == "synced" and m["tables"]["stat"] == {"type": "local"}
+    assert m["tables"] == {"message_blob": {"parity": {"nodes": 4}}}  # the operator's only: the rest is Oy's
+    assert effective(config.murmur_toml(s, s.nodes[0], s.nodes), config.TABLES.read_text())[3]["message_blob"] == \
+        {"nodes": 4, "zones": 3}
     for murmur, says in [
         ({"parity": {"nope": {"nodes": 3}}}, "no such table in Oy's murmur.toml"),
         ({"parity": {"stat": {"nodes": 3}}}, "a local table in Oy's murmur.toml"),

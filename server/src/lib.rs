@@ -604,6 +604,18 @@ impl Hub {
         }
     }
 
+    /// Before a planned stop (SIGTERM: systemctl stop or restart, oy-deploy update): this hub's node, if it leads,
+    /// hands leadership over first, while the hub still serves, so that the mesh writes on without an election.
+    /// One that does not come about in time leaves the stop as before: the others elect.
+    pub async fn hand_off_on_stop(&self) {
+        let Some(store) = &self.db.murm else { return };
+        match crate::ops::hand_off_leadership(store).await {
+            Ok(said) if said.starts_with("ok: leadership") => eprintln!("oy: {said}"),
+            Ok(_) => {}
+            Err(error) => eprintln!("oy: stopping as the leader without a handoff ({error}): the others elect"),
+        }
+    }
+
     /// Stops serving for good: every request is `503`, `serve` ends with `fault`. The first fault counts.
     pub(crate) fn halt(&self, fault: std::io::Error) {
         eprintln!("oy: Murmur node stopped: {fault}");

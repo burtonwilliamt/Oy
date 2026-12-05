@@ -1,25 +1,15 @@
-# Murmur for one local hub. oy-deploy writes each server's: its own [node], the mesh's [cluster] and these tables,
-# with the operator's redundancy and parity from its config ([murmur]); a table's type stays Oy's.
+# Oy's tables for Murmur, part of every release (built into oy, shipped with oy-deploy). Nothing of a node or a mesh:
+# that is the operator's (each server's murmur.toml, which oy-deploy writes: [node], [cluster], the redundancy and any
+# stray table's parity, never a type).
 
-[node]
-id       = "hub-1"                 # unique hub-0 through hub-1023
-zone     = "local"                 # failure zone
-listen   = "127.0.0.1:7400"        # peer listener
-data_dir = "murmur-data"           # SQLite files and Raft log
-key      = "node.key"              # own ML-DSA-87 key (oy node-key new; the founder's made at found), never copied
+redundancy = 3                         # Oy's recommendation: 3 voters, each stray table 2 copies in 2 zones
 
-[cluster]
-mesh          = "local"            # the mesh's name; join authorizations name it
-operator_keys = []                 # SHA-256 of each operator key whose join authorizations count (oy operator-key public)
-seeds         = []                 # bootstrap the first node
-redundancy    = 3                  # 3 voters; stray rows on 2 nodes in 2 zones
-
-# Every table not listed is synced (db/synced.sql). Stray schemas are Oy's (crate::murmur::STRAY_SCHEMAS).
+# Every table not listed is synced (db/synced.sql). Stray schemas are Oy's code (crate::murmur::STRAY_SCHEMAS).
 [tables]
 default        = "synced"
 support_report = { type = "stray" }
 message        = { type = "stray" }
-message_blob   = { type = "stray" }    # parity from redundancy; more: parity = { nodes = 3, zones = 3 }
+message_blob   = { type = "stray" }
 blob_done      = { type = "stray" }
 # Local: this hub's own (db/local.sql).
 message_clock      = { type = "local" }

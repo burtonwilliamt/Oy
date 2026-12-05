@@ -133,7 +133,7 @@ impl MurmCluster {
 
     /// Hub `i`'s murmur.toml (config-i/), its data dir hub-i/, pinning operator key `pin`.
     fn configure(&self, i: usize, zone: &str, pin: &str) {
-        let mut config: toml::Table = toml::from_str(include_str!("../../murmur.toml")).unwrap();
+        let mut config: toml::Table = toml::from_str(include_str!("fixtures/node.toml")).unwrap();
         let node = config["node"].as_table_mut().unwrap();
         node.insert("id".into(), format!("hub-{i}").into());
         node.insert("zone".into(), zone.into());

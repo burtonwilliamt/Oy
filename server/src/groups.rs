@@ -458,7 +458,7 @@ mod tests {
 
     /// A hub on a one-node Murmur mesh in `dir` (where a "later" may follow a change committed after all).
     fn murmur_hub(dir: &std::path::Path) -> Arc<Hub> {
-        let mut cfg: toml::Table = toml::from_str(include_str!("../../murmur.toml")).unwrap();
+        let mut cfg: toml::Table = toml::from_str(include_str!("../tests/fixtures/node.toml")).unwrap();
         let node = cfg["node"].as_table_mut().unwrap();
         node.insert("id".into(), "hub-0".into());
         node.insert("listen".into(), "127.0.0.1:0".into());

@@ -500,6 +500,8 @@ impl Admin {
                     )),
                 },
                 ["status"] => self.status(hub, store).await.map(|v| v.to_string()),
+                // Before a planned stop (`oy leader-handoff`; also on SIGTERM): leadership to another voter.
+                ["leader-handoff"] => hand_off_leadership(store).await,
                 // The apps of the configuration file again (`oy reload`): the digest of what it serves now.
                 ["reload"] => hub.reload_apps().map_err(io::Error::other),
                 // A rules file into an app's name rules (`oy names import FILE`), read by the hub: the same user.
@@ -656,6 +658,25 @@ pub fn apps_drift(
     let missing: Vec<&String> = members.iter().filter(|m| !rows.iter().any(|(node, _, _)| node == *m)).collect();
     let same = missing.is_empty() && nodes.iter().all(|n| n["digest"] == digest);
     json!({"names": names, "digest": digest, "nodes": nodes, "missing": missing, "same_everywhere": same})
+}
+
+/// `oy leader-handoff`, and the hub's stop on SIGTERM: this hub's node, if it leads, hands leadership to the voter
+/// that has every entry and answers fastest, and returns once that one leads and this one follows it (Murmur's
+/// `hand_off_leadership`, at most `HANDOFF_ON_STOP`, 3 s), so that a restart that follows takes no election: the
+/// others write on. A hub that does not lead has nothing to hand over.
+pub(crate) async fn hand_off_leadership(store: &crate::murmur::Store) -> io::Result<String> {
+    let started = std::time::Instant::now();
+    match store.handle.hand_off_leadership(murmur::HANDOFF_ON_STOP).await? {
+        None => Ok("ok: not the leader, nothing to hand over".into()),
+        Some(to) => {
+            let name = store.handle.members().into_iter().find(|m| m.id == to).map(|m| m.name);
+            Ok(format!(
+                "ok: leadership handed to {} in {} ms",
+                name.unwrap_or_else(|| format!("{to:x}")),
+                started.elapsed().as_millis()
+            ))
+        }
+    }
 }
 
 /// `oy remove NAME`: the member this node knows by that name, removed by its id and generation (`remove_id`): a

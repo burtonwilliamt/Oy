@@ -33,26 +33,20 @@ def test_the_directory_is_oy_local_then_xdg_then_home(monkeypatch, tmp_path):
     assert local.default_dir() == tmp_path / "home/.local/share/oy-local"
 
 
-def test_a_node_s_config_is_its_own_ports_the_pin_and_the_repo_s_tables():
-    tables = config.tables(str(config.TABLES))
-    text = local.murmur_toml("hub-2", 7401, "ab" * 32, tables)
+def test_a_node_s_config_is_its_own_ports_and_the_pin_and_no_tables():
+    """The operator's part only: Oy's tables are built into oy."""
+    text = local.murmur_toml("hub-2", 7401, "ab" * 32)
     assert 'id = "hub-2"' in text and 'listen = "127.0.0.1:7401"' in text
     assert f'operator_keys = ["{"ab" * 32}"]' in text and 'mesh = "local"' in text
-    assert text.endswith(tables) and 'message        = { type = "stray" }' in text and "redundancy = 3" in text
+    assert "redundancy = 3" in text and "[tables" not in text
     assert 'listen = "127.0.0.1:8081"' in local.oy_toml(8081) and "[apps.demo]" in local.oy_toml(8081)
 
 
 def test_the_packaged_table_list_is_the_repo_s():
-    """oy-deploy ships the repo's murmur.toml as oy_deploy/murmur.toml, so `local up` works from any directory; a
-    change to the one is a change to the other (cp murmur.toml ops/deploy/oy_deploy/murmur.toml)."""
+    """oy-deploy ships the repo's murmur.toml (Oy's tables) as oy_deploy/murmur.toml, to check an operator's parity
+    against them from any directory; a change to the one is a change to the other (cp murmur.toml
+    ops/deploy/oy_deploy/murmur.toml)."""
     assert config.PACKAGED_TABLES.read_text() == (REPO / "murmur.toml").read_text()
-
-
-def test_up_finds_the_table_list_from_any_directory(monkeypatch, tmp_path):
-    monkeypatch.chdir(tmp_path)
-    assert local.find_tables(None).read_text() == config.PACKAGED_TABLES.read_text()
-    (tmp_path / "mine.toml").write_text("[tables.x]\n")
-    assert local.find_tables("mine.toml") == Path("mine.toml"), "--tables wins"
 
 
 def test_a_port_another_node_or_program_has_is_skipped():
@@ -91,7 +85,7 @@ def test_purge_deletes_only_a_local_mesh(tmp_path, capsys):
 def test_up_refuses_a_directory_that_holds_something_else(tmp_path):
     (tmp_path / "keep.txt").write_text("mine")
     with pytest.raises(local.Error, match="not empty"):
-        local.Local(tmp_path, "oy", out=lambda _: None).up(config.TABLES)
+        local.Local(tmp_path, "oy", out=lambda _: None).up()
 
 
 # CI's Rust job builds them and sets OY_LOCAL_E2E: there a missing binary fails instead of skipping.
@@ -109,7 +103,7 @@ def test_a_local_mesh_grows_restarts_and_carries_a_message_across_nodes(tmp_path
         return json.loads(r.stdout)
 
     try:
-        mesh.up(config.TABLES)
+        mesh.up()
         first = mesh.nodes()[0]
         assert (tmp_path / "oy-local" / "hub").read_text().strip() == mesh.url(first)
         assert client("alice", "register")["username"] == "alice"  # the hub from the local directory
@@ -134,7 +128,7 @@ def test_a_local_mesh_grows_restarts_and_carries_a_message_across_nodes(tmp_path
 
         mesh.down(purge=False)
         assert not any(mesh.pid(n) for n in mesh.nodes())
-        mesh.up(None)  # both again, together: a majority of two
+        mesh.up()  # both again, together: a majority of two
         lines.clear()
         mesh.report(as_json=True)
         assert sorted(json.loads(lines[-1])[0]["members"]) == ["hub-1", "hub-2"]

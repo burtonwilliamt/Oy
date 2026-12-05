@@ -54,14 +54,6 @@ def find_oy(arg: str | None) -> str:
     return str(Path(oy).resolve())
 
 
-def find_tables(arg: str | None) -> Path:
-    """The Murmur table list: --tables, else the repo's murmur.toml or the copy installed with oy-deploy."""
-    for p in [arg, config.TABLES]:
-        if p and Path(p).is_file():
-            return Path(p)
-    raise Error("no Murmur table list: --tables PATH (the repo's murmur.toml)")
-
-
 def free_port(start: int, taken: set[int]) -> int:
     """The first port from `start` that no node of this mesh has and nothing on 127.0.0.1 holds."""
     port = start
@@ -77,11 +69,11 @@ def free_port(start: int, taken: set[int]) -> int:
         port += 1
 
 
-def murmur_toml(node_id: str, mesh_port: int, pin: str, tables: str) -> str:
-    """This node's [node] and [cluster], then the repo's tables."""
+def murmur_toml(node_id: str, mesh_port: int, pin: str) -> str:
+    """This node's [node] and [cluster]: the operator's part only (Oy's tables are built into oy)."""
     return (f'[node]\nid = "{node_id}"\nzone = "local"\nlisten = "127.0.0.1:{mesh_port}"\n'
             f'data_dir = "murmur-data"\nkey = "node.key"\n\n'
-            f'[cluster]\nmesh = "{MESH}"\noperator_keys = ["{pin}"]\nseeds = []\nredundancy = 3\n\n{tables}')
+            f'[cluster]\nmesh = "{MESH}"\noperator_keys = ["{pin}"]\nseeds = []\nredundancy = 3\n')
 
 
 def oy_toml(http_port: int) -> str:
@@ -180,7 +172,7 @@ class Local:
 
     # --- commands ------------------------------------------------------------------------------------------------
 
-    def up(self, tables: Path | None) -> None:
+    def up(self) -> None:
         nodes = self.nodes()
         if nodes:
             started = [(n, self.spawn(n, {})) for n in nodes if not self.pid(n)]
@@ -188,8 +180,6 @@ class Local:
             for n in nodes:
                 self.out(f"{n['id']}: " + ("started" if any(n is m for m, _ in started) else "running") + f", {self.url(n)}")
             return
-        if tables is None:
-            raise Error("no Murmur table list")
         if self.root.exists() and any(self.root.iterdir()):
             raise Error(f"{self.root} is not empty but holds no local mesh: remove it, or --dir another")
         self.root.mkdir(parents=True, exist_ok=True)
@@ -203,7 +193,7 @@ class Local:
         self.run(["hub-key", "new", "hub.key"], d)
         self.run(["trust-root", "server", "../root.key", "1", f"{APP}/server.cert"], d)
         self.run(["zk", "new", f"{APP}/zk.params"], d)
-        (d / "murmur.toml").write_text(murmur_toml(n["id"], n["mesh"], pin, config.tables(str(tables))))
+        (d / "murmur.toml").write_text(murmur_toml(n["id"], n["mesh"], pin))
         (d / "oy.toml").write_text(oy_toml(n["http"]))
         self.save([n])
         self.start(n, {"YO_MURMUR_NEW_MESH": "1"})
@@ -227,8 +217,7 @@ class Local:
         shutil.copytree(src / APP, d / APP)
         shutil.copy2(src / "hub.key", d / "hub.key")
         pin = (self.root / "pin").read_text().strip()
-        tables = config.tables(str(src / "murmur.toml"))
-        (d / "murmur.toml").write_text(murmur_toml(n["id"], n["mesh"], pin, tables))
+        (d / "murmur.toml").write_text(murmur_toml(n["id"], n["mesh"], pin))
         (d / "oy.toml").write_text(oy_toml(n["http"]))
         key = self.run(["node-key", "new", "--config", "oy.toml"], d)
         via = f"127.0.0.1:{first['mesh']}=" + self.run(["node-key", "public", "--config", "oy.toml"], src)
@@ -269,7 +258,6 @@ def add_parser(sub) -> None:
     lo.add_argument("action", choices=["up", "add", "status", "down"])
     lo.add_argument("--dir", help="its directory (default: $OY_LOCAL, else $XDG_DATA_HOME/oy-local)")
     lo.add_argument("--bin", help="the oy binary (default: $OY_BIN, else oy on PATH)")
-    lo.add_argument("--tables", help="up: Murmur's table list (default: murmur.toml, installed with oy-deploy)")
     lo.add_argument("--purge", action="store_true", help="down: delete the directory too")
     lo.add_argument("--json", action="store_true", help="status: JSON")
 
@@ -284,7 +272,7 @@ def main(a) -> int:
         else:
             local = Local(root, find_oy(a.bin))
             if a.action == "up":
-                local.up(None if local.nodes() else find_tables(a.tables))
+                local.up()
             else:
                 local.add()
         return 0

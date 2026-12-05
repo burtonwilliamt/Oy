@@ -814,11 +814,12 @@ async fn main() {
         }
         return;
     }
-    if let Some((command, args)) =
-        args.split_first().filter(|(cmd, _)| matches!(cmd.as_str(), "leave" | "remove" | "status" | "reload"))
+    if let Some((command, args)) = args
+        .split_first()
+        .filter(|(cmd, _)| matches!(cmd.as_str(), "leave" | "remove" | "status" | "reload" | "leader-handoff"))
     {
-        const USAGE: &str =
-            "usage: oy {leave|remove NODE|remove --id ID --generation G|status --json|reload} [--config DIR]";
+        const USAGE: &str = "usage: oy {leave|remove NODE|remove --id ID --generation G|status --json|reload|\
+                             leader-handoff} [--config DIR]";
         // The command as the running hub takes it, and what is left for `--config`.
         let (sent, args): (Vec<&str>, Option<&[String]>) = match (command.as_str(), args) {
             ("status", [flag, rest @ ..]) if flag == "--json" => (vec!["status"], Some(rest)),
@@ -916,16 +917,24 @@ async fn main() {
     let leaving = left.clone();
     let result = hub
         .serve(listener, async move {
-            if let Some(admin) = admin {
+            // Stopped on purpose (SIGTERM): a leader hands over first, still serving meanwhile.
+            let stopped = if let Some(admin) = admin {
                 tokio::select! {
-                    _ = shutdown_signal() => {}
-                    result = admin.serve(&running) => match result {
-                        Ok(()) => leaving.store(true, std::sync::atomic::Ordering::SeqCst),
-                        Err(e) => eprintln!("oy: admin socket: {e}"),
+                    _ = shutdown_signal() => true,
+                    result = admin.serve(&running) => {
+                        match result {
+                            Ok(()) => leaving.store(true, std::sync::atomic::Ordering::SeqCst),
+                            Err(e) => eprintln!("oy: admin socket: {e}"),
+                        }
+                        false
                     }
                 }
             } else {
                 shutdown_signal().await;
+                true
+            };
+            if stopped {
+                running.hand_off_on_stop().await;
             }
         })
         .await;

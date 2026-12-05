@@ -1,0 +1,13 @@
+# One node of a local mesh, for tests: the operator's part of a server's murmur.toml (oy-deploy writes each one's),
+# read with Oy's tables (the repo's murmur.toml, built into oy).
+[node]
+id = "hub-1"
+zone = "local"
+listen = "127.0.0.1:7400"
+data_dir = "murmur-data"
+key = "node.key"
+
+[cluster]
+mesh = "local"
+operator_keys = []
+seeds = []

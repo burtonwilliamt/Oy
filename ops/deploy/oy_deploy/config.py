@@ -458,7 +458,7 @@ def murmur_tables(s: Settings) -> tuple[int, str | None, dict]:
     if extra:
         raise SystemExit(f"oy-deploy: [murmur] {', '.join(sorted(extra))}: [murmur] sets redundancy and parity only; "
                          "which tables are stray or local is Oy's (its murmur.toml)")
-    redundancy = s.murmur.get("redundancy", oy.get("cluster", {}).get("redundancy", 3))
+    redundancy = s.murmur.get("redundancy", oy.get("redundancy", 3))
     if not isinstance(redundancy, int) or isinstance(redundancy, bool) or redundancy < 1:
         raise SystemExit(f"oy-deploy: [murmur] redundancy {redundancy!r}: a whole number, at least 1")
     parity = s.murmur.get("parity", {})
@@ -484,13 +484,14 @@ def murmur_tables(s: Settings) -> tuple[int, str | None, dict]:
 
 
 def tables_text(s: Settings) -> str:
-    """The [tables] of a node's murmur.toml: Oy's list, one line each, with the operator's parity."""
-    _, default, tables = murmur_tables(s)
-    out = ["# Oy's tables (its murmur.toml), parity over it from [murmur.parity]; the stray schemas are Oy's.",
-           "[tables]"]
-    if default:
-        out.append(f"default = {toml_value(default)}")
-    out += [f"{toml_key(name)} = {toml_value(t)}" for name, t in tables.items()]
+    """The [tables] of a node's murmur.toml: only the operator's parity of Oy's stray tables ([murmur.parity]), checked
+    against Oy's tables (built into oy); none, nothing. Which tables are stray or local is Oy's."""
+    murmur_tables(s)
+    parity = s.murmur.get("parity", {})
+    if not parity:
+        return ""
+    out = ["# The operator's parity of Oy's stray tables (the tables themselves are Oy's, built into oy).", "[tables]"]
+    out += [f"{toml_key(name)} = {toml_value({'parity': p})}" for name, p in parity.items()]
     return "\n".join(out) + "\n"
 
 
@@ -544,7 +545,8 @@ def trust(s: Settings, joins: bool = True) -> None:
 
 def murmur_toml(s: Settings, n: Node, peers: list[Node]) -> str:
     """murmur.toml: [node] for this server, [cluster] with the mesh's name, the operator keys it trusts for joins, the
-    others as seeds and the redundancy, then the shared tables (Oy's, with the operator's parity)."""
+    others as seeds and the redundancy, then the operator's parity of Oy's stray tables, if any (the tables are Oy's,
+    built into oy)."""
     trust(s, joins=False)
     node = {
         "id": n.id,
@@ -554,11 +556,12 @@ def murmur_toml(s: Settings, n: Node, peers: list[Node]) -> str:
         "key": "node.key",  # made on this server (oy node-key new), never copied
     }
     seeds = [p.mesh for p in peers if p.id != n.id]
-    out = ["# Written by oy-deploy; only [node] differs between servers.", "[node]"]
+    out = ["# Written by oy-deploy; only [node] differs between servers. Oy's tables are built into oy.", "[node]"]
     out += [f"{k} = {toml_value(v)}" for k, v in node.items()]
     out += ["", "[cluster]", f"mesh = {toml_value(s.mesh_name)}", f"operator_keys = {toml_value(list(s.operator_keys))}",
-            f"seeds = {toml_value(seeds)}", f"redundancy = {murmur_tables(s)[0]}", ""]
-    return "\n".join(out) + "\n" + tables_text(s)
+            f"seeds = {toml_value(seeds)}", f"redundancy = {murmur_tables(s)[0]}"]
+    tables = tables_text(s)
+    return "\n".join(out) + "\n" + ("\n" + tables if tables else "")
 
 
 BACKUP_SCRIPT = HERE.parent / "backup" / "oy-backup"
