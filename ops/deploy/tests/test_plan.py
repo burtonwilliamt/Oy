@@ -386,3 +386,18 @@ def test_murmur_writes_what_the_config_renders_and_keeps_the_one_before(tmp_path
     again = sh(write)
     assert again.returncode == 0 and "unchanged" in again.stdout
     assert (tmp_path / "murmur.toml.prev").read_text() == before
+
+
+def test_a_new_node_s_oy_must_read_the_murmur_toml_written_for_it(tmp_path):
+    """found, restore and a bare add write murmur.toml in today's form: an oy that names no Murmur wire version
+    (release-8's and before) cannot read it and is refused before it replaces anything."""
+    s = config.parse({"mesh_name": "test", "operator_keys": ["ab" * 32],
+                      "node": [{"id": "hub-1", "zone": "eu", "ssh": "x", "bin": str(tmp_path / "oy")}]})
+    step = steps.node_files(s, s.nodes[0], s.nodes, "oy")[0]
+    for version, ok in (("oy 0.2.2 (oy aa) murmur de294fec626c1ac8cad29e7ac1212a48afe4f1d0", False),
+                        ("oy 0.2.4 (oy bb) murmur 1111111111111111111111111111111111111111 wire 2", True)):
+        binary = f"#!/bin/sh\necho '{version}'\n"
+        run = subprocess.run(["bash", "-c", "set -eu\n" + step.script], input=binary, capture_output=True, text=True)
+        assert (run.returncode == 0) == ok, run.stderr
+        assert (tmp_path / "oy").exists() == ok
+        assert not (tmp_path / "oy.new").exists()

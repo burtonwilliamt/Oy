@@ -183,9 +183,15 @@ if not s.get("Tags"):
 
 
 def node_files(s: Settings, n: Node, peers: list[Node], binary: str) -> list[Step]:
+    """A new node's files, its murmur.toml in today's form (`[tables] default`): refused for an oy that cannot read
+    it (one whose --version names no Murmur wire version, release-8's and before)."""
+    new = q(n.bin + ".new")
+    reads = (f'{new} --version | grep -q " wire [0-9]" || {{ rm -f {new}; echo "refused: this oy-deploy writes a '
+             f'murmur.toml that this oy cannot read (no Murmur wire version in oy --version): an oy of release-9 or '
+             f'later" >&2; exit 1; }}\n')
     return [
-        Step("node", "hub binary", n, f"cat > {q(n.bin + '.new')}\nchmod 0755 {q(n.bin + '.new')}\n"
-             f"mv -f {q(n.bin + '.new')} {q(n.bin)}\n", stdin=("file", binary)),
+        Step("node", "hub binary", n, f"cat > {new}\nchmod 0755 {new}\n{reads}mv -f {new} {q(n.bin)}\n",
+             stdin=("file", binary)),
         Step("node", "hub.toml", n, put(f"{n.etc}/hub.toml"), stdin=("text", hub_toml(s, n))),
         Step("node", "murmur.toml", n, put(f"{n.etc}/murmur.toml"),
              stdin=("text", murmur_toml(s, n, peers))),
