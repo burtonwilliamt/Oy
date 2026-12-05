@@ -4,86 +4,50 @@
 //! over its own inner transport (`signed`, `anonymous`), which must never share a connection pool.
 //! A failing OHTTP path never falls back to direct requests, and a wrapped request is never sent twice by itself.
 //!
-//! Two kinds of key (issue #20): ML-KEM-1024 (`oyip::net::ohttp`, pure post-quantum) and X25519 (the `ohttp` crate's,
-//! until the cutoff). Pinned ML-KEM keys go first; a hub that does not hold one answers `422` (nothing processed) and
-//! the next pin is tried, so a new app works with an old hub. Once a hub answered under an ML-KEM key, this transport
-//! never wraps to an X25519 key again: a `422` from whoever sits in between cannot downgrade it.
+//! ML-KEM-1024 only (issue #20, `oyip::net::ohttp`, pure post-quantum): this client never wraps to an X25519 key, and
+//! a config of any other KEM given to it is dropped. Hubs keep serving their X25519 key (id 1) for apps from before;
+//! a hub that does not hold the pinned key answers `422` (nothing processed) and the next pin, the spare, is tried.
 
 use crate::net::{Response, Transport};
 use oyip::net::{api, limits};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// The OHTTP key configs apps pin, per hub (`yo-hub ohttp public`): the one in use first, then the spare.
-/// The hub holds the private key in use (key id 1); the spare (key id 2) stays offline until a rotation.
-pub const PINNED: &[(&str, [&str; 2])] = &[
+/// The ML-KEM-1024 OHTTP key configs apps pin, per hub (`oy service-keys public SEED_FILE [--spare]`): the one the
+/// hubs hold (key id 3) first, then the spare (key id 4), offline until a rotation.
+pub const PINNED: &[(&str, &[&str])] = &[
     (
         "hub.justyo.app",
-        [
-            "AQAg_zAjtMn6p4tcnHm8nuP7Uuf0KUxuWKxjOaEE-jiA8SYABAABAAE",
-            "AgAglUWOVedJ-uCGXmHyh_FMTWJ4-z_KX37XsT_uOuM2CwcABAABAAE",
+        &[
+            "AwBCxiInfEqm_-TF_uoPwAhUc9c0wZpqHwIVrMEvxREXYfBeGcJNhwh1-kid0bRMuBpLrhGyYAytw6ZaWQixcdQspZIhrZVgDoBo0dccibmxfakD9JYQEcplzrtChKZV2zGyzciwyaOfi5hZ0xFkZ0C5dbpXKtKjBBWQo6owGaAP94ljvvgodfeTPEpPAhwklqNeGimIvNYqFgkhlqk-vShKjWWSDRGGHezAt_KxsEBnhPjDGuQ-eCFDQBiifhbJmIZ_QTtZ7XiUQoyXn9VUFwmwp3kDrmSxD6y2nkQ1jxmaFjQ4bpzFd3VYPdxsltWNPNzLP7hB4VCymBdh5mBMxCmCB5cjTsKc4bF0i-kDTYWqhBURSiyWf6dbI3V4TEZoLZqgWrFQjqjGlkQ0OOLBzbRgJ-uWcONjaDUQNoGkvnp1JnBdF0UZtUpATiacz7tujnNKuTJC5_yU50KQzqbOgiGVWVaOrHMHeTgtizIlsbC91DUMldrLw-NeBPcRxzkclmVNO2luFFVJUwg2i_PNJwSb-bhqKLPEaeLMbxGr35wS3PavEbEcChAn6BFNPfcSfSh-wlozL9ZlT8wb0OmWA2Bj3qBKbnNNilpJWit-i4TEMACsKIGvYSDOjNBi87CAW4aiZWrHFPpmqxRGW2SmuFEmgLhM4uNMC4egaoEhXDcuA5eZhAqx-GFniTEQRJBKe4gMExlSL_tHYvF3W7MKo4sDrCcHZPuV7kh7d6cD82AixYYN2SjGpsG-b1gRyNu54kGpjgyf8xWcEEa2PhewsOFqiFgClcNfpTRrUXCXT2Y5vfqJlDxyQUECTLzFqcM9eKFVPPceT-yyRSId-mm5fucCecw4M9WoR4JmAIFOTVd3V2a-BXYOgQdyYAyruLyMTMc0ypckmYaBBTgYh_ZMdiA2xKxyE7SyjJOMG9WhEZbLIOEkLxIizvp-IdVxXCBMRCg7iXZ1swApI7AaMeVg1jjKozKxNKq9mwhWB8p-N0VOBLimadLMorugVggXHKgsMreYitSjJvuPIAU2kaosSSFMGCK17rMtB2Vm3WeeVntMOoKN5pLJhjEKnwXAr1TGDyZgueYNNCakyyaWPVyZCwJ5Zfaau8tEwEsamJhlYaohY7AAuCYXa3p753URVWC2AYQrh3WUfVMvv5iHjny9EdZxOFkJmtq0GgiWDrwnGVE5iyd5jzVFiSQ9KiIdk5Yf0liGVtS24jI7saVbo5AD0YWeqIeQQHZfO9QGXzSOYitbu9Qa_7yL2wpTl_dI7ipMD0kdDRWNsNAOhvCeSWhCEXUikxDK5WiS2KNfn_MGXEkaxaRHZ0AaJCvMtXt4NbOlzpuG9xWvivQ1UCYnVtMTlQOGX8Cxm9gSHVlYakuikemL3hhaguGJvAyaFZR6D9BGWXZma6zO-qyAGhxc88OLSKuOTNFPdEpWjjtyVWCmKlWt7hd9EuOJavx3mDNLXDFMZ1BCmqNOAVN2V6qQQxZIkwUEmZIjY2sQbrtgz3fCbXplvjSpyDY2pWQ7eaLL3Wyi2RLDhPiIGXihFpE2xfpvN2KKCEkA0cxmzdux-rl7TLuW18Qj-WLMVopeQZSC3HkG1GeM6StMw_oayeNzlpOeCKADf2eI0TuRZBk5hlAwHLZsyFA_qJK5yrGSsdE5h1shwmGtDwxHd6gBtNKXn8VvDRqOm8gIiaJ9VFJOoeJ1NycwHipMR3ybfpuELkOYv4el-KCmNwixGrszxnJON4ZZ2JJT9QCSDXlYC4qEKjw-srxDdfWp0VqxYyy1voddH8xq2bNuf6QREFsa09UaAzGM8oRUDbsx57IxsQCxhOHEJpiUmRs0m_JkX1tWk4SCHKU5oHmvJzuR34Y996iV-PsmWetPeIJAIPJxoSgyj8FQdRY0IbiJIwEmHQE6ayBFofNNaokFfOsROpJpYdUsRWR-YJAY0NgcGcJNv0NuxiEzh4WHBoxr0pkW-wZ47iyrXvGEzVul4pVxJShnRtLE1QFTl1EAmErMfjAbfXA8h-W0svCOakleFol0FZsxpgEI6IK6rYkq3Ag0ujno8-WUcdBoXHFgtLDukYnuuFHMkfbQKplQQfMABAABAAI",
+            "BABCtWhYTdezFCN7AzNSukxRTJmGcCWxAQmTzFAUqrV5zCuQhmvDsQtOeOauwsUPonCFC0ujjyli2iu9JuCNabiHpmgZJpthg0OF1UJJepSS4It2indJoSYuUJAYk5wxJ7BHMkON11A8ghyTCAAQZlxV_xZq3UK-Vqg__VUWG-MTWcAwGxWmFgNpQXU5WhOGbFS8ZNxtVay-P4QD8wSbUgQChfpnlvY1MwWYUKwCAmezOEMG0-g3zbGRiDAFZkFZjTly-ows8AF3TDMD5RaRW3F9PThSxKZZicjBD4F5YDUhTMhkqDRdj_W-2uld-lm9YwQnDJBMrxENQ_SYd6c1NKRyh7qp0qdYI0xEHuIc4Si62zQ1NsWLCrkliAKh6iqzVwnMGCcbkdp3ucuV_dUUVFuxIDEd2LtYz5yIpshnkJzHvLwPWZZ6y2QdhUKBHkkr2fShw9MDxdUaU3OBcyKCOSoG22i731Aew2WuCFJ8a-stZYg42ZJ6UGMDugIb1PeEbEFGjwDB5wpfHeQzarkmFABe88Sj3nd3KMKta0GkfTVYpTun_PCG-MSI51l57vCgKYZ1cvEqFCFTWTTKoKowtbHHsfQk8rWP3UQ1jNIYDVtUKIZ00OeI7ElU0ZiGqOh5ybrCaSvMTCNLA5mkdxArarJR22prRYsrl0o-cjBfDEInoeGEPNQUjJpr8LItmLXBCTkmfYdhbXSN3IVm0CXPTcIXtlIHBSHJvyR8YBRpmfIioAYsawSOF5dXl7VBHtoycaybbzBu1wGAzDNIBkRaEtMiOEqDJuIAh9kIN4LCn1tiL9NaloiXLTViu7Cgt7CVgSqPiHe09qIZECJvirYgL2dLx0g-KifN9klQnRcowQS8XXu_qilZ8bo8hUadSBLG05Q_EjUYJNo2vkkUY2pr2zTKu4MWeONM_KKw8dxdNazCpsIq_WUpxghwfRFl4UOX2KWeXKESftm6Zvie0uNlUlQ4biAaAKCDjICoI7Qb8KvHr4loV0Ky5bRQv5O_kAE6RBtDlfaEdrjLrWgG-hYa4BFE_qwX1TW6OlFXYZGy_nGNo0UZsNOM0EKlLLEpxth-w9REwcWdtamYBGchmKGkw9sferJqVTmVtWhm7RGP9BSp7AzDV4B-30K0i_wZ4ItsXOPJc7EKCKN08UMIuEKdhuOErMUtTLO-NEZWEdY22FBtrCSkB9O3BqN_LJUARaGUWgAAmVqOMpOKpUWpxTWW9kcyIYJ92Kpajmynl7hZkydkDWoVyPgDsAjKsycJKhZtI-oKK8tjZ7GZ-pQk4eB15SQlGGnCO4WHocfE2UyUVswmfDQdHEBct4hz_fO-BldYS9xfF0Gd0vkuHYmFspoYLdUjQidPNmu2w2EO9bwfyzoMBRjIH-eKUPJ4n1DL1qwZOtSXQoBU7uWKIUAhtniEllAEiMtWBFtPlykyIcp8G2E_I9lviuF5iYy7TqIpBNlU2EwEp4ROiVKCzwC-orMcADCykhYkfVwYxUxAsyV5htoW2jGnZSh7XSKNlSllgetmBVYC8vIXM1wQSJsdZ_jIoLYuHZZA0dsSyKVLA2V_5grKT2I-zhS-U-Z5qdNeIwARK5IYKrFAyuedXjSlSmA05TBztwa2zSSh0JErUbzHb2JFw_tG1zS2JxlJ8aWwuCaY97iqJahox-xjL8aKdXFJmWtqlCllTclaxDZu8ZBx5bvGRFKkbjx54eNI9sXFyoeGwIGMtiNaRItczpU2Xup2f8GE3AR2giewwirJj4ObudpZzoSdW2ySuraZfzyNq8Uvm5aq-yQrz9TMdryw-ZN5MdJdf4GASvyhgdWSDbcAynl7eVap1JZVK_VB6sZ1cEquo8BVaeJUhgiW_qoL_RXPhpo86ixj1ugFdvSDKYu5MtgIRMm55BiAv0lXE_Kix5AOgQHE9kl0C4QQ16cZtkhTtaNW5LcQTxennNQvhXYwq-w7PMaSgYZYxUhypIkTJtNzJcKq8Us3rpquLURqoCyMe0S3-QKSf-gxZkvD5HdZxZrCE2YgS3UnnpgO-FWBL4iBqAg9VW-XqewQvcW_A9fvQBoKDCdWYjvGvTUiIa9JXXjs988ABAABAAI",
         ],
     ),
-    (
-        "dev.justyo.app",
-        [
-            "AQAgc4Nmtb9Xetv3JRWgyK84H-y3a_Laq66Y7BxAhcw3oXAABAABAAE",
-            "AgAgGWGVbRyIX8vtfoUSd_8t9HhZpE0iOsZIUia7LfkL3VoABAABAAE",
-        ],
-    ),
+    ("dev.justyo.app", &["AwBCqqcjSZTLtCx-GWGJ8di08wkIPItastFnQoS1XfVxNeht2_Szv_w7gKduDzQHM-JmhWsODWKVjauWSgmlR8UJX6gZxOmha_KTCdXLD6ioZFofseVHO9Z4VlZEsYpBYSG5TkarRvXHdoeFNOwHoKqwSit7VBY43NUDShl0vFQfO9sWFEcaguxJUMGtxsCSpiJEZIN5iokMGDptolKqatZhVnJ9SUxksYJ71lZpRoA8dTkgA0U9qqV7aKob9JTJEGnKcnkiSMBYROQ3-xCnAsFRglQKr5efoKsvzDtB0TuXRlc7b0tiA8Wo4Twej5gBN7epTZtH3oynpfC7ROibcSEzzWoHRlEwKIaWpXTLnUbK63CY9_KFttwxdCII0xchfiNJTPrL8bagRCmRn5KNbnQFcEiLnWaZgvBLdzcegJFSw1eQ7EGmoGS1yKvCHxxaVtXEdqNm_buEzQR-4fidibkIyaGz_ysWEcRxjHVFhbsfsUSzb7OH46K0AMljERG6drw9wArGYXNjJdse-aY6_nRrBdt54jxS3jo4JYWJzTWnJ7aO4heT5GxF4vqK0qu72mEIaUiMpkQGk5PKyPqRWnvEo1pWKIgCc4DI96jAZ_q3vhREDdO8apQnWqQvITqMpGJbGxenfyGVtkSWz9UxIrZmLjkAyEUsTStpfWmE2tBytTtjPPswv_VwPeIWssyg-UrEg7c6K2wKezc7pWiGWxus2alHJqKJBDl74eRaK2kpi0UYMlEH30h-SSqXFJsy68SuW0ZXxUakwXEdkkcQRUKYPiSJ2LQ_NTgJcWO3ugUH_dbNufayslNDR_pci7ZULPuo7AF-J3pI7CxB3gtK49ESrwBwQXLBu4PPAvhL2ecshnEwLYwIiSkJB6gi99RtoQpgxBdvrJwpNVSEd4pzLXww_jmmENGMhNyJ-rAG2Yoql3s3gsUimMqmV0BEQCi5LTwGGHa8crEVu6gGYkE1SukEr5GBkWFQMee3TFAu8TVEUSnITAk9r_mtl7sCwsSyDfuV0LSlkzsDOMiVuyWRO7Y9WksWoCVTMnRjFUkLajyNDekcmRAbSDfH8li97uSB_LO5UyoG-PVT5trA3YWD6uTBbupc8kcZbHIXPcSbiOUOPlXIdNkcLuuh5fDHUYwePCsdklVZspLOz7GJHBFBY5ZGirVX8Cu5ormQiog_s2K0yRIYnHe5bFg1JfS6sPgg-AcvlMOZCAPN6vnCOwpcVeLND-dhtLKUGSvIMSqRs_kAVoopF7kWoqRDxjMjAmEoQmvGG2Ml3fs81HA2yToeU2cxe3Y0UUMlBMgHAIlKIrbLoUTOt2NwOkV7HhxlFjSSbkFauHuouOuLSohCrMpJvjlLYKhSLsh2vER36uSqO9UqRMQ3gDM39HoReLsnXfrOz_oVsSp7C0VILTFc4mWomesKA0VM8rXA7BaWoxO6U0OqI_q7F8Y3j2YbDuUH3UGnUiJvZaUst2O4CYR6wkQAHupUB8kYh7IffMiDx_Nh_IpfICoLUBWLopBNHNU2LyRUvBti0AW5GxEdfLwLybd5VlInu_QXxFI9KXqaEjDF7ERx4hwFIgBbUQqsRaW8RmkNSughv_ltkiCCcMmrOhhKecyASuEai6EzfkIUsuAx2OwhHRS7-ukaXAJmEOgWdhZIE-C6a4eY9PmtNfBVaHRZL9RaDhPKNbFR08wY72KDlWk0LdquhniXbRRqSsxKyiGTGCOHQtA61-QkTLswEuhxwirMFVl9UpeDyKSRJ-egFiIh18CsZzM9H_ihw9tL8ai30oCFDhq3KmeUM8Q8xaq3x1eD3fZv9naYJANVu_KQtWKl3nm8BcKoJuK4NXQ7RwFfzZs3yqk5yLh9yftOnuVacvfJURrMVAFwuJqxgwR3JrpAbwMgNWMbsbWfVRgAm9IAa6Jn15lU9-FW80eS7aU9lud2HIpsmnRux-Ju5sZZUCUhrEZpoWsK57tWKtbKvAOWuXUMibSifyFpntRoRuEZB7xVTkGrEoDDJFcb83WjN9QkEJkzwza9-Ry0TUbHa6apGoGulBIbocyqOIlUc-ebs0HNJmGFUPFDb4dIuyFKRy3ItYEABAABAAI"]),
 ];
 
-/// The ML-KEM-1024 OHTTP key configs apps pin, per hub: the service seed's (key id 3) and the spare seed's (key id 4),
-/// as `oy service-keys public SEED_FILE [--spare]` prints them. Pinned here once the operator made the seeds and the
-/// hubs hold the key (`YO_OHTTP_PQ_KEY_FILE`); until then the X25519 pins above serve alone.
-pub const PINNED_PQ: &[(&str, &[&str])] = &[];
-
-/// The pinned configs of a hub's host, decoded, ML-KEM-1024 first; none for a hub not listed.
+/// The pinned configs of a hub's host, decoded; none for a hub not listed.
 pub fn pinned(host: &str) -> Vec<Vec<u8>> {
     let host = host.trim_start_matches("https://").trim_start_matches("http://").split(['/', ':']).next().unwrap_or("");
-    let pq = PINNED_PQ.iter().filter(|(h, _)| *h == host).flat_map(|(_, configs)| configs.iter());
-    let x25519 = PINNED.iter().filter(|(h, _)| *h == host).flat_map(|(_, configs)| configs.iter());
-    pq.chain(x25519).filter_map(|c| oyip::unb64(c).ok()).collect()
+    PINNED
+        .iter()
+        .filter(|(h, _)| *h == host)
+        .flat_map(|(_, configs)| configs.iter())
+        .filter_map(|c| oyip::unb64(c).ok())
+        .collect()
 }
 
-/// A pinned key config, by its KEM.
-enum Pin {
-    MlKem(Box<oyip::net::ohttp::Config>),
-    /// X25519 (or a config that does not decode: its request fails as before).
-    X25519(Vec<u8>),
-}
-
-impl Pin {
-    fn new(config: Vec<u8>) -> Pin {
-        match oyip::net::ohttp::kem_of(&config) {
-            Some(oyip::net::ohttp::KEM_MLKEM1024) => match oyip::net::ohttp::Config::decode(&config) {
-                Ok(config) => Pin::MlKem(Box::new(config)),
-                Err(_) => Pin::X25519(config),
-            },
-            _ => Pin::X25519(config),
-        }
+/// An ML-KEM-1024 key config; none for any other KEM or one that does not decode.
+fn mlkem(config: &[u8]) -> Option<oyip::net::ohttp::Config> {
+    match oyip::net::ohttp::kem_of(config) {
+        Some(oyip::net::ohttp::KEM_MLKEM1024) => oyip::net::ohttp::Config::decode(config).ok(),
+        _ => None,
     }
 }
 
 /// How long a pin a hub answered `422` to (a key it does not hold) is skipped while another remains.
 const REFUSED_FOR: Duration = Duration::from_secs(3600);
-
-/// What opens one answer, by the kind of key its request went to.
-enum Opener {
-    MlKem(oyip::net::ohttp::ClientResponse),
-    X25519(::ohttp::ClientResponse),
-}
-
-impl Opener {
-    fn decapsulate(self, answer: &[u8]) -> Result<Vec<u8>, String> {
-        let opened = match self {
-            Opener::MlKem(opener) => opener.decapsulate(answer).ok(),
-            Opener::X25519(opener) => opener.decapsulate(answer).ok(),
-        };
-        opened.ok_or_else(|| "ohttp: the answer does not open".to_owned())
-    }
-}
 
 /// A round trip's bucket (spec 4.1, round trip): 0 < 50 ms, 1 < 100, 2 < 200, 3 < 400, 4 beyond.
 pub(crate) fn rtt_bucket(ms: u128) -> u8 {
@@ -119,37 +83,30 @@ pub struct Ohttp {
     rtt: Mutex<Rtt>,
     signed: Arc<dyn Transport>,
     anonymous: Arc<dyn Transport>,
-    /// Pinned key configs (`application/ohttp-keys` items): ML-KEM-1024 first, each kind in the order given.
-    configs: Vec<Pin>,
+    /// Pinned ML-KEM-1024 key configs (`application/ohttp-keys` items), in the order given.
+    configs: Vec<oyip::net::ohttp::Config>,
     /// When the hub last answered `422` to each pin (it does not hold that key).
     refused: Mutex<Vec<Option<Instant>>>,
-    /// The hub answered under an ML-KEM key: no X25519 key from now on.
-    pq_answered: AtomicBool,
     /// How far the hub's clock is from this device's (ms), as its last `503 clock` told: the `Date` is the hub's time.
     offset_ms: AtomicI64,
 }
 
 impl Ohttp {
     pub fn new(signed: Arc<dyn Transport>, anonymous: Arc<dyn Transport>, configs: Vec<Vec<u8>>) -> Ohttp {
-        let mut configs: Vec<Pin> = configs.into_iter().map(Pin::new).collect();
-        configs.sort_by_key(|pin| matches!(pin, Pin::X25519(_)));
+        let configs: Vec<_> = configs.iter().filter_map(|c| mlkem(c)).collect();
         Ohttp {
             signed,
             anonymous,
             refused: Mutex::new(vec![None; configs.len()]),
             configs,
-            pq_answered: AtomicBool::new(false),
             rtt: Mutex::default(),
             offset_ms: AtomicI64::new(0),
         }
     }
 
-    /// The pins to try now, in order: ML-KEM first; none of X25519 once an ML-KEM key answered; one the hub refused
-    /// within the hour only if nothing else is left.
+    /// The pins to try now, in order; one the hub refused within the hour only if nothing else is left.
     fn order(&self, now: Instant) -> Vec<usize> {
-        let pq_answered = self.pq_answered.load(Ordering::Relaxed);
-        let usable: Vec<usize> =
-            (0..self.configs.len()).filter(|&i| !(pq_answered && matches!(self.configs[i], Pin::X25519(_)))).collect();
+        let usable: Vec<usize> = (0..self.configs.len()).collect();
         let refused = self.refused.lock().unwrap();
         let fresh = |i: &usize| refused[*i].is_none_or(|at| now.duration_since(at) >= REFUSED_FOR);
         let (mut order, later): (Vec<usize>, Vec<usize>) = usable.into_iter().partition(fresh);
@@ -189,29 +146,15 @@ impl Ohttp {
         body: &[u8],
     ) -> Result<(Response, Vec<(String, String)>), String> {
         if self.configs.is_empty() {
-            return Err("no OHTTP key pinned for this hub".into());
+            return Err("no ML-KEM-1024 OHTTP key pinned for this hub".into());
         }
         let started = Instant::now();
         let message = encode_message(method, path, headers, body, self.date())?;
         let outer = [("content-type".to_owned(), api::OHTTP_REQUEST_TYPE.to_owned())];
         for i in self.order(started) {
-            let (request, opener) = match &self.configs[i] {
-                Pin::MlKem(config) => {
-                    let mut plain = message.clone();
-                    plain.resize(limits::ohttp_pq_request_padded(plain.len()).ok_or("request too large")?, 0);
-                    let (request, opener) = config.encapsulate(&plain).map_err(|e| e.to_string())?;
-                    (request, Opener::MlKem(opener))
-                }
-                Pin::X25519(config) => {
-                    let mut plain = message.clone();
-                    let padded = limits::ohttp_padded(plain.len(), limits::OHTTP_REQUEST_OVERHEAD);
-                    plain.resize(padded.ok_or("request too large")?, 0);
-                    let client =
-                        ::ohttp::ClientRequest::from_encoded_config(config).map_err(|e| format!("ohttp: {e}"))?;
-                    let (request, opener) = client.encapsulate(&plain).map_err(|e| format!("ohttp: {e}"))?;
-                    (request, Opener::X25519(opener))
-                }
-            };
+            let mut plain = message.clone();
+            plain.resize(limits::ohttp_pq_request_padded(plain.len()).ok_or("request too large")?, 0);
+            let (request, opener) = self.configs[i].encapsulate(&plain).map_err(|e| e.to_string())?;
             let wrapped = started.elapsed();
             let response = line.request("POST", api::OHTTP, &outer, &request)?;
             let answered = started.elapsed();
@@ -221,11 +164,8 @@ impl Ohttp {
                     if !long_poll && request.len() <= 16 * 1024 && response.body.len() <= 16 * 1024 {
                         self.rtt.lock().unwrap().pending = Some(rtt_bucket((answered - wrapped).as_millis()));
                     }
-                    let pq = matches!(opener, Opener::MlKem(_));
-                    let plain = opener.decapsulate(&response.body)?;
-                    if pq {
-                        self.pq_answered.store(true, Ordering::Relaxed);
-                    }
+                    let plain =
+                        opener.decapsulate(&response.body).map_err(|_| "ohttp: the answer does not open".to_owned())?;
                     self.refused.lock().unwrap()[i] = None;
                     if crate::timing::on() {
                         crate::timing::note(&format!(
@@ -259,21 +199,6 @@ fn wall_ms() -> u64 {
 /// The hub's time an inner `503` tells: the request's `Date` was outside its window, nothing was processed (spec 4.1).
 pub fn clock_told(response: &Response) -> Option<u64> {
     (response.status == 503).then(|| oyip::net::request::clock_of(&response.body)).flatten()
-}
-
-/// A request as Binary HTTP with its `Date` (spec 4.1: replay), zero padded so that wrapped to an X25519 key it fills
-/// a bucket.
-pub fn encode_request(
-    method: &str,
-    path: &str,
-    headers: &[(String, String)],
-    body: &[u8],
-    date: SystemTime,
-) -> Result<Vec<u8>, String> {
-    let mut out = encode_message(method, path, headers, body, date)?;
-    let padded = limits::ohttp_padded(out.len(), limits::OHTTP_REQUEST_OVERHEAD).ok_or("request too large")?;
-    out.resize(padded, 0);
-    Ok(out)
 }
 
 /// A request as Binary HTTP with its `Date`, not yet padded.
@@ -386,16 +311,23 @@ mod tests {
     }
 
     #[test]
-    fn the_pinned_configs_decode_with_the_suite() {
-        for host in ["hub.justyo.app", "https://dev.justyo.app/"] {
+    fn the_pinned_configs_are_mlkem_1024_only() {
+        for (host, n) in [("hub.justyo.app", 2), ("https://dev.justyo.app/", 1)] {
             let configs = super::pinned(host);
-            assert_eq!(configs.len(), 2);
-            for config in configs {
-                assert!(::ohttp::ClientRequest::from_encoded_config(&config).is_ok());
-                // Key id, X25519 (0x0020), its 32-byte key, one suite: HKDF-SHA256 (1), AES-128-GCM (1).
-                assert_eq!((config.len(), &config[1..3], &config[35..]), (41, &[0, 0x20][..], &[0, 4, 0, 1, 0, 1][..]));
+            assert_eq!(configs.len(), n, "{host}");
+            for config in &configs {
+                assert!(super::mlkem(config).is_some(), "{host}: an ML-KEM-1024 config");
             }
+            // The hubs' key (id 3) first, then the spare (id 4).
+            assert_eq!(configs.iter().map(|c| c[0]).collect::<Vec<_>>(), [3, 4][..n].to_vec(), "{host}");
         }
         assert!(super::pinned("example.org").is_empty());
+    }
+
+    #[test]
+    fn an_x25519_config_is_never_used() {
+        // A config of the X25519 kind (key id 1, KEM 0x0020): dropped, so the transport has no key at all.
+        let x25519 = oyip::unb64("AQAg_zAjtMn6p4tcnHm8nuP7Uuf0KUxuWKxjOaEE-jiA8SYABAABAAE").unwrap();
+        assert!(super::mlkem(&x25519).is_none());
     }
 }

@@ -2585,7 +2585,6 @@ dependencies = [
  "httpdate",
  "libsignal-protocol",
  "ml-dsa",
- "ohttp",
  "oyip",
  "proptest",
  "rand 0.9.5",

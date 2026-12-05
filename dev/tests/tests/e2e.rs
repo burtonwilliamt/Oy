@@ -79,10 +79,9 @@ fn http(url: &str, app: &'static str) -> Arc<Http> {
     })
 }
 
-/// `client`, every request wrapped in OHTTP to the hub's test key, as the apps send them (spec 4.1).
+/// `client`, every request wrapped in OHTTP to the hub's ML-KEM-1024 test key, as the apps send them (spec 4.1).
 fn ohttp_client(url: &str, name: &str, zk: &[u8]) -> Client {
-    let config = oy_hub::ohttp::key_config(oy_hub::config::TEST_OHTTP_KEY_ID, &oy_hub::config::TEST_OHTTP_KEY);
-    let ohttp = oy_client::ohttp::Ohttp::new(http(url, "demo"), http(url, "demo"), vec![config.unwrap()]);
+    let ohttp = oy_client::ohttp::Ohttp::new(http(url, "demo"), http(url, "demo"), vec![pq_config()]);
     client_over(Arc::new(ohttp), name, zk)
 }
 
@@ -199,47 +198,39 @@ fn a_yo_through_ohttp_while_the_hub_clock_is_minutes_off_arrives() {
     }
 }
 
-/// Issue #20, the OHTTP transition: old and new clients, old and new hubs, on the one endpoint `/v1/ohttp`.
-/// A new client (ML-KEM-1024 and X25519 pinned) uses ML-KEM with a new hub, 3 KiB the smallest request; an old client
-/// (X25519 only) keeps working with it; and a new client with an old hub (X25519 only) is told `422` once and goes
-/// on with X25519 without asking the ML-KEM key again each time.
+/// Issue #20: the client wraps to ML-KEM-1024 only. Given an X25519 config beside it, it never uses it: every request
+/// goes to the ML-KEM key (3 KiB the smallest), Yos go both ways. A hub without the ML-KEM key answers `422` and the
+/// client fails rather than falling back to X25519.
 #[test]
-fn old_and_new_clients_and_hubs_talk_over_ohttp() {
+fn the_client_wraps_to_mlkem_only() {
     let pq = oy_hub::config::TEST_OHTTP_PQ_KEY_ID;
-    let x25519 = oy_hub::config::TEST_OHTTP_KEY_ID;
-    let classic = oy_hub::ohttp::key_config(x25519, &oy_hub::config::TEST_OHTTP_KEY).unwrap();
+    let classic =
+        oy_hub::ohttp::key_config(oy_hub::config::TEST_OHTTP_KEY_ID, &oy_hub::config::TEST_OHTTP_KEY).unwrap();
 
-    // A new hub: both keys.
     let (url, zk, _) = hub_handle();
-    let (mut new, new_line) = pinned_client(&url, "NEWNEWNEW", &zk, vec![classic.clone(), pq_config()]);
-    let (mut old, old_line) = pinned_client(&url, "OLDOLDOLD", &zk, vec![classic.clone()]);
-    new.send("OLDOLDOLD", Demo::Text("from new".into())).unwrap();
-    until(&mut old, |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "from new"));
-    old.send("NEWNEWNEW", Demo::Text("from old".into())).unwrap();
-    until(&mut new, |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "from old"));
-    let (new_seen, old_seen) = (new_line.take(), old_line.take());
-    assert!(new_seen.iter().all(|(id, len, status)| *id == pq && *len >= 3 * 1024 && *status == 200), "{new_seen:?}");
-    assert!(new_seen.iter().any(|(_, len, _)| *len == 3 * 1024), "the smallest ML-KEM bucket: {new_seen:?}");
-    assert!(old_seen.iter().all(|(id, _, status)| *id == x25519 && *status == 200), "{old_seen:?}");
-    assert!(old_seen.iter().any(|(_, len, _)| *len == 1024), "the old client's smallest bucket: {old_seen:?}");
+    let (mut a, a_line) = pinned_client(&url, "MLKEMAAAA", &zk, vec![classic.clone(), pq_config()]);
+    let (mut b, b_line) = pinned_client(&url, "MLKEMBBBB", &zk, vec![pq_config()]);
+    a.send("MLKEMBBBB", Demo::Text("one".into())).unwrap();
+    until(&mut b, |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "one"));
+    b.send("MLKEMAAAA", Demo::Text("two".into())).unwrap();
+    until(&mut a, |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "two"));
+    for seen in [a_line.take(), b_line.take()] {
+        assert!(seen.iter().all(|(id, len, status)| *id == pq && *len >= 3 * 1024 && *status == 200), "{seen:?}");
+        assert!(seen.iter().any(|(_, len, _)| *len == 3 * 1024), "the smallest ML-KEM bucket: {seen:?}");
+    }
 
-    // An old hub: X25519 only. The new client is told 422 for its ML-KEM key once, then uses X25519.
-    let (url, zk, _) = hub_with(|config| config.ohttp_pq_keys.clear());
-    let (mut new, new_line) = pinned_client(&url, "NEWNEWNEW", &zk, vec![pq_config(), classic.clone()]);
-    let (mut other, _) = pinned_client(&url, "OTHEROTHER", &zk, vec![classic.clone()]);
-    new.send("OTHEROTHER", Demo::Text("to an old hub".into())).unwrap();
-    until(&mut other, |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "to an old hub"));
-    let seen = new_line.take();
-    let refused: Vec<_> = seen.iter().filter(|(_, _, status)| *status == 422).collect();
-    assert_eq!(refused.len(), 1, "asked once: {seen:?}");
-    assert_eq!(refused[0].0, pq);
-    assert!(seen.iter().filter(|(_, _, s)| *s == 200).all(|(id, _, _)| *id == x25519), "{seen:?}");
+    // A hub without the ML-KEM key: refused, and nothing ever goes to its X25519 key.
+    let (url, _, _) = hub_with(|config| config.ohttp_pq_keys.clear());
+    let line = Recording::new(&url);
+    let ohttp = oy_client::ohttp::Ohttp::new(line.clone(), line.clone(), vec![classic, pq_config()]);
+    assert!(Client::register_username(Arc::new(ohttp), "NOKEYNOKEY", None, None, Push::none()).is_err());
+    let seen = line.take();
+    assert!(!seen.is_empty() && seen.iter().all(|(id, _, status)| *id == pq && *status == 422), "{seen:?}");
 }
 
-/// Once a hub answered under the ML-KEM key, a `422` to it (from whoever sits in between) never makes the client
-/// wrap to the X25519 key: no downgrade to the key a quantum attacker could open.
+/// A `422` to the ML-KEM key (from whoever sits in between) never makes the client wrap to an X25519 key.
 #[test]
-fn a_client_that_had_mlkem_answers_is_never_downgraded_to_x25519() {
+fn a_refused_mlkem_key_is_never_downgraded_to_x25519() {
     let classic =
         oy_hub::ohttp::key_config(oy_hub::config::TEST_OHTTP_KEY_ID, &oy_hub::config::TEST_OHTTP_KEY).unwrap();
     let (url, zk, _) = hub_handle();

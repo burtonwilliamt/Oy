@@ -90,8 +90,8 @@ fn http(url: &str, app: &'static str) -> Arc<Http> {
 
 /// Every request wrapped in OHTTP to the hub's test key, as the apps send them: the hub password goes only there.
 fn ohttp(url: &str, app: &'static str) -> Arc<dyn Transport> {
-    let config = oy_hub::ohttp::key_config(oy_hub::config::TEST_OHTTP_KEY_ID, &oy_hub::config::TEST_OHTTP_KEY);
-    Arc::new(oy_client::ohttp::Ohttp::new(http(url, app), http(url, app), vec![config.unwrap()]))
+    let config = oy_hub::ohttp::pq_key_config(oy_hub::config::TEST_OHTTP_PQ_KEY_ID, &oy_hub::config::TEST_OHTTP_PQ_KEY);
+    Arc::new(oy_client::ohttp::Ohttp::new(http(url, app), http(url, app), vec![config]))
 }
 
 fn ready(mut client: Client, zk: &[u8]) -> Client {
