@@ -440,8 +440,9 @@ fn legacy_app(
             "1 to 16",
         )?,
         add_devices: var("YO_ADD_DEVICES").as_deref() == Some("1"),
-        // The vault only from an [apps.NAME] section, never from the environment of before apps.
-        vault: false,
+        // The vault (spec 2.6) for the one app of a hub configured from the environment: `YO_VAULT=1` (a dev hub before
+        // its [apps.NAME] section); off without it.
+        vault: var("YO_VAULT").as_deref() == Some("1"),
         attest,
         play_keys,
         play_package: attestation
