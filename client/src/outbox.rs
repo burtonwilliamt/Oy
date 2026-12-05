@@ -419,6 +419,8 @@ impl<C: AppContent> Client<C> {
                         {
                             Ok(()) => {
                                 self.lookup_wait.remove(&item.user);
+                                // A device the pinned identity does not vouch for yet: its newer roster asked for.
+                                self.refresh_identity(&item.user);
                                 changed = true;
                             }
                             // The inbox could not be read first: the envelope waits like any "not now".

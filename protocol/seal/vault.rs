@@ -109,6 +109,15 @@ impl MailboxKey {
         self.0.encapsulation_key().to_bytes().to_vec()
     }
 
+    /// Bytes sealed to this key with `seal_to` under `label` and `aad`, `None` if they do not open.
+    pub fn open(&self, label: &[u8], aad: &[u8], sealed: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        let (ct, wrapped) = sealed.split_at_checked(MAILBOX_CIPHERTEXT_LEN)?;
+        let ct = ml_kem::Ciphertext::<MlKem1024>::try_from(ct).ok()?;
+        let shared = Zeroizing::new(<[u8; 32]>::from(self.0.decapsulate(&ct)));
+        let key = labelled_key(label, &shared, &self.public());
+        aead::open(&key, aad, wrapped).map(Zeroizing::new)
+    }
+
     /// The vault key sealed to this mailbox (`seal_key`), `None` if it does not open.
     pub fn open_key(&self, user: &UserId, mailbox_id: &[u8], sealed: &[u8]) -> Option<Zeroizing<[u8; 32]>> {
         let (ct, wrapped) = sealed.split_at_checked(MAILBOX_CIPHERTEXT_LEN)?;
@@ -118,6 +127,31 @@ impl MailboxKey {
         let plain = Zeroizing::new(aead::open(&key, &mailbox_aad(user, mailbox_id), wrapped)?);
         plain.as_slice().try_into().ok().map(Zeroizing::new)
     }
+}
+
+/// HKDF(ML-KEM shared secret, label ‖ SHA-256(public key)).
+fn labelled_key(label: &[u8], shared: &[u8; 32], public: &[u8]) -> Zeroizing<[u8; 32]> {
+    let mut key = Zeroizing::new([0; 32]);
+    hkdf(shared, &[label, &sha256(public)].concat(), &mut *key);
+    key
+}
+
+/// Seals `plain` to an ML-KEM-1024 public key: ciphertext ‖ ChaCha20-Poly1305 under HKDF(shared secret, label ‖
+/// SHA-256(public key)), `aad` bound. `m` and `nonce`: fresh random bytes. (Linking, spec 2.5.)
+pub fn seal_to(
+    public: &[u8],
+    label: &[u8],
+    aad: &[u8],
+    plain: &[u8],
+    m: [u8; 32],
+    nonce: [u8; 12],
+) -> Result<Vec<u8>, Error> {
+    let encoded = ml_kem::Key::<ml_kem::ml_kem_1024::EncapsulationKey>::try_from(public).map_err(|_| Error::Format)?;
+    let ek = ml_kem::ml_kem_1024::EncapsulationKey::new(&encoded).map_err(|_| Error::Format)?;
+    let (ct, shared) = ek.encapsulate_deterministic(&m.into());
+    let shared = Zeroizing::new(<[u8; 32]>::from(shared));
+    let key = labelled_key(label, &shared, public);
+    Ok([ct.as_slice(), &aead::seal(&key, aad, plain, nonce)].concat())
 }
 
 /// The key the vault key is wrapped under: HKDF(ML-KEM shared secret, "yo mailbox v1" ‖ SHA-256(public key)).
@@ -186,6 +220,14 @@ pub struct Contents {
     /// The doors the account has, as the devices know them: what the app tells the person (spec 2.6, backup status).
     #[serde(default)]
     pub doors: Vec<DoorNote>,
+    /// The account's profile key (zkgroup, spec 3.3) and its generation: a mutable field of the vault, new on a block.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "b64_option")]
+    pub profile_key: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub profile_key_gen: u32,
+    /// The devices' names, by device key (hex): only the account's devices read them; the hub sees ciphertext.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub device_names: std::collections::BTreeMap<String, String>,
     /// Fields of later versions, kept as they are.
     #[serde(flatten)]
     pub other: serde_json::Map<String, serde_json::Value>,
@@ -217,6 +259,7 @@ impl Drop for Contents {
         if let Some(key) = self.recovery_key.as_mut() {
             key.zeroize();
         }
+        self.profile_key.zeroize();
     }
 }
 
@@ -373,6 +416,25 @@ pub fn mailbox_well_formed(m: &Mailbox) -> bool {
         && m.public_key.as_slice().len() == MAILBOX_KEY_LEN
         && m.sealed_key.as_slice().len() == SEALED_KEY_LEN
         && m.verifier.as_slice().len() == verifier_len
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+mod b64_option {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
+        match bytes {
+            Some(bytes) => s.serialize_some(&crate::b64(bytes)),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
+        Option::<String>::deserialize(d)?.map(|t| crate::unb64(&t).map_err(serde::de::Error::custom)).transpose()
+    }
 }
 
 mod b64 {

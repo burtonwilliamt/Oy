@@ -140,7 +140,7 @@ impl<C: AppContent> Client<C> {
     ) -> Result<(api::LookupResult, Option<String>)> {
         let body = encode(&api::Lookup {
             handle: handle.clone(),
-            flags: flags | api::LOOKUP_USERNAME | api::LOOKUP_BOT,
+            flags: flags | api::LOOKUP_USERNAME | api::LOOKUP_BOT | api::LOOKUP_IDENTITY,
             except,
         });
         let nonce = self.hub_nonce();
@@ -159,8 +159,9 @@ impl<C: AppContent> Client<C> {
             _ => return Err(refused(&response)),
         }
         let answer = hub_signed(&self.hub_keys, nonce.as_ref(), api::LOOKUP, &body, &response.body)?;
-        let api::LookupBot { named, bot } = api::LookupBot::read(answer)?;
+        let api::LookupIdentity { bot: api::LookupBot { named, bot }, identity } = api::LookupIdentity::read(answer)?;
         crate::validate_roster(&named.found.devices)?;
+        self.check_identity(&named.found, identity.as_ref())?;
         if handle.kind == oyip::net::handle::KIND_USER && handle.value.as_slice() != named.found.user_id {
             return Err(Error::Protocol("the hub answered for another user"));
         }

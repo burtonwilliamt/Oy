@@ -195,6 +195,8 @@ impl<C: AppContent> Client<C> {
 
     /// The profile key into the storage, timed after the one there whatever the clock says, so a later key wins.
     pub(crate) fn store_own_key(&mut self) {
+        // The vault keeps the profile key too (spec 2.6): written with the next vault step.
+        self.state.vault_profile_due = self.state.vault.is_some();
         let value = self.state.profile_key.map(|key| oyip::b64(&key));
         let generation = self.state.profile_key_gen;
         let storage = &mut self.state.storage;

@@ -22,6 +22,9 @@ struct Link {
     until: u64,
     bundle: Option<Vec<u8>>,
     arrived: Arc<Notify>,
+    /// Link v2 (spec 2.5): the new device's ML-KEM-1024 key, which the old device fetches and checks against the
+    /// hash its code shows. Only for an app with the vault.
+    key: Option<Vec<u8>>,
 }
 
 /// The links open, by id.
@@ -53,9 +56,16 @@ pub(crate) async fn post_link(
     axum::extract::State(hub): Hubs,
     axum::extract::ConnectInfo(peer): Peer,
     headers: HeaderMap,
+    body: bytes::Bytes,
 ) -> Res<Response> {
     let app = enabled(&hub, &headers)?;
     hub.limit_expensive(peer, &headers)?;
+    // A v2 link's key: kept only where the app has the vault, else the body is ignored as before.
+    let key = match (app.config.vault, body.is_empty()) {
+        (true, false) if oyip::seal::vault::mailbox_key_usable(&body) => Some(body.to_vec()),
+        (true, false) => return Err(refuse(StatusCode::BAD_REQUEST)),
+        _ => None,
+    };
     let mut id = [0u8; 16];
     getrandom::fill(&mut id).map_err(|_| refuse(StatusCode::INTERNAL_SERVER_ERROR))?;
     let now = hub.clock_ms();
@@ -64,7 +74,8 @@ pub(crate) async fn post_link(
     if links.values().filter(|link| link.app == app.name()).count() >= MOST_OPEN {
         return Err(refuse(StatusCode::SERVICE_UNAVAILABLE));
     }
-    let link = Link { app: app.name().to_owned(), until: now + api::LINK_MS, bundle: None, arrived: Arc::default() };
+    let link =
+        Link { app: app.name().to_owned(), until: now + api::LINK_MS, bundle: None, arrived: Arc::default(), key };
     links.insert(id, link);
     Ok(oyip::b64(&id).into_response())
 }
@@ -94,6 +105,22 @@ pub(crate) async fn put_link(
     link.bundle = Some(body.to_vec());
     link.arrived.notify_waiters();
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /v1/link/{id}/key`: a v2 link's key, for the old device to check and seal to; `404` none.
+pub(crate) async fn get_link_key(
+    axum::extract::State(hub): Hubs,
+    axum::extract::ConnectInfo(peer): Peer,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Res<Vec<u8>> {
+    let app = enabled(&hub, &headers)?;
+    hub.limit_anonymous(peer, &headers)?;
+    let id: [u8; 16] = path_id(&id)?;
+    let now = hub.clock_ms();
+    let links = hub.links.lock();
+    let link = links.get(&id).filter(|link| link.until > now && link.app == app.name());
+    link.and_then(|link| link.key.clone()).ok_or_else(|| refuse(StatusCode::NOT_FOUND))
 }
 
 /// `GET /v1/link/{id}?wait=S`: the bundle, taken once (the link ends with it); `204` none within the wait.

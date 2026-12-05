@@ -96,7 +96,7 @@ Skeleton:   uppercase, NFKD, drop nonspacing marks, U+FE0E/F, skin tones, U+200D
 ```
 New names below the minimum get `400`: 8 clusters, or 4 with a valid attestation in `Register` (§4.2); the hub may set both (`YO_NAME_MIN_UNATTESTED`, `YO_NAME_MIN_ATTESTED`). Until the hub turns this on, the minimum is `YO_NAME_MIN` (default 3) for everyone. Name checks answer with `Yo-Name-Min`, the minimum for this caller. Existing shorter names still work. Reserved skeletons count as taken (`409`), and so does a new name a name rule of its app refuses (a word no name may hold, in any spelling: `p0rn`, `PornAnime`); the answer is the same, never naming the rule. Names held from before a rule stay their holders'.
 ### 2.3 Verification
-Users compare the safety number as 60 digits (`display_string`) or QR (`compare`). libsignal Fingerprint v2 covers both user ids and `🔐 account keys`, 5200 iterations. Verification survives a new device. A changed verified key warns; clients block sends until `confirm_identity`.
+Users compare the safety number as 60 digits (`display_string`) or QR (`compare`). libsignal Fingerprint v2 covers both user ids and `🔐 account keys`, 5200 iterations. Where both accounts have an identity (§2.6): version 3, each stable id being the user id followed by SHA-256 of its identity key, so a match also says both see the same identities; a v2 code does not match a v3 one. Verification survives a new device. A changed verified key warns; clients block sends until `confirm_identity`.
 ### 2.4 Recovery
 A recovered phone keeps the account and its verification. It gets a new device identity and starts fresh sessions. Without recovery it starts a new account. The `🔑 recovery key` and optional `🔐 passkey` each open `K`. It opens the sealed `🔐 account key`.
 ```mermaid
@@ -144,6 +144,8 @@ A signed-in device adds a new one by camera; no secret is ever shown, and nothin
 
 Without an old device, recovery (§2.4) remains. A device without a camera path (CLI) shows the `yo-link:` text to paste.
 
+**Link v2** (an app with the vault, §2.6): no X25519. The new device derives an ML-KEM-1024 key from 32 random bytes (HKDF "yo link v2 key", 64-byte seed) and posts its public key as the body of `POST /v1/link`; the hub keeps it with the link (`GET /v1/link/{id}/key`, anonymous). The code shows `yo-link2:<link id>.<SHA-256 of the key>`, as small as before. The old device fetches the key, MUST check its hash against the code, and seals `LinkBundle2 { username; UserId user_id; opaque account_secret[32]; opaque storage_key[32]; optional<opaque vault_key[32]>; optional<opaque admit[32]> }` with ML-KEM-1024 (`sealed = ciphertext[1568] ‖ nonce ‖ ChaCha20-Poly1305` under HKDF(shared secret, "yo link v2" ‖ SHA-256(key)), aad = link id, ≤ 4 KiB). For an account with a vault it opens an admit token for the bundle. The new device registers with it (`Yo-Admit`, `Yo-Password`), keeps the link key as its mailbox, opens the vault with the bundle's vault key and writes it under a new vault key with itself in the roster. A v1 link is refused for an account with a vault (it carries no admit token).
+
 ### 2.6 Vault and doors
 Status: behind the app's `vault` setting (`[apps.NAME] vault`, default off). A hub serves the routes below, and changes registration for an account with a vault, only for an app with it on; elsewhere they are `404` and nothing of this section applies. Apps migrate only once `/.well-known/yo-hub` names `"vault": true`.
 
@@ -186,6 +188,9 @@ DoorOpen { opaque username<V>; VaultState state; }
 - **Registration.** For an account with a vault the hub takes a device (§4.2) only with `Yo-Door: ID.TOKEN` of one of its doors or `Yo-Admit: TOKEN` (an admit token a signed-in device opened, one use, 10 minutes); the account key alone is `403`. `Yo-Password` sets the new device's hub password. A device in through a door then writes the vault under a new vault key with itself in the roster.
 - **Hub password.** Inside OHTTP a device MAY send `Yo-Device` and `Yo-Password` instead of `Yo-Time` and `Yo-Signature` (§4.1); the hub compares SHA-256 in constant time. Never outside OHTTP (`401`). The device auth key stays until the cutoff (§5.2).
 - **Siblings and linking.** A device without the vault key offers its mailbox key (`PUT /vault/mailbox`). A device holding the vault seals the key to it only if the signed roster lists that device without a mailbox (a sibling from before the vault), or the device is not listed and this device opened an admit token within 10 minutes (linking, §2.5).
+- **Contacts.** A lookup with flag 8 (`LOOKUP_IDENTITY`, with 2+4) answers `LookupIdentity { LookupBot; optional<IdentityProof { BoundIdentity identity; SignedRoster roster; }> }` (a hub before it: `LookupBot`). Clients pin another account's identity on first sight, as its account key, and from then on refuse a lookup without it, with another identity, with a binding to another account or user, or with a roster older than seen. Clients MUST NOT encrypt to, and MUST NOT take content from, a contact's device its latest roster does not list; a `409 Devices` naming one makes them look the contact up again.
+- **Profile key and device names** are fields of the vault: `"profile_key"` (base64url) with `"profile_key_gen"`, the newer generation winning (a block rotates it, §3.3), and `"device_names"` by device key (hex). The hub sees neither.
+- **Backup v3.** Once the vault holds, the device deletes the backup record (`DELETE /backup`, an account with a vault only) and writes none again; the doors replace it.
 - **Door fetch.** `GET /door/{id}` with `Yo-Door-Token`: anonymous, a failure `404` whatever failed, and it spends the address's expensive limit (§4.1).
 - **Backup status.** The vault notes its doors. A recovery key counts as safe once confirmed (typed back or its code saved), a passkey once made; the keychain door only "probably" (a cloud account signed in), confirmed once it opened the vault on another device.
 
@@ -476,6 +481,7 @@ Pinned clients MUST send `Yo-Nonce` and reject unverified answers (`Protocol`). 
 | `POST /attest` | signed | `Attest { platform, payload }` | `AttestResult { verdict }` | §4.2 |
 | `GET /attest/challenge` | – or signed | – | `AttestChallenge { challenge }`, or empty `204` when off | §4.2 |
 | `PUT /backup` | signed | `Backup` | `204` | §2.4 |
+| `DELETE /backup` | signed | – | `204`; `409` no vault; `404` off | §2.6 |
 | `GET /backup/{user id or locator}` | `🔐 door key` | – | record, else `404` | §2.4 |
 | `PUT /blobs/{id}?fetches=n` | signed by body hash | ciphertext | `201` | §4.3 |
 | `GET /blobs/{id}` | none | – | ciphertext, consumes no fetch | §4.3 |
@@ -507,6 +513,7 @@ Pinned clients MUST send `Yo-Nonce` and reject unverified answers (`Protocol`). 
 | `POST /vault/admit` | signed | SHA-256 of an admit token | `204`; `409` no vault | §2.6 |
 | `PUT /vault/password` | signed | 32 bytes | `204` | §2.6 |
 | `GET /door/{id}` | `Yo-Door-Token` | – | `DoorOpen`, else `404` | §2.6 |
+| `GET /link/{id}/key` | – | – | the v2 link's ML-KEM-1024 key, else `404` | §2.5 |
 | `GET /.well-known/yo-hub-key` | – | – | hub public key, 32 bytes | §4.1 |
 | `GET /.well-known/yo-trust-root` | – | – | `🔐 trust root` public key, 32 bytes | §4.1 |
 | `GET /.well-known/yo-zk-params` | – | – | hub `ServerPublicParams` | §3.4 |
@@ -518,7 +525,7 @@ opaque UserId[16]; opaque DeviceId[16];                  // hub ids, random
 struct { uint8 kind; opaque value<V>; } Handle;          // 0 user id, 2 username (UTF-8), 3 account key
 struct { uint8 platform; opaque token<V>; } Push;        // 0 none, 1 APNs, 2 APNs sandbox, 3 FCM
 ```
-- Other bodies: `net/api.rs`. The `/v1/help/*` support and crash endpoints are not part of OyIP. Lookup flags: 1 bundles, 2 `LookupNamed`, 2+4 `LookupBot`.
+- Other bodies: `net/api.rs`. The `/v1/help/*` support and crash endpoints are not part of OyIP. Lookup flags: 1 bundles, 2 `LookupNamed`, 2+4 `LookupBot`, 2+4+8 `LookupIdentity` (§2.6).
 - Inbox delivery: unsigned, or signed (request, identified, own user); headers `Yo-Copies`, `Yo-Devices`, `Yo-Access` or `Yo-Group-Send`.
 
 Status: `404` unknown · `409` devices changed or name/locator/blob id taken · `410` device replaced or account gone · `429` limit named in the body · `507` no room.

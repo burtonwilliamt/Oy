@@ -48,8 +48,26 @@ pub const BOT: &str = "/v1/bot";
 pub const LINK: &str = "/v1/link";
 /// How long a link stays open (spec 2.5): 10 minutes.
 pub const LINK_MS: u64 = 10 * 60 * 1000;
-/// The largest sealed bundle a link takes.
-pub const MAX_LINK_BUNDLE: usize = 1024;
+/// The largest sealed bundle a link takes (a v2 bundle carries an ML-KEM-1024 ciphertext, 1568 bytes).
+pub const MAX_LINK_BUNDLE: usize = 4096;
+/// `GET {LINK}/{id}/key`, anonymous: the ML-KEM-1024 key the new device opened a v2 link with (`POST /v1/link` with it
+/// as the body, an app with the vault, spec 2.5, 2.6); `404` none.
+pub fn link_key_path(id: &str) -> String {
+    format!("{LINK}/{id}/key")
+}
+
+/// Link v2 (spec 2.5): the bundle, sealed to the new device's ML-KEM-1024 key (`seal::vault::seal_to`, label
+/// "yo link v2", the link id as aad). For an account with a vault it carries the vault key and an admit token: the
+/// new device registers with the token and takes its place in the vault itself.
+#[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserializeBytes, TlsSize)]
+pub struct LinkBundle2 {
+    pub username: VLBytes,
+    pub user_id: UserId,
+    pub account_secret: [u8; 32],
+    pub storage_key: [u8; 32],
+    pub vault_key: Option<[u8; 32]>,
+    pub admit: Option<[u8; 32]>,
+}
 
 /// The path of link `id` (base64url).
 pub fn link_path(id: &str) -> String {
@@ -422,6 +440,31 @@ impl LookupBot {
     /// Also of a hub that does not know bots yet.
     pub fn read(answer: &[u8]) -> Result<LookupBot, crate::Error> {
         crate::decode(answer).or_else(|_| Ok(LookupBot { named: crate::decode(answer)?, bot: 0 }))
+    }
+}
+
+/// `Lookup::flags`, bit 3, with `LOOKUP_USERNAME | LOOKUP_BOT`: answer `LookupIdentity` (spec 2.6), the account's
+/// identity and its signed roster where it has a vault.
+pub const LOOKUP_IDENTITY: u8 = 8;
+
+/// The account identity and the roster it signed (spec 2.6): what a contact checks the devices against.
+#[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserializeBytes, TlsSize)]
+pub struct IdentityProof {
+    pub identity: crate::net::vault::BoundIdentity,
+    pub roster: crate::net::vault::SignedRoster,
+}
+
+/// The answer to a lookup with `LOOKUP_IDENTITY` too.
+#[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserializeBytes, TlsSize)]
+pub struct LookupIdentity {
+    pub bot: LookupBot,
+    pub identity: Option<IdentityProof>,
+}
+
+impl LookupIdentity {
+    /// Also of a hub that knows no identities (a `LookupBot`, or older).
+    pub fn read(answer: &[u8]) -> Result<LookupIdentity, crate::Error> {
+        crate::decode(answer).or_else(|_| Ok(LookupIdentity { bot: LookupBot::read(answer)?, identity: None }))
     }
 }
 

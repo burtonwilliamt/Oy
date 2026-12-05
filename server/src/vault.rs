@@ -135,6 +135,18 @@ fn stale(hub: &Hub, user: &UserId) -> Refusal {
     }
 }
 
+/// `DELETE /v1/backup` (spec 2.6): the backup v3 record of an account with a vault, whose doors replace it; `404`
+/// unless the app has the vault on, `409` an account without one.
+pub(crate) async fn delete_backup(State(hub): Hubs, Auth(device, _): Auth) -> Res<StatusCode> {
+    on(&device.app)?;
+    hub.db.fresh().await?;
+    if !hub.db.has_vault(&device.user_id)? {
+        return Err(refuse(StatusCode::CONFLICT));
+    }
+    hub.db.delete_backup(&device.user_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// `PUT /v1/vault/mailbox`: the signing device's mailbox key, for a vault holder to seal the vault key to.
 pub(crate) async fn put_mailbox(State(hub): Hubs, Auth(device, body): Auth) -> Res<StatusCode> {
     on(&device.app)?;

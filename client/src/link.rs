@@ -15,6 +15,9 @@ type Aead = hpke::aead::AesGcm128;
 
 /// What the text a new device shows starts with.
 pub const PREFIX: &str = "yo-link:";
+/// Link v2 (ML-KEM-1024, spec 2.5): the text holds the SHA-256 of the new device's key, the key is at the hub.
+pub const PREFIX_PQ: &str = "yo-link2:";
+const LABEL_PQ: &[u8] = b"yo link v2";
 const INFO: &[u8] = b"yo link bundle";
 const ENC_LEN: usize = 32;
 
@@ -25,13 +28,17 @@ pub struct Request {
     pub id: String,
     pub secret: [u8; 32],
     pub text: String,
+    /// Link v2: the key is ML-KEM-1024 from HKDF(secret), the text holds its hash.
+    pub pq: bool,
 }
 
 /// A link another device showed, read from its text: where and to whom the bundle goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Offer {
     pub id: String,
+    /// v1: the X25519 key; v2: the SHA-256 of the ML-KEM-1024 key at the hub.
     pub key: [u8; 32],
+    pub pq: bool,
 }
 
 /// What the old device handed over.
@@ -41,6 +48,19 @@ pub struct Linked {
     pub account_secret: [u8; 32],
     /// The storage key if it is not the one the account secret gives (an account migrated from the old keys).
     pub legacy_storage_key: Option<[u8; 32]>,
+    /// Link v2: the account, and for an account with a vault its vault key and an admit token (spec 2.6).
+    pub user_id: Option<[u8; 16]>,
+    pub vault_key: Option<[u8; 32]>,
+    pub admit: Option<[u8; 32]>,
+    /// Link v2: the new device's link key, kept as its mailbox (`Client::register_linked`).
+    pub mailbox_seed: Option<[u8; 64]>,
+}
+
+/// A v2 link's ML-KEM-1024 key from the request's secret.
+fn pq_key(secret: &[u8; 32]) -> (oyip::seal::vault::MailboxKey, [u8; 64]) {
+    let mut seed = [0; 64];
+    oyip::seal::storage::hkdf(secret, b"yo link v2 key", &mut seed);
+    (oyip::seal::vault::MailboxKey::from_seed(&seed), seed)
 }
 
 fn keys(secret: &[u8; 32]) -> (<Kem as hpke::Kem>::PrivateKey, <Kem as hpke::Kem>::PublicKey) {
@@ -62,16 +82,36 @@ pub fn start(transport: &dyn Transport) -> Result<Request> {
     let secret = crate::identity::random::<32>();
     let public = keys(&secret).1.to_bytes();
     let text = format!("{PREFIX}{id}.{}", b64(&public));
-    Ok(Request { id, secret, text })
+    Ok(Request { id, secret, text, pq: false })
 }
 
-/// Reads a link's text (`yo-link:<id>.<public key>`). Nothing is sent: the owner confirms first.
+/// Opens a v2 link (spec 2.5, an app with the vault): an ML-KEM-1024 key, posted with the link; the text holds its
+/// SHA-256 (`yo-link2:<id>.<hash>`), so the code stays small.
+pub fn start_pq(transport: &dyn Transport) -> Result<Request> {
+    let secret = crate::identity::random::<32>();
+    let public = pq_key(&secret).0.public();
+    let response = transport.request("POST", api::LINK, &[], &public).map_err(Error::Network)?;
+    if response.status != status::OK {
+        return Err(Error::Refused(response.status));
+    }
+    let id = String::from_utf8(response.body).map_err(|_| Error::Protocol("link id"))?;
+    id_bytes(&id)?;
+    let text = format!("{PREFIX_PQ}{id}.{}", b64(&oyip::sha256(&public)));
+    Ok(Request { id, secret, text, pq: true })
+}
+
+/// Reads a link's text (`yo-link:<id>.<public key>`, or v2's `yo-link2:<id>.<hash>`). Nothing is sent: the owner
+/// confirms first.
 pub fn offer(text: &str) -> Result<Offer> {
-    let (id, key) =
-        text.trim().strip_prefix(PREFIX).and_then(|rest| rest.split_once('.')).ok_or(Error::Protocol("link"))?;
+    let text = text.trim();
+    let (rest, pq) = match text.strip_prefix(PREFIX_PQ) {
+        Some(rest) => (rest, true),
+        None => (text.strip_prefix(PREFIX).ok_or(Error::Protocol("link"))?, false),
+    };
+    let (id, key) = rest.split_once('.').ok_or(Error::Protocol("link"))?;
     id_bytes(id)?;
     let key: [u8; 32] = unb64(key).ok().and_then(|k| k.try_into().ok()).ok_or(Error::Protocol("link key"))?;
-    Ok(Offer { id: id.to_owned(), key })
+    Ok(Offer { id: id.to_owned(), key, pq })
 }
 
 /// Waits up to `wait_s` for the bundle (the hub ends the link as it hands it out): `None` none yet, `Refused(404)` the
@@ -80,6 +120,7 @@ pub fn wait(transport: &dyn Transport, request: &Request, wait_s: u64) -> Result
     let path = format!("{}?wait={wait_s}", api::link_path(&request.id));
     let response = transport.request("GET", &path, &[], &[]).map_err(Error::Network)?;
     match response.status {
+        status::OK if request.pq => open_pq(request, &response.body).map(Some),
         status::OK => open(request, &response.body).map(Some),
         status::NO_CONTENT => Ok(None),
         other => Err(Error::Refused(other)),
@@ -108,7 +149,35 @@ pub fn open(request: &Request, sealed: &[u8]) -> Result<Linked> {
     let username = String::from_utf8(bundle.username.as_slice().to_vec()).map_err(|_| bad())?;
     let derived = oyip::seal::storage::key(&bundle.account_secret);
     let legacy_storage_key = (bundle.storage_key != derived).then_some(bundle.storage_key);
-    Ok(Linked { username, account_secret: bundle.account_secret, legacy_storage_key })
+    Ok(Linked {
+        username,
+        account_secret: bundle.account_secret,
+        legacy_storage_key,
+        user_id: None,
+        vault_key: None,
+        admit: None,
+        mailbox_seed: None,
+    })
+}
+
+/// Opens a v2 bundle (`LinkBundle2` sealed to the link's ML-KEM-1024 key, the link id as aad).
+pub fn open_pq(request: &Request, sealed: &[u8]) -> Result<Linked> {
+    let bad = || Error::Protocol("link bundle");
+    let (key, seed) = pq_key(&request.secret);
+    let aad = id_bytes(&request.id)?;
+    let plain = key.open(LABEL_PQ, &aad, sealed).ok_or_else(bad)?;
+    let bundle: api::LinkBundle2 = decode(&plain)?;
+    let username = String::from_utf8(bundle.username.as_slice().to_vec()).map_err(|_| bad())?;
+    let derived = oyip::seal::storage::key(&bundle.account_secret);
+    Ok(Linked {
+        username,
+        account_secret: bundle.account_secret,
+        legacy_storage_key: (bundle.storage_key != derived).then_some(bundle.storage_key),
+        user_id: Some(bundle.user_id),
+        vault_key: bundle.vault_key,
+        admit: bundle.admit,
+        mailbox_seed: Some(seed),
+    })
 }
 
 /// Seals a bundle to `offer`'s key, its id as aad.
@@ -127,12 +196,55 @@ impl<C: AppContent> Client<C> {
         let username = self.state.username.clone().ok_or(Error::Protocol("no username"))?;
         let storage_key =
             self.state.legacy_storage_key.unwrap_or_else(|| oyip::seal::storage::key(&self.state.account_secret));
+        if offer.pq {
+            return self.link_approve_pq(offer, username, storage_key);
+        }
+        // An account with a vault takes a device only with an admit token (spec 2.6): v1 links cannot carry one.
+        if self.has_vault() {
+            return Err(Error::Protocol("link v1 for an account with a vault"));
+        }
         let bundle = api::LinkBundle {
             username: username.into_bytes().into(),
             account_secret: self.state.account_secret,
             storage_key,
         };
         let sealed = seal(offer, &bundle)?;
+        let response = self.signed("PUT", &api::link_path(&offer.id), &sealed)?;
+        crate::expect(response, status::NO_CONTENT).map(drop)
+    }
+}
+
+impl<C: AppContent> Client<C> {
+    /// Link v2: the key from the hub checked against the code's hash, then the bundle sealed to it; with the vault, the
+    /// vault key and a fresh admit token in it (this device lets the new one in for `ADMIT_MS`).
+    fn link_approve_pq(&mut self, offer: &Offer, username: String, storage_key: [u8; 32]) -> Result<()> {
+        let response = self.unsigned("GET", &api::link_key_path(&offer.id), &[], &[])?;
+        let public = crate::expect(response, status::OK)?.body;
+        if oyip::sha256(&public) != offer.key {
+            return Err(Error::Protocol("link key"));
+        }
+        let (vault_key, admit) = match self.state.vault.as_ref().map(|held| held.key) {
+            Some(key) => (Some(key), Some(self.admit_device()?)),
+            None => (None, None),
+        };
+        let bundle = api::LinkBundle2 {
+            username: username.into_bytes().into(),
+            user_id: crate::user_bytes(&self.state.user_id)?,
+            account_secret: self.state.account_secret,
+            storage_key,
+            vault_key,
+            admit,
+        };
+        let aad = id_bytes(&offer.id)?;
+        let sealed = oyip::seal::vault::seal_to(
+            &public,
+            LABEL_PQ,
+            &aad,
+            &encode(&bundle),
+            crate::identity::random(),
+            crate::identity::random(),
+        )
+        .map_err(|_| Error::Protocol("link key"))?;
         let response = self.signed("PUT", &api::link_path(&offer.id), &sealed)?;
         crate::expect(response, status::NO_CONTENT).map(drop)
     }
@@ -159,8 +271,12 @@ mod tests {
     fn a_bundle_opens_only_with_its_key_and_link_id() {
         let secret = [7; 32];
         let id = b64(&[1; 16]);
-        let request =
-            Request { id: id.clone(), secret, text: format!("{PREFIX}{id}.{}", b64(&keys(&secret).1.to_bytes())) };
+        let request = Request {
+            id: id.clone(),
+            secret,
+            text: format!("{PREFIX}{id}.{}", b64(&keys(&secret).1.to_bytes())),
+            pq: false,
+        };
         let offer = offer(&request.text).unwrap();
         let bundle =
             api::LinkBundle { username: b"Max".to_vec().into(), account_secret: [3; 32], storage_key: [4; 32] };

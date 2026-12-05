@@ -415,6 +415,16 @@ pub struct State<C> {
     /// Registered through a door: this device still has to take its place in the vault (`vault_after_registration`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub vault_join_due: bool,
+    /// Other accounts' identities as first seen (spec 2.6), by user id: the key, the highest roster serial seen and
+    /// the devices it vouches for. A contact's devices outside it get nothing, and what they send is not taken.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub identities: BTreeMap<String, crate::vault::IdentityPin>,
+    /// The profile key changed here: the vault gets it with the next vault step (`vault_sync`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vault_profile_due: bool,
+    /// The backup v3 record is still to go at the hub (after the migration, spec 2.6).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub backup_v3_due: bool,
 }
 
 fn is_zero(n: &u64) -> bool {

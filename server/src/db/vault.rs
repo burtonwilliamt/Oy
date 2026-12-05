@@ -153,6 +153,23 @@ impl Db {
         }))
     }
 
+    /// The bound identity and the signed roster of an account with a vault (`LOOKUP_IDENTITY`).
+    pub fn identity_proof(&self, user: &UserId) -> rusqlite::Result<Option<oyip::net::api::IdentityProof>> {
+        let found: Option<(Vec<u8>, Vec<u8>)> =
+            row(&self.conn(), "SELECT identity, roster FROM account_vault WHERE user_id = ?1", [user], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        let undecodable = |_| rusqlite::Error::InvalidQuery;
+        found
+            .map(|(identity, roster)| {
+                Ok(oyip::net::api::IdentityProof {
+                    identity: decode(&identity).map_err(undecodable)?,
+                    roster: decode(&roster).map_err(undecodable)?,
+                })
+            })
+            .transpose()
+    }
+
     /// The identity key (ML-DSA-87) of an account with a vault.
     pub fn identity_key(&self, user: &UserId) -> rusqlite::Result<Option<Vec<u8>>> {
         row(&self.conn(), "SELECT identity_key FROM account_vault WHERE user_id = ?1", [user], |r| r.get(0))
@@ -217,6 +234,11 @@ impl Db {
             Err(error) if error.to_string().contains(DOOR_TAKEN) => Ok(Put::DoorTaken),
             Err(error) => Err(error),
         }
+    }
+
+    /// The account's backup v3 record gone (its vault's doors replace it).
+    pub async fn delete_backup(&self, user: &UserId) -> rusqlite::Result<()> {
+        self.write_all(vec![("DELETE FROM account_backup WHERE user_id=?1", vec![blob(user)])]).await.map(drop)
     }
 
     /// A device's mailbox key, waiting for a device that holds the vault; a newer one replaces it.

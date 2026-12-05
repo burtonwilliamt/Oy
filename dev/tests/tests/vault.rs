@@ -345,3 +345,94 @@ fn the_identity_signature_is_fips_204_on_both_sides() {
     theirs.sign(b"message", &mut signature).unwrap();
     assert!(seal::identity_verify(&ours.public(), b"message", &signature));
 }
+
+/// Contacts check the identity (spec 2.6): pinned on the first lookup after it is there; both migrated, the safety
+/// number becomes version 3 (it names both identities), the same on both sides and another than before.
+#[test]
+fn contacts_pin_the_identity_and_the_safety_number_names_it() {
+    let (url, zk) = hub();
+    let zk = zk.of("solo").to_vec();
+    let transport = ohttp(&url, "solo");
+    let mut a = register(transport.clone(), "FRANKFRANK", None, &zk);
+    let mut b = register(transport.clone(), "GRACEGRACE", None, &zk);
+    a.send("GRACEGRACE", Demo::Text("hi".into())).unwrap();
+    text(&mut b, "hi");
+    b.send(a.user_id(), Demo::Text("hi back".into())).unwrap();
+    text(&mut a, "hi back");
+    let (ua, ub) = (a.user_id().to_owned(), b.user_id().to_owned());
+    let before = a.safety_number(&ub).unwrap();
+    assert_eq!(before, b.safety_number(&ua).unwrap());
+    assert!(matches!(a.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
+    assert!(matches!(b.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
+    // Each looks the other up (a device check, as a 409 or a new session would): pinned.
+    a.whois_for_tests(&ub);
+    b.whois_for_tests(&ua);
+    assert!(a.identity_pinned_for_tests(&ub) && b.identity_pinned_for_tests(&ua));
+    let after = a.safety_number(&ub).unwrap();
+    assert_eq!(after, b.safety_number(&ua).unwrap(), "the same on both sides");
+    assert_ne!(after, before, "version 3 names the identities");
+    let code = b.safety_code(&ua).unwrap();
+    assert!(a.safety_code_matches(&ub, &code).unwrap());
+    // Messages go on both ways, to the devices the identities vouch for.
+    a.send(&ub, Demo::Text("after".into())).unwrap();
+    text(&mut b, "after");
+}
+
+/// Linking v2 (spec 2.5): the code holds the hash of the new device's ML-KEM-1024 key, the bundle the vault key and an
+/// admit token; the new device registers with it, takes its place in the vault by itself, and the old device follows
+/// the new vault key. A link v1 is refused for an account with a vault. Device names live in the vault.
+#[test]
+fn a_device_linked_by_ml_kem_takes_its_place_in_the_vault() {
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    let transport = ohttp(&url, "demo");
+    let mut a = register(transport.clone(), "HEIDIHEIDI", None, &zk);
+    assert!(matches!(a.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
+    let request = oy_client::link::start_pq(transport.as_ref()).unwrap();
+    assert!(request.text.starts_with(oy_client::link::PREFIX_PQ));
+    assert!(request.text.len() < 80, "the code stays small: {}", request.text);
+    let offer = oy_client::link::offer(&request.text).unwrap();
+    a.link_approve(&offer).unwrap();
+    let linked = oy_client::link::wait(transport.as_ref(), &request, 5).unwrap().expect("the bundle");
+    assert!(linked.vault_key.is_some() && linked.admit.is_some());
+    let store = Arc::new(Memory::<Demo>::default());
+    let mut b =
+        ready(Client::register_linked(transport.clone(), store, [6; 32], &linked, None, Push::none()).unwrap(), &zk);
+    assert_eq!(b.user_id(), a.user_id());
+    assert!(b.has_vault());
+    a.vault_sync().unwrap();
+    assert_eq!(a.vault_key_for_tests(), b.vault_key_for_tests(), "the old device follows the new key");
+    assert_eq!(a.profile_key_for_tests(), b.profile_key_for_tests(), "the profile key from the vault");
+    // Names: set on one device, read on the other (the hub sees only the sealed vault).
+    a.set_device_name("Kitchen iPad").unwrap();
+    b.vault_sync().unwrap();
+    b.sync(0).unwrap();
+    assert_eq!(b.device_name(a.device_number()).as_deref(), Some("Kitchen iPad"));
+    // A link v1 cannot carry an admit token: refused for an account with a vault.
+    let old = oy_client::link::start(transport.as_ref()).unwrap();
+    let offer = oy_client::link::offer(&old.text).unwrap();
+    assert!(a.link_approve(&offer).is_err());
+}
+
+/// After the migration the backup v3 record goes at the hub; one written later is not.
+#[test]
+fn the_backup_of_before_goes_with_the_migration() {
+    let (url, zk) = hub();
+    let zk = zk.of("solo").to_vec();
+    let transport = ohttp(&url, "solo");
+    let mut a = register(transport.clone(), "IVANIVANIV", None, &zk);
+    let code = oy_client::backup::new_recovery_key();
+    let k = oy_client::backup::new_k();
+    let backup = oy_client::backup::make(&k, b"sealed", &code, oyip::seal::backup::PasskeyDoor::None).unwrap();
+    a.put_backup(&backup).unwrap();
+    let locator = oyip::seal::backup::locator(&code);
+    let door = oyip::seal::backup::Door::Code(&code);
+    assert!(Client::fetch_backup(transport.as_ref(), &locator, &door, &[]).unwrap().is_some());
+    assert!(matches!(a.migrate_to_vault(Some(&code.to_string())).unwrap(), Migrated::Made { .. }));
+    assert!(Client::fetch_backup(transport.as_ref(), &locator, &door, &[]).unwrap().is_none(), "gone");
+    a.put_backup(&backup).unwrap();
+    assert!(Client::fetch_backup(transport.as_ref(), &locator, &door, &[]).unwrap().is_none(), "never again");
+    // The recovery key's door opens the vault instead.
+    let pool = oyip::seal::backup::parse_recovery_key(&code.to_string()).unwrap();
+    assert!(Client::open_door(transport.as_ref(), &DoorSecret::recovery_key(&pool)).is_ok());
+}

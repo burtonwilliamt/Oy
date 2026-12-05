@@ -458,7 +458,7 @@ impl Hub {
             .route(api::ACCESS_KEY, put(account::put_access_key))
             .route(api::ACCOUNT, delete(account::delete_account))
             .route(api::STORAGE, get(account::get_storage).put(account::put_storage))
-            .route(api::BACKUP, put(account::put_backup))
+            .route(api::BACKUP, put(account::put_backup).delete(vault::delete_backup))
             .route("/v1/backup/{id}", get(account::get_backup))
             .route(api::GROUP_AUTH, get(groups::get_group_auth))
             .route(api::GROUP_CREDENTIAL, post(groups::post_group_credential))
@@ -484,6 +484,7 @@ impl Hub {
             .route("/", get(|| async { axum::response::Html(include_str!("index.html")) }))
             .route(api::LINK, post(link::post_link))
             .route("/v1/link/{id}", get(link::get_link).put(link::put_link))
+            .route("/v1/link/{id}/key", get(link::get_link_key))
             .route("/v1/blobs/{id}", put(blobs::put_blob).get(blobs::get_blob).delete(blobs::delete_blob))
             .merge(synchronous)
             .merge(admin::live_route(self));

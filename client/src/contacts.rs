@@ -210,28 +210,38 @@ impl<C: AppContent> Client<C> {
 
     /// The safety number with a contact (spec 2.3): this user's id and account key, and theirs as pinned here.
     pub fn safety_number(&self, who: &str) -> Result<String> {
-        let ((mine, my_key), (theirs, key)) = self.safety_sides(who)?;
-        identity::safety_number((&mine, &my_key), (&theirs, &key))
+        let (version, (mine, my_key), (theirs, key)) = self.safety_sides(who)?;
+        identity::safety_number(version, (&mine, &my_key), (&theirs, &key))
     }
 
-    /// Both sides of the safety number with a contact: this user's id and key, and theirs as pinned here.
-    fn safety_sides(&self, who: &str) -> Result<(Side, Side)> {
+    /// Both sides of the safety number with a contact: this user's id and key, and theirs as pinned here. Where both
+    /// accounts have an identity (spec 2.6), version 3: each id followed by the SHA-256 of its identity key, so a
+    /// match also says both see the same identities.
+    fn safety_sides(&self, who: &str) -> Result<(u32, Side, Side)> {
         let user = self.contact_user(who)?;
         let key = self.state.contacts.get(&user).ok_or(Error::NoSuchAccount)?.account_key;
-        let (mine, theirs) = (unhex(&self.state.user_id).unwrap_or_default(), unhex(&user).unwrap_or_default());
-        Ok(((mine, self.my_account_key()), (theirs, key)))
+        let (mut mine, mut theirs) = (unhex(&self.state.user_id).unwrap_or_default(), unhex(&user).unwrap_or_default());
+        let version = match (self.own_identity_key(), self.state.identities.get(&user)) {
+            (Some(own), Some(pin)) => {
+                mine.extend_from_slice(&oyip::sha256(&own));
+                theirs.extend_from_slice(&oyip::sha256(&pin.key));
+                identity::FINGERPRINT_VERSION_IDENTITY
+            }
+            _ => identity::FINGERPRINT_VERSION,
+        };
+        Ok((version, (mine, self.my_account_key()), (theirs, key)))
     }
 
     /// The safety number's QR code payload as this user shows it to a contact (spec 2.3).
     pub fn safety_code(&self, who: &str) -> Result<Vec<u8>> {
-        let ((mine, my_key), (theirs, key)) = self.safety_sides(who)?;
-        identity::safety_code((&mine, &my_key), (&theirs, &key))
+        let (version, (mine, my_key), (theirs, key)) = self.safety_sides(who)?;
+        identity::safety_code(version, (&mine, &my_key), (&theirs, &key))
     }
 
     /// Whether the code scanned off the contact's screen matches (spec 2.3, `compare`).
     pub fn safety_code_matches(&self, who: &str, scanned: &[u8]) -> Result<bool> {
-        let ((mine, my_key), (theirs, key)) = self.safety_sides(who)?;
-        identity::safety_code_matches((&mine, &my_key), (&theirs, &key), scanned)
+        let (version, (mine, my_key), (theirs, key)) = self.safety_sides(who)?;
+        identity::safety_code_matches(version, (&mine, &my_key), (&theirs, &key), scanned)
     }
 
     /// Marks a contact verified (or not) after comparing safety numbers. Any contact can be verified (spec 2.3).

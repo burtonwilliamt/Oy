@@ -360,6 +360,11 @@ pub(crate) async fn post_lookup(
     let answer = match (asked(api::LOOKUP_USERNAME), asked(api::LOOKUP_BOT)) {
         (false, _) => encode(&result),
         (true, false) => encode(&named(result)),
+        (true, true) if asked(api::LOOKUP_IDENTITY) => {
+            // The identity and its signed roster (spec 2.6), where the account has a vault: contacts check its devices.
+            let bot = api::LookupBot { named: named(result), bot: found.bot.into() };
+            encode(&api::LookupIdentity { bot, identity: hub.db.identity_proof(&found.user_id)? })
+        }
         (true, true) => encode(&api::LookupBot { named: named(result), bot: found.bot.into() }),
     };
     Ok(hub.signed_answer(&headers, uri.path(), &body, answer))

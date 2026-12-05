@@ -40,6 +40,27 @@ impl Drop for Held {
     }
 }
 
+/// Another account's identity as this device first saw it (spec 2.6): trust on first use, as the account key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityPin {
+    #[serde(with = "pin_b64")]
+    pub key: Vec<u8>,
+    /// The highest roster serial seen: an older roster is the hub going back.
+    pub serial: u64,
+    /// The device keys the latest roster vouches for.
+    pub devices: Vec<Key>,
+}
+
+mod pin_b64 {
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&oyip::b64(bytes))
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        oyip::unb64(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
 /// The account identity (ML-DSA-87, FIPS 204) from its seed: it signs the roster and the binding.
 pub struct Identity(SigningKey<MlDsa87>);
 
@@ -123,6 +144,8 @@ struct Change {
     confirm: Vec<u8>,
     /// The recovery key to keep in the vault (a new one replaces it).
     recovery_key: Option<String>,
+    /// A device's name (by device key; empty: none).
+    device_name: Option<(Key, String)>,
 }
 
 fn vault_error(_: oyip::Error) -> Error {
@@ -182,6 +205,7 @@ impl<C: AppContent> Client<C> {
     /// nothing changed here, the next start tries again. Another device was first: this one waits for it.
     pub fn migrate_to_vault(&mut self, recovery_key: Option<&str>) -> Result<Migrated> {
         if self.state.vault.is_some() {
+            self.drop_backup_v3_quietly();
             return Ok(Migrated::Done);
         }
         let Some(found) = self.vault_get()? else { return Ok(Migrated::NotOffered) };
@@ -201,6 +225,8 @@ impl<C: AppContent> Client<C> {
         let keychain: [u8; 32] = identity::random();
         let mut contents = Contents::new(&self.state.account_secret, &identity_seed, &username);
         contents.recovery_key = pool.as_ref().map(|p| p.to_string());
+        contents.profile_key = self.state.profile_key.map(|key| key.to_vec());
+        contents.profile_key_gen = self.state.profile_key_gen;
         let mut doors = vec![DoorSecret::keychain(&keychain)];
         doors.extend(pool.as_ref().map(DoorSecret::recovery_key));
         let now = wall_ms();
@@ -281,12 +307,15 @@ impl<C: AppContent> Client<C> {
             return Err(Error::Protocol("vault"));
         }
         self.set_hub_password()?;
+        // The backup of before goes: the vault's doors replace it (spec 2.6), retried until the hub took it.
+        self.state.backup_v3_due = true;
         held.serial = opened.serial;
         self.state.roster_serial = held.serial;
         self.state.vault = Some(held);
         // The storage goes under the vault's key with the next write.
         self.state.storage_dirty = true;
         self.persist()?;
+        self.drop_backup_v3_quietly();
         let _ = self.sync_storage_quietly();
         Ok(Migrated::Made { keychain })
     }
@@ -308,6 +337,7 @@ impl<C: AppContent> Client<C> {
                 self.state.vault.as_ref().is_none_or(|held| held.key != *key || held.serial != state.vault.serial);
             if changed {
                 let admitting_until = self.state.vault.as_ref().map_or(0, |held| held.admitting_until);
+                self.take_vault_profile_key(&contents);
                 self.state.vault = Some(Held { key: *key, serial: state.vault.serial, contents, admitting_until });
                 self.persist()?;
             }
@@ -322,10 +352,57 @@ impl<C: AppContent> Client<C> {
             let listed = roster.devices.iter().any(|d| d.device_key == p.device_key && d.mailbox == [0; 32]);
             listed || (admitting && !roster.devices.iter().any(|d| d.device_key == p.device_key))
         });
-        if welcome {
+        if welcome || (self.state.vault_profile_due && self.state.vault.is_some()) {
             self.write_vault(Change::default())?;
         }
         Ok(())
+    }
+
+    /// The vault's profile key where it is newer than this device's (a sibling rotated it, a new phone): taken.
+    fn take_vault_profile_key(&mut self, contents: &Contents) {
+        let key: Option<[u8; 32]> = contents.profile_key.as_deref().and_then(|k| k.try_into().ok());
+        if let Some(key) = key.filter(|_| contents.profile_key_gen > self.state.profile_key_gen) {
+            self.state.profile_key = Some(key);
+            self.state.profile_key_gen = contents.profile_key_gen;
+            self.state.access_key_told = false;
+            self.store_own_key();
+        }
+    }
+
+    // ---- device names ----
+
+    /// Names this device for the account's devices list (spec 2.6): in the vault, so the hub never reads it.
+    /// Empty: no name.
+    pub fn set_device_name(&mut self, name: &str) -> Result<()> {
+        let device = self.state.device_key;
+        self.write_vault(Change { device_name: Some((device, name.to_owned())), ..Change::default() })
+    }
+
+    /// The name of the account's device `number`, as the vault has it.
+    pub fn device_name(&self, number: u8) -> Option<String> {
+        let held = self.state.vault.as_ref()?;
+        let key = match number == self.state.device_number {
+            true => self.state.device_key,
+            false => self.state.siblings.iter().find(|d| d.slot == number)?.key,
+        };
+        held.contents.device_names.get(&hex(&key)).cloned()
+    }
+
+    // ---- the backup of before ----
+
+    /// Deletes the account's backup v3 record at the hub once the vault holds (spec 2.6), retried until done.
+    fn drop_backup_v3_quietly(&mut self) {
+        if !self.state.backup_v3_due {
+            return;
+        }
+        match self.signed("DELETE", api::BACKUP, &[]) {
+            Ok(response) if matches!(response.status, status::NO_CONTENT | status::NOT_FOUND) => {
+                self.state.backup_v3_due = false;
+                let _ = self.persist();
+            }
+            Ok(response) => self.note(format!("backup v3: {}", response.status)),
+            Err(error) => self.note(format!("backup v3: {error}")),
+        }
     }
 
     /// `vault_sync` where it is a side matter: failures wait for the next call.
@@ -345,6 +422,25 @@ impl<C: AppContent> Client<C> {
     #[cfg(any(test, feature = "test-support"))]
     pub fn vault_state_for_tests(&mut self) -> Result<Option<VaultState>> {
         self.vault_get()?.ok_or(Error::Refused(status::NOT_FOUND))
+    }
+
+    /// For tests: the profile key and its generation.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn profile_key_for_tests(&self) -> (Option<[u8; 32]>, u32) {
+        (self.state.profile_key, self.state.profile_key_gen)
+    }
+
+    /// For tests: a lookup of a user (its identity checked and pinned as every lookup does).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn whois_for_tests(&mut self, user: &str) {
+        let id = user_bytes(user).expect("a user id");
+        self.lookup(&Handle::user(&id), 0, Vec::new()).expect("a lookup");
+    }
+
+    /// For tests: whether another account's identity is pinned here.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn identity_pinned_for_tests(&self, user: &str) -> bool {
+        self.state.identities.contains_key(user)
     }
 
     /// For tests: the hub password.
@@ -496,6 +592,7 @@ impl<C: AppContent> Client<C> {
         for note in contents.doors.iter_mut().filter(|d| d.kind == door.kind && d.id == door.id()) {
             note.confirmed = true;
         }
+        client.take_vault_profile_key(&contents);
         client.state.vault = Some(Held { key: opened.key, serial: opened.serial, contents, admitting_until: 0 });
         client.state.roster_serial = opened.serial;
         client.state.vault_join_due = true;
@@ -531,6 +628,55 @@ impl<C: AppContent> Client<C> {
         Ok(client)
     }
 
+    /// Registers a device linked by v2 (spec 2.5): with the bundle's account secret, and for an account with a vault
+    /// its admit token and a new hub password; the link key stays as this device's mailbox. Once in, it opens the
+    /// vault with the bundle's vault key and takes its place in it under a new vault key, by itself.
+    pub fn register_linked(
+        transport: Arc<dyn Transport>,
+        store: Arc<dyn Store<C>>,
+        key: [u8; 32],
+        linked: &crate::link::Linked,
+        name: Option<String>,
+        push: Push,
+    ) -> Result<Client<C>> {
+        let mut client = Client::registering(
+            transport,
+            &linked.username,
+            Some(linked.account_secret),
+            linked.legacy_storage_key,
+            name,
+            push,
+            None,
+        )?;
+        client.state.mailbox_seed = linked.mailbox_seed.map(|seed| seed.to_vec());
+        if let Some(admit) = linked.admit {
+            let password: [u8; 32] = identity::random();
+            let pending = client.state.registering.as_mut().expect("registering");
+            pending.vault_headers = vec![
+                (wire::HEADER_ADMIT.to_owned(), oyip::b64(&admit)),
+                (wire::HEADER_PASSWORD.to_owned(), oyip::b64(&password)),
+            ];
+            client.state.hub_password = Some(password);
+        }
+        client.persist_to(store, key)?;
+        client.finish_registration()?;
+        if let Some(vault_key) = linked.vault_key {
+            let user = user_bytes(&client.state.user_id)?;
+            if linked.user_id.is_some_and(|id| id != user) {
+                return Err(Error::Protocol("linked to another account"));
+            }
+            let state = client.vault_get()?.flatten().ok_or(Error::Protocol("no vault"))?;
+            client.check_state(&state)?;
+            let contents = seal::open_vault(&vault_key, &user, &state.vault).map_err(vault_error)?;
+            client.state.vault =
+                Some(Held { key: vault_key, serial: state.vault.serial, contents, admitting_until: 0 });
+            // Checked again with the vault held: its identity is the one bound to this account key.
+            client.check_state(&state)?;
+            client.write_vault(Change { new_key: true, ..Change::default() })?;
+        }
+        Ok(client)
+    }
+
     /// After a registration through a door: this device in the roster with its mailbox, under a new vault key.
     pub(crate) fn vault_after_registration(&mut self) -> Result<()> {
         if !self.state.vault_join_due {
@@ -539,6 +685,71 @@ impl<C: AppContent> Client<C> {
         self.write_vault(Change { new_key: true, ..Change::default() })?;
         self.state.vault_join_due = false;
         self.persist()
+    }
+
+    // ---- contacts' identities ----
+
+    /// This account's identity key, where this device holds the vault.
+    pub(crate) fn own_identity_key(&self) -> Option<Vec<u8>> {
+        let held = self.state.vault.as_ref()?;
+        Some(Identity::from_seed(held.contents.identity_seed.as_slice().try_into().ok()?).public())
+    }
+
+    /// Whether `user`'s identity vouches for device `key`: yes for an account without one (from before the vault).
+    pub(crate) fn vouched(&self, user: &str, key: &Key) -> bool {
+        user == self.state.user_id || self.state.identities.get(user).is_none_or(|pin| pin.devices.contains(key))
+    }
+
+    /// A contact whose devices the pinned identity does not all vouch for: looked up again (its roster may be newer).
+    pub(crate) fn refresh_identity(&mut self, user: &str) {
+        let unvouched = self.devices_of(user).iter().any(|d| !self.vouched(user, &d.key));
+        if unvouched {
+            if let Ok(id) = user_bytes(user) {
+                if let Err(error) = self.lookup(&Handle::user(&id), 0, Vec::new()) {
+                    self.note(format!("identity: {error}"));
+                }
+            }
+        }
+    }
+
+    /// Another account's identity proof from a lookup, checked (spec 2.6): bound to the account key the hub named,
+    /// the roster signed by it, for that user, not older than seen, the identity the one first seen. Pinned on first
+    /// sight; once pinned, a lookup without it is the hub withholding it. This account's own: the vault checks it.
+    pub(crate) fn check_identity(
+        &mut self,
+        found: &api::LookupResult,
+        proof: Option<&api::IdentityProof>,
+    ) -> Result<()> {
+        let user = hex(&found.user_id);
+        if user == self.state.user_id {
+            return Ok(());
+        }
+        let Some(proof) = proof else {
+            return match self.state.identities.contains_key(&user) {
+                true => Err(Error::Protocol("identity withheld")),
+                false => Ok(()),
+            };
+        };
+        let binding = seal::verify_binding(&proof.identity).map_err(vault_error)?;
+        if binding.user_id != found.user_id || binding.account_key != found.account_key {
+            return Err(Error::Protocol("identity of another account"));
+        }
+        let roster = seal::verify_roster(binding.identity_key.as_slice(), &proof.roster).map_err(vault_error)?;
+        if roster.user_id != found.user_id {
+            return Err(Error::Protocol("roster of another account"));
+        }
+        if let Some(pin) = self.state.identities.get(&user) {
+            if pin.key != binding.identity_key.as_slice() {
+                return Err(Error::Protocol("identity changed"));
+            }
+            if roster.serial < pin.serial {
+                return Err(Error::Protocol("roster older"));
+            }
+        }
+        let devices = roster.devices.iter().map(|d| d.device_key).collect();
+        let pin = IdentityPin { key: binding.identity_key.as_slice().to_vec(), serial: roster.serial, devices };
+        self.state.identities.insert(user, pin);
+        Ok(())
     }
 
     // ---- the parts ----
@@ -630,11 +841,25 @@ impl<C: AppContent> Client<C> {
             if let Some(recovery_key) = &change.recovery_key {
                 contents.recovery_key = Some(recovery_key.clone());
             }
+            // The profile key: this device's when not older than the vault's (a block rotated it here).
+            if self.state.profile_key.is_some() && self.state.profile_key_gen >= contents.profile_key_gen {
+                contents.profile_key = self.state.profile_key.map(|key| key.to_vec());
+                contents.profile_key_gen = self.state.profile_key_gen;
+            }
+            if let Some((device, name)) = &change.device_name {
+                match name.is_empty() {
+                    true => contents.device_names.remove(&hex(device)),
+                    false => contents.device_names.insert(hex(device), name.clone()),
+                };
+            }
             // Devices: the account's at the hub, without the one going; each with its mailbox where it has one.
             let gone = match change.remove {
                 Some(number) => Some(self.device_key_of_number(number)?),
                 None => None,
             };
+            if let Some(gone) = gone {
+                contents.device_names.remove(&hex(&gone));
+            }
             let admitting = self.state.vault.as_ref().is_some_and(|held| now < held.admitting_until);
             let mut mailboxes = Vec::new();
             let mut roster_devices = Vec::new();
@@ -683,6 +908,7 @@ impl<C: AppContent> Client<C> {
                 status::NO_CONTENT => {
                     let admitting_until = self.state.vault.as_ref().map_or(0, |held| held.admitting_until);
                     let rekeyed = self.state.vault.as_ref().is_none_or(|held| held.key != key);
+                    self.state.vault_profile_due = false;
                     self.state.vault = Some(Held { key, serial, contents, admitting_until });
                     self.state.roster_serial = serial;
                     // The storage under the new vault key at once: the old key opens nothing new.
@@ -775,6 +1001,77 @@ fn sign_roster(identity: &Identity, roster: &Roster) -> wire::SignedRoster {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct NoNetwork;
+    impl Transport for NoNetwork {
+        fn request(&self, _: &str, _: &str, _: &[(String, String)], _: &[u8]) -> std::result::Result<Response, String> {
+            Err("offline".into())
+        }
+    }
+
+    fn phone() -> Client<crate::demo::Demo> {
+        let mut state = crate::state::State::<crate::demo::Demo>::default();
+        state.user_id = hex(&[1; 16]);
+        state.account_secret = [1; 32];
+        let records = Records::new(&Default::default(), &state.account_secret, 100).unwrap();
+        Client::with(Arc::new(NoNetwork), records, state)
+    }
+
+    /// Another account's identity proof: its binding by `secret` and `seed`, a roster at `serial` of `devices`.
+    fn proof(user: UserId, secret: &[u8; 32], seed: u8, serial: u64, devices: &[Key]) -> api::IdentityProof {
+        let identity = Identity::from_seed(&[seed; 32]);
+        let account = identity::account_pair(secret).unwrap();
+        let binding = encode(&seal::Binding {
+            format: seal::FORMAT,
+            user_id: user,
+            account_key: identity::account_key(&account),
+            identity_key: identity.public().into(),
+            created_ms: 1,
+        });
+        let message = seal::binding_to_be_signed(&binding);
+        let devices = devices.iter().map(|k| RosterDevice { device_key: *k, mailbox: [0; 32] }).collect();
+        let roster = Roster { format: seal::FORMAT, user_id: user, serial, devices, doors: vec![] };
+        api::IdentityProof {
+            identity: wire::BoundIdentity {
+                binding: binding.into(),
+                by_account_key: identity::sign(&account, &message).to_vec().into(),
+                by_identity: identity.sign(&message).into(),
+            },
+            roster: sign_roster(&identity, &roster),
+        }
+    }
+
+    fn found(user: UserId, secret: &[u8; 32]) -> api::LookupResult {
+        let account_key = identity::account_key(&identity::account_pair(secret).unwrap());
+        api::LookupResult { user_id: user, account_key, devices: vec![], bundles: vec![] }
+    }
+
+    /// A contact's identity: pinned on first sight, its roster's devices vouched for, a newer roster taken; a
+    /// changed identity, an older roster, one withheld, or one bound to another account refused.
+    #[test]
+    fn a_contacts_identity_is_pinned_and_vouches_for_its_devices() {
+        let mut c = phone();
+        let (them, secret) = ([2; 16], [2; 32]);
+        let user = hex(&them);
+        assert!(c.vouched(&user, &[9; 32]), "an account without an identity: every device");
+        c.check_identity(&found(them, &secret), None).unwrap();
+        c.check_identity(&found(them, &secret), Some(&proof(them, &secret, 5, 2, &[[7; 32]]))).unwrap();
+        assert!(c.vouched(&user, &[7; 32]));
+        assert!(!c.vouched(&user, &[9; 32]), "a device the roster does not list");
+        c.check_identity(&found(them, &secret), Some(&proof(them, &secret, 5, 3, &[[7; 32], [9; 32]]))).unwrap();
+        assert!(c.vouched(&user, &[9; 32]), "a newer roster");
+        let older = proof(them, &secret, 5, 2, &[[7; 32]]);
+        assert!(matches!(c.check_identity(&found(them, &secret), Some(&older)), Err(Error::Protocol("roster older"))));
+        let changed = proof(them, &secret, 6, 4, &[[7; 32]]);
+        assert!(matches!(
+            c.check_identity(&found(them, &secret), Some(&changed)),
+            Err(Error::Protocol("identity changed"))
+        ));
+        assert!(matches!(c.check_identity(&found(them, &secret), None), Err(Error::Protocol("identity withheld"))));
+        let other = proof([3; 16], &[3; 32], 7, 1, &[]);
+        assert!(c.check_identity(&found(them, &secret), Some(&other)).is_err(), "bound to another account");
+        assert!(c.vouched(&hex(&[1; 16]), &[9; 32]), "this account's own: the vault checks them");
+    }
 
     #[test]
     fn the_identity_signs_what_the_protocol_verifies() {

@@ -919,6 +919,10 @@ impl<C: AppContent> Client<C> {
     /// Stores the backup record at the hub, replacing the one before (spec 2.4). `409`: another account's locator.
     pub fn put_backup(&mut self, backup: &api::Backup) -> Result<()> {
         backup.check()?;
+        // With the vault its doors are the backup (spec 2.6): no record of before is written again.
+        if self.state.vault.is_some() {
+            return Ok(());
+        }
         let response = self.signed("PUT", api::BACKUP, &encode(backup))?;
         self.persist()?; // its signing time kept, as every signed request's
         expect(response, status::NO_CONTENT).map(drop)
@@ -1570,7 +1574,7 @@ impl<C: AppContent> Client<C> {
     }
 
     fn knows_device(&self, user: &str, key: &Key, slot: u8) -> bool {
-        self.devices_of(user).contains(&Slot { key: *key, slot })
+        self.devices_of(user).contains(&Slot { key: *key, slot }) && self.vouched(user, key)
     }
 
     fn address(&self, user: &str, slot: u8) -> Result<ProtocolAddress> {
@@ -1846,6 +1850,10 @@ impl<C: AppContent> Client<C> {
         let mut keys = Vec::new();
         for device in self.devices_of(user).to_vec() {
             if !audience.is_empty() && !audience.contains(&device.key) {
+                continue;
+            }
+            // A device the contact's identity does not vouch for (spec 2.6) gets nothing.
+            if !self.vouched(user, &device.key) {
                 continue;
             }
             let copy = if plaintext {
