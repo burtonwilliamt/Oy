@@ -700,6 +700,14 @@ impl<C: AppContent> Client<C> {
         user == self.state.user_id || self.state.identities.get(user).is_none_or(|pin| pin.devices.contains(key))
     }
 
+    /// Before the safety number is shown (spec 2.3): the contact looked up again, so its identity is pinned (or
+    /// checked) here as on its side. Both sides doing so show the same number, version 3 once both have an identity.
+    pub fn refresh_contact_identity(&mut self, who: &str) -> Result<()> {
+        let user = self.contact_user(who)?;
+        let id = user_bytes(&user)?;
+        self.lookup(&Handle::user(&id), 0, Vec::new()).map(drop)
+    }
+
     /// A contact whose devices the pinned identity does not all vouch for: looked up again (its roster may be newer).
     pub(crate) fn refresh_identity(&mut self, user: &str) {
         let unvouched = self.devices_of(user).iter().any(|d| !self.vouched(user, &d.key));

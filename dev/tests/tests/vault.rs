@@ -366,9 +366,9 @@ fn contacts_pin_the_identity_and_the_safety_number_names_it() {
     assert_eq!(before, b.safety_number(&ua).unwrap());
     assert!(matches!(a.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
     assert!(matches!(b.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
-    // Each looks the other up (a device check, as a 409 or a new session would): pinned.
-    a.whois_for_tests(&ub);
-    b.whois_for_tests(&ua);
+    // Each looks the other up before showing the number (as the apps do): pinned.
+    a.refresh_contact_identity(&ub).unwrap();
+    b.refresh_contact_identity(&ua).unwrap();
     assert!(a.identity_pinned_for_tests(&ub) && b.identity_pinned_for_tests(&ua));
     let after = a.safety_number(&ub).unwrap();
     assert_eq!(after, b.safety_number(&ua).unwrap(), "the same on both sides");
