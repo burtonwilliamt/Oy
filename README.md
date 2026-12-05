@@ -8,7 +8,8 @@
 
 Oy is a private messaging backend you run yourself. Your app gets Signal's own encryption,
 [libsignal](https://github.com/signalapp/libsignal), through the Oy client, a library for iOS, Android and the command line; a reference client lets you try it in minutes. Start with
-one node, and add nodes around the world later without changing the app. [Yo](https://github.com/YoAgain/yo) runs
+one node, and add nodes around the world later without changing the app: they share one database through
+[Murmur](https://github.com/chriopter/murmur). [Yo](https://github.com/YoAgain/yo) runs
 on Oy.
 
 <p align="center"><img src="dev/img/layers.svg?v=3" width="800" alt="On the phone: the app on the Oy client. It talks to the Oy server, which runs on Murmur. There are many servers."></p>
