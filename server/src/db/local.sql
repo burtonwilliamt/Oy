@@ -68,6 +68,10 @@ END;
 CREATE TABLE IF NOT EXISTS local.device_activity(id BLOB PRIMARY KEY,last_seen_at INTEGER,app TEXT,version TEXT,ohttp_at INTEGER) WITHOUT ROWID;
 -- A photo whose delete this hub left for later (db/cleanup.rs, blobs::delete_blob).
 CREATE TABLE IF NOT EXISTS local.blob_cleanup(id BLOB PRIMARY KEY,since INTEGER NOT NULL) WITHOUT ROWID;
+-- Crash and error reports this hub took, waiting for the next flush into the mesh's groups (db/mesh_stat.rs).
+CREATE TABLE IF NOT EXISTS local.diag_pending(seq INTEGER PRIMARY KEY,kind TEXT NOT NULL,signature TEXT NOT NULL,
+    count INTEGER NOT NULL,at INTEGER NOT NULL,app TEXT NOT NULL,os TEXT NOT NULL,model TEXT NOT NULL,payload TEXT NOT NULL,
+    uuid TEXT,install BLOB,expected INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS stray.message_deleted_device ON __murm_deleted_message(to_node,device);
 CREATE INDEX IF NOT EXISTS stray.message_deleted_by_device ON __murm_deleted_message(device);
 CREATE INDEX IF NOT EXISTS stray.report_deleted_target ON __murm_deleted_support_report(reported_id);

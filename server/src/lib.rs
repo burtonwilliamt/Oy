@@ -647,9 +647,16 @@ impl Hub {
     }
 
     async fn every_minute(self: Arc<Self>) {
-        let mut every = tokio::time::interval(MINUTE);
+        // YO_MINUTE_MS: a shorter "minute" for the tests (the counters' flushes, local and into the mesh); never set
+        // on a hub.
+        let minute =
+            std::env::var("YO_MINUTE_MS").ok().and_then(|ms| ms.parse().ok()).map(std::time::Duration::from_millis);
+        let mut every = tokio::time::interval(minute.unwrap_or(MINUTE));
         let mut minutes = 0u64;
         let mut sampled = None;
+        let mut mesh_full = None;
+        // YO_MESH_STATS=0: none into the mesh (the tests: a node as one of an older release); never set on a hub.
+        let mesh_stats = std::env::var("YO_MESH_STATS").map_or(true, |v| v != "0");
         loop {
             every.tick().await;
             self.replay.forget_expired(now_ms());
@@ -662,8 +669,16 @@ impl Hub {
             if let Ok(Err(error)) = self.blocking(|hub| hub.flush_events(now_ms())).await {
                 eprintln!("oy: flush events: {error}");
             }
-            // The levels, once an hour at its first minute: counts only, the operator's page.
+            // This node's counters and reports into the mesh's tables (db/mesh_stat.rs): one batch, the whole span
+            // at start and every hour. Failing (no leader now) is "later": the next minute writes what still differs.
             let hour = now_ms() / 3_600_000;
+            if !mesh_stats {
+            } else if let Err(error) = self.db.flush_mesh(now_ms(), mesh_full != Some(hour)).await {
+                eprintln!("oy: mesh statistics: {error}");
+            } else {
+                mesh_full = Some(hour);
+            }
+            // The levels, once an hour at its first minute: counts only, the operator's page.
             if sampled != Some(hour) {
                 match self.blocking(|hub| hub.db.sample_levels(now_ms(), false)).await {
                     Ok(Ok(())) => sampled = Some(hour),

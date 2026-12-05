@@ -207,11 +207,23 @@ async fn get_diagnostics(State(hub): Hubs) -> Res<Json<Value>> {
 }
 
 /// `{"id", "done"}`: a diagnostic marked done or open; answers the list.
+/// A group marked done or open again: by its `signature` (the mesh's groups, db/mesh_stat.rs, and this hub's own), or
+/// by this hub's own `id` (and the mesh's group of the same signature).
 async fn put_diagnostics(State(hub): Hubs, body: Bytes) -> Res<Json<Value>> {
     let change = json_body(&body)?;
-    let id = change["id"].as_i64().filter(|id| *id > 0).ok_or_else(bad)?;
     let done = change["done"].as_bool().ok_or_else(bad)?;
-    hub.db.diagnostic_done(id, done, now_ms())?;
+    let signature = match change["signature"].as_str() {
+        Some(s) if !s.is_empty() && s.len() <= 64 => s.to_owned(),
+        Some(_) => return Err(bad()),
+        None => {
+            let id = change["id"].as_i64().filter(|id| *id > 0).ok_or_else(bad)?;
+            hub.db.diagnostic_done(id, done, now_ms())?;
+            hub.db.diagnostic_signature_of(id)?.unwrap_or_default()
+        }
+    };
+    if !signature.is_empty() {
+        hub.db.mesh_diagnostic_done(&signature, done, now_ms()).await?;
+    }
     // The open problems right after the change, for the operator's history.
     hub.db.sample_levels(now_ms(), true)?;
     get_diagnostics(State(hub)).await

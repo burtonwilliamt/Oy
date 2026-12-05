@@ -31,6 +31,11 @@ struct MurmCluster {
     mesh: String,
     /// Whether its hubs measure attestation and let it decide the name minimum (`[attestation]`, `YO_NAME_ATTEST`).
     attest: bool,
+    /// A short hub minute (`YO_MINUTE_MS`: the counters' flushes, into the mesh too) and an admin token: the mesh's
+    /// statistics, seen in seconds.
+    counting: bool,
+    /// A hub that writes nothing into the mesh's statistics (`YO_MESH_STATS=0`: as one of an older release).
+    quiet: Option<usize>,
 }
 
 impl Drop for MurmCluster {
@@ -78,6 +83,15 @@ impl MurmCluster {
 
     /// `start`, its hubs measuring attestation (`attest`).
     async fn start_with(add_devices: bool, attest: bool) -> Self {
+        Self::start_full(add_devices, attest, false, None).await
+    }
+
+    /// `start`, its hubs flushing their counters every half second, with the admin token `test-admin`.
+    async fn start_counting() -> Self {
+        Self::start_full(false, false, true, None).await
+    }
+
+    async fn start_full(add_devices: bool, attest: bool, counting: bool, quiet: Option<usize>) -> Self {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!("yo-murm-test-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -87,7 +101,8 @@ impl MurmCluster {
         let keys = root.join("keys");
         assert!(Command::new(bin).env_clear().arg("test-keys").arg(&keys).status().unwrap().success());
         let mesh = format!("test-{}-{seq}", std::process::id());
-        let mut cluster = Self { root: root.clone(), hubs: vec![], urls: vec![], add_devices, mesh, attest };
+        let mut cluster =
+            Self { root: root.clone(), hubs: vec![], urls: vec![], add_devices, mesh, attest, counting, quiet };
         // The operator's key (on the operator's machine in a real mesh, never on a node); every config pins it.
         let pin = cluster.operator_key("operator.key");
         for (i, region) in REGIONS.iter().enumerate() {
@@ -174,7 +189,9 @@ impl MurmCluster {
         cmd.args(["-c", r#"exec "$0" 3<&0 </dev/null"#, bin]).stdin(std::process::Stdio::from(fd));
         let hub_config = config_dir.join("hub.toml");
         let attestation = if self.attest { "[attestation]\nenabled = true\n" } else { "" };
-        let config = format!("listen = \"{addr}\"\n[mail]\nenabled = true\n[support]\nenabled = true\n{attestation}");
+        let diag = if self.counting { "[diag]\nenabled = true\n" } else { "" };
+        let config =
+            format!("listen = \"{addr}\"\n[mail]\nenabled = true\n[support]\nenabled = true\n{attestation}{diag}");
         fs::write(&hub_config, config).unwrap();
         cmd.env_clear()
             .env("LISTEN_PID", std::process::id().to_string())
@@ -192,6 +209,12 @@ impl MurmCluster {
             .env("YO_ZK_PARAMS_FILE", keys.join("zk.params"));
         if self.attest {
             cmd.env("YO_NAME_ATTEST", "on");
+        }
+        if self.counting {
+            cmd.env("YO_MINUTE_MS", "500").env("YO_ADMIN_TOKEN", "test-admin");
+        }
+        if self.quiet == Some(i) {
+            cmd.env("YO_MESH_STATS", "0");
         }
         match launch {
             Launch::New => {
@@ -1190,6 +1213,115 @@ async fn a_help_thread_is_the_same_through_every_node() {
     let thread = oyip::decode::<api::SupportThread>(&thread.send().await.unwrap().bytes().await.unwrap()).unwrap();
     let texts: Vec<_> = thread.messages.iter().map(|m| m.text.as_slice().to_vec()).collect();
     assert_eq!(texts, [b"first".to_vec(), b"second".to_vec()], "both, read through node 2");
+}
+
+/// Each hub counts what it takes in its own local tables and adds them to the mesh's (db/mesh_stat.rs) once a
+/// minute: every node's counters are there once, as its own, read at any node. A report taken by one node, and the
+/// same report again by another, is one report of the mesh's group, seen at every node; marked done at one node it is
+/// done at all, and a newer build's report opens it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_nodes_counts_and_reports_are_the_meshs() {
+    let cluster = MurmCluster::start_counting().await;
+    let client = reqwest::Client::new();
+    for (i, n) in [(0, 3), (1, 5), (2, 7)] {
+        for _ in 0..n {
+            client.get(format!("{}/v1/username/nobody_here", cluster.urls[i])).send().await.unwrap();
+        }
+    }
+    let one = |i: usize, db: &str, sql: &str, node: Option<usize>| -> i64 {
+        let conn = cluster.db(i, db);
+        match node {
+            Some(n) => conn.query_row(sql, [format!("hub-{n}")], |r| r.get(0)),
+            None => conn.query_row(sql, [], |r| r.get(0)),
+        }
+        .unwrap_or(-1)
+    };
+    let local =
+        |n| one(n, "local", "SELECT coalesce(sum(value), 0) FROM stat WHERE metric = 'http' AND key = ''", None);
+    let mesh = |at, n| {
+        one(at, "app", "SELECT coalesce(sum(value), 0) FROM stat_mesh WHERE node = ?1 AND metric = 'http'", Some(n))
+    };
+    wait_for(
+        "every node's requests in the mesh's statistics, as its own, read at every node",
+        Duration::from_secs(30),
+        || {
+            (0..3).all(|n| {
+                let counted = local(n);
+                counted >= 3 && (0..3).all(|at| mesh(at, n) == counted)
+            })
+        },
+    )
+    .await;
+    for n in 0..3 {
+        let minutes = one(0, "app", "SELECT count(*) FROM stat_mesh_minute WHERE node = ?1 AND kind = 'http'", Some(n));
+        assert!(minutes >= 1, "hub-{n}'s live strip minutes in the mesh");
+    }
+
+    // A report through node 2, the same one again through node 1: one report of one group, at node 0 too.
+    let report = |uuid: &str, app: &str| {
+        serde_json::json!({"uuid": uuid, "app": app, "os": "26.1", "model": "iPhone", "domain": "Test", "code": "7",
+            "place": "A.swift:1 f()"})
+        .to_string()
+    };
+    let install = "0123456789abcdef0123456789abcdef";
+    let send = async |i: usize, body: String| {
+        let post = client.post(format!("{}{}", cluster.urls[i], api::HELP_ERROR)).header(api::HEADER_INSTALL, install);
+        assert_eq!(post.body(body).send().await.unwrap().status(), 204, "a report through node {i}");
+    };
+    let first = report("6f1c2a5e-0000-4000-8000-000000000001", "ios/202612050000");
+    send(2, first.clone()).await;
+    send(1, first).await;
+    let group =
+        |at| one(at, "app", "SELECT coalesce(sum(count), 0) * 10 + coalesce(sum(done), 0) FROM mesh_diag", None);
+    wait_for("the report once in the mesh's group, at every node", Duration::from_secs(30), || {
+        (0..3).all(|at| group(at) == 10)
+    })
+    .await;
+    assert_eq!(one(0, "app", "SELECT count(*) FROM mesh_diag_install", None), 1, "its install, once");
+    assert_eq!(one(0, "app", "SELECT count(*) FROM mesh_diag_seen", None), 1, "its uuid, once");
+    let signature: String =
+        cluster.db(0, "app").query_row("SELECT signature FROM mesh_diag", [], |r| r.get(0)).unwrap();
+
+    // Marked done through node 0: done at every node; a newer build's report (through node 1) opens it again.
+    let done = serde_json::json!({"signature": signature, "done": true}).to_string();
+    let put = client.put(format!("{}/v1/admin/diagnostics", cluster.urls[0])).header("Yo-Admin-Token", "test-admin");
+    assert_eq!(put.body(done).send().await.unwrap().status(), 200);
+    wait_for("done at every node", Duration::from_secs(10), || (0..3).all(|at| group(at) == 11)).await;
+    send(1, report("6f1c2a5e-0000-4000-8000-000000000002", "ios/202612060000")).await;
+    wait_for("open again by a newer build, two reports", Duration::from_secs(30), || (0..3).all(|at| group(at) == 20))
+        .await;
+}
+
+/// A node of an older release writes nothing into the mesh's statistics; run as this one, its groups from before
+/// come into the mesh's once, with their installs and uuids, and the reports it queued meanwhile not a second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_nodes_problems_from_before_come_into_the_meshs_once() {
+    let mut cluster = MurmCluster::start_full(false, false, true, Some(2)).await;
+    let client = reqwest::Client::new();
+    let install = "0123456789abcdef0123456789abcdef";
+    for (i, uuid) in [(1, "a"), (2, "b"), (2, "c")] {
+        let body = serde_json::json!({"uuid": format!("6f1c2a5e-0000-4000-8000-00000000000{uuid}"),
+            "app": "ios/202612050000", "os": "26.1", "model": "iPhone", "domain": "Test", "code": "7", "place": "A.swift:1"});
+        let post = client.post(format!("{}{}", cluster.urls[i], api::HELP_ERROR)).header(api::HEADER_INSTALL, install);
+        assert_eq!(post.body(body.to_string()).send().await.unwrap().status(), 204);
+    }
+    let reports = |c: &MurmCluster, at: usize| -> i64 {
+        c.db(at, "app").query_row("SELECT coalesce(sum(count), 0) FROM mesh_diag", [], |r| r.get(0)).unwrap_or(-1)
+    };
+    wait_for("node 1's report in the mesh", Duration::from_secs(30), || reports(&cluster, 0) == 1).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(reports(&cluster, 0), 1, "node 2's not, while it writes nothing");
+    cluster.kill(2);
+    cluster.quiet = None;
+    cluster.restart(2).await;
+    wait_for("node 2's group from before in the mesh's", Duration::from_secs(30), || reports(&cluster, 0) == 3).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(reports(&cluster, 0), 3, "its two reports once, its queue not again");
+    let count =
+        |sql: &str, db: &str, at: usize| -> i64 { cluster.db(at, db).query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(count("SELECT count(*) FROM mesh_diag_seen", "app", 0), 3, "three uuids");
+    assert_eq!(count("SELECT count(*) FROM diag_pending", "local", 2), 0, "node 2's queue in its group from before");
+    assert_eq!(count("SELECT count(*) FROM mesh_diag_backfill WHERE node = 'hub-2' AND signature = ''", "app", 0), 1);
 }
 
 /// A node down (no leave): new photos still go up on the others, whichever node their id hashes to, and come down

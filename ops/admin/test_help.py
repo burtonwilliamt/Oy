@@ -254,6 +254,14 @@ class ReservedTests(unittest.TestCase):
                 self.assertEqual(call("POST","/support/done",{"hub":"dev","id":3,"done":False}),200)
                 proxy.assert_called_with("dev","messages/done/3","0")
                 self.assertEqual(call("GET","/support.json?hub=dev&install=team"),400)
+                # A problem group done: a hub's own by its id, the mesh's by its signature (Oy's mesh_diag).
+                with patch.object(admin, "diagnostics_request", return_value=[]) as done:
+                    self.assertEqual(call("POST", "/diagnostics/done", {"hub": "dev", "id": 7, "done": True}), 204)
+                    done.assert_called_with("dev", {"id": 7, "done": True})
+                    self.assertEqual(call("POST", "/diagnostics/done", {"hub": "dev", "id": "c2ln-bmF0_dXJl", "done": False}), 204)
+                    done.assert_called_with("dev", {"signature": "c2ln-bmF0_dXJl", "done": False})
+                    for bad in (0, "", "x" * 65, "a b", "../x", None):
+                        self.assertEqual(call("POST", "/diagnostics/done", {"hub": "dev", "id": bad, "done": True}), 400)
                 for path in ("/support", "/users", "/diagnostics", "/reserved", "/db", "/detail/accounts"):
                     self.assertEqual(call("GET", path), 200)
                 for path in ("/todos", "/detail/Upper", "/detail/a/b"):

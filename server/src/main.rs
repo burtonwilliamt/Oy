@@ -36,6 +36,8 @@
 //!                         (default 4) the spare's. Beside the X25519 key on /v1/ohttp, the key id selecting. With
 //!                         neither kind of key, /v1/ohttp is off.
 //!   YO_DIRECT_GONE        1: after the OHTTP cutoff the direct OyIP routes answer 426 (apps before it update)
+//!   YO_MINUTE_MS          tests only: the hub's minute (its counters' flushes, into the mesh too) this short
+//!   YO_MESH_STATS         tests only: 0 writes nothing into the mesh's statistics (a node of an older release)
 //!   YO_ADMIN_TOKEN        the admin routes' token (Yo-Admin-Token); YO_ADMIN_SOCKET a Unix socket (0660) serving
 //!                         them without it, for the admin page on this machine
 //!   YO_ZK_PARAMS_FILE     required: the zkgroup ServerSecretParams of its groups (spec 3.4); their public half is

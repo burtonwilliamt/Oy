@@ -232,7 +232,7 @@ Every route the server answers ([server/src/lib.rs](server/src/lib.rs)). **OHTTP
 | **Admin** | | | |
 | `DELETE /v1/admin/users/{user}` | delete an account | admin token | |
 | `/v1/admin/messages/…` | support threads | admin token | |
-| `GET` `PUT /v1/admin/diagnostics` | diagnostics | admin token | |
+| `GET` `PUT /v1/admin/diagnostics` | diagnostics; `PUT` marks a group done or open: `{"id"}` this hub's own, `{"signature"}` the mesh's | admin token | |
 | `/v1/admin/reserved/…`, `/v1/admin/names/…` | reserved names, name rules | admin token | |
 | `GET /v1/admin/live` | the live stream | admin token | |
 

@@ -72,6 +72,24 @@ type = "synced"
 [tables.attest_challenge]
 type = "synced"
 
+# The mesh's statistics and the apps' reports (db/mesh_stat.rs).
+[tables.stat_mesh]
+type = "synced"
+[tables.stat_mesh_day]
+type = "synced"
+[tables.stat_mesh_minute]
+type = "synced"
+[tables.mesh_diag]
+type = "synced"
+[tables.mesh_diag_build]
+type = "synced"
+[tables.mesh_diag_install]
+type = "synced"
+[tables.mesh_diag_seen]
+type = "synced"
+[tables.mesh_diag_backfill]
+type = "synced"
+
 # Stray — two holders in distinct zones.
 [tables.support_report]
 type = "stray"

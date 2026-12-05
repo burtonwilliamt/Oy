@@ -674,42 +674,6 @@ def nodes(hub: str) -> list[dict]:
     return _nodes(hub, int(time.time() // 30))
 
 
-# Each node counts what it took itself (Yos in and out, media, requests, ...) in its own local.db: the collector adds
-# the other members' counters to this node's (users.py, peer counts). It runs without a network, so the admin fetches
-# them: every minute each member's counts.json (oy-node-stats) into envs.counts_dir, one file per node, written whole.
-COUNTS_EVERY = 60
-
-
-def fetch_counts() -> dict:
-    """One round: every environment's other members' counters into their files; {env: {node: error or None}}."""
-    out = {}
-    for name in envs.names():
-        for n in envs.peers(name):
-            error = None
-            try:
-                with urllib.request.urlopen(f"http://{n['stats']}/counts.json", timeout=10) as r:
-                    body = r.read()
-                if not isinstance(json.loads(body), dict):
-                    raise ValueError("not an object")
-                directory = envs.counts_dir(name)
-                os.makedirs(directory, exist_ok=True)
-                tmp = os.path.join(directory, f".{n['id']}.json.new")
-                with open(tmp, "wb") as f:
-                    f.write(body)
-                os.replace(tmp, os.path.join(directory, f"{n['id']}.json"))
-            except (OSError, ValueError) as e:
-                error = str(getattr(e, "reason", e))[:120]
-                print(f"counts: {name} {n.get('id')}: {error}", flush=True)
-            out.setdefault(name, {})[n.get("id")] = error
-    return out
-
-
-def counts_loop() -> None:
-    while True:
-        section("counts", fetch_counts)
-        time.sleep(COUNTS_EVERY)
-
-
 def mesh_with_probes(status: dict | None, nodes: list[dict], now_ms: int) -> dict | None:
     """The mesh status (oy_status.py: who is reachable from here, no round trips) with the round trips each node
     measured itself (oy-node-stats' TCP connect to each member's mesh port, once a minute): this node's own on its
@@ -1115,10 +1079,14 @@ class Admin(BaseHTTPRequestHandler):
                 return self.send(413, b"", "text/plain")
             try:
                 data = json.loads(self.rfile.read(length))
-                if data["hub"] not in envs.names() or type(data["id"]) is not int or data["id"] <= 0 or type(data["done"]) is not bool:
+                group = data["id"]  # a hub's own group by its integer, the mesh's by its signature (users.py mesh_views)
+                if data["hub"] not in envs.names() or type(data["done"]) is not bool or not (
+                        (type(group) is int and group > 0)
+                        or (type(group) is str and re.fullmatch(r"[A-Za-z0-9+/=_-]{1,64}", group))):
                     raise ValueError()
                 # The hub records the open counts right after the change itself (its hourly stats).
-                diagnostics_request(data["hub"], {"id": data["id"], "done": data["done"]})
+                diagnostics_request(data["hub"], {"id": group, "done": data["done"]} if type(group) is int
+                                    else {"signature": group, "done": data["done"]})
             except (ValueError, KeyError, TypeError):
                 return self.send(400, b"", "text/plain")
             except OSError:
@@ -1157,5 +1125,4 @@ if __name__ == "__main__":
     print(f"yo-admin: listening on {LISTEN[0]}:{LISTEN[1]}", flush=True)
     section("cpu/network", cpu_net)  # a first sample, so the first page already gets CPU and network rates
     section("renamed environments", rename_environments)
-    threading.Thread(target=counts_loop, daemon=True, name="counts").start()
     ThreadingHTTPServer(LISTEN, Admin).serve_forever()

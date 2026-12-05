@@ -5,6 +5,7 @@ pub(crate) use challenge::Challenge;
 mod cleanup;
 mod inbox;
 mod leader;
+mod mesh_stat;
 pub(crate) use inbox::cleared;
 mod schema;
 pub(crate) mod vault;
@@ -1981,10 +1982,16 @@ impl Db {
     /// keeps an hour's first (a restart within the hour takes none); `problems_only` the open problems alone, right
     /// after one is marked done, replacing the hour's.
     pub fn sample_levels(&self, now: u64, problems_only: bool) -> rusqlite::Result<()> {
-        const PROBLEMS: [(&str, &str); 2] = [
-            ("open-errors", "SELECT coalesce(sum(count), 0) FROM diag WHERE done = 0 AND kind = 'error'"),
-            ("open-crashes", "SELECT coalesce(sum(count), 0) FROM diag WHERE done = 0 AND kind = 'crash'"),
-        ];
+        // The problems: the mesh's groups once the mesh has them (every node's reports, db/mesh_stat.rs), else this
+        // hub's own.
+        let mesh = self.murm.is_some() && self.has_mesh_tables()?;
+        let (groups, installs, same) = if mesh {
+            ("mesh_diag", "mesh_diag_install", "d.signature = i.signature")
+        } else {
+            ("diag", "diag_install", "d.id = i.diagnostic_id")
+        };
+        let open = |kind| format!("SELECT coalesce(sum(count), 0) FROM {groups} WHERE done = 0 AND kind = '{kind}'");
+        let problems = [("open-errors", open("error")), ("open-crashes", open("crash"))];
         const OTHERS: [(&str, &str); 5] = [
             ("queue-envelopes", "SELECT count(*) FROM inbox_message"),
             ("queue-media-bytes", "SELECT coalesce(sum(size), 0) FROM message_blob"),
@@ -2022,7 +2029,7 @@ impl Db {
             } else {
                 "INSERT OR IGNORE INTO stat (metric, hour, value) VALUES (?1, ?2, ?3)"
             })?;
-            for (kind, sql) in PROBLEMS.iter().chain(others) {
+            for (kind, sql) in problems.iter().map(|(k, q)| (*k, q.as_str())).chain(others.iter().copied()) {
                 let mut query = tx.prepare_cached(sql)?;
                 let value: i64 = if query.parameter_count() == 1 {
                     query.query_row([now as i64], |r| r.get(0))
@@ -2040,7 +2047,7 @@ impl Db {
                     let phones = "SELECT count(*) FROM account_device WHERE last_seen_at > ?1 - 86400000 AND app LIKE ?2 \
                          AND (app LIKE 'ios/%' OR app LIKE 'android/%')";
                     let hit = format!(
-                        "SELECT count(DISTINCT i.install) FROM diag_install i JOIN diag d ON d.id = i.diagnostic_id \
+                        "SELECT count(DISTINCT i.install) FROM {installs} i JOIN {groups} d ON {same} \
                          WHERE coalesce(i.at, i.day * 86400000) > ?1 - 86400000 AND d.os NOT LIKE 'mac%' \
                          AND d.app LIKE ?2 AND (d.app LIKE 'ios/%' OR d.app LIKE 'android/%') AND {net}"
                     );
@@ -2113,6 +2120,27 @@ impl Db {
                 }
             }
             let id = diagnostic_write(tx, kind, payload, now)?;
+            if self.murm.is_some() {
+                // For the mesh's groups too, at the next flush (db/mesh_stat.rs).
+                let field = |name| payload[name].as_str().unwrap_or("");
+                tx.execute(
+                    "INSERT INTO local.diag_pending(kind,signature,count,at,app,os,model,payload,uuid,install,expected)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                    params![
+                        kind,
+                        diagnostic_signature(kind, payload),
+                        field("count").parse::<i64>().unwrap_or(1).max(1),
+                        now as i64,
+                        field("app"),
+                        field("os"),
+                        field("model"),
+                        payload.to_string(),
+                        uuid,
+                        install,
+                        field("severity") == "expected"
+                    ],
+                )?;
+            }
             if let Some(uuid) = uuid {
                 tx.execute("INSERT INTO diag_seen(uuid, diagnostic_id) VALUES (?1, ?2)", params![uuid, id])?;
             }

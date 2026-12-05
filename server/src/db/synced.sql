@@ -199,6 +199,78 @@ CREATE TABLE IF NOT EXISTS account_password (
     device_id BLOB PRIMARY KEY REFERENCES account_device(id) ON DELETE CASCADE,
     hash BLOB NOT NULL
 ) WITHOUT ROWID;
+-- The mesh's statistics (db/mesh_stat.rs): each node's counters per hour, as its own local stat holds them (the
+-- node's total for the hour, rewritten while the hour runs, then left as it is); by the UTC day after 30 days; the
+-- live strip's minutes for two hours. Written by the node itself, at most once a minute, one batch; summed over the
+-- nodes by whoever reads (the operator's page).
+CREATE TABLE IF NOT EXISTS stat_mesh (
+    node TEXT NOT NULL,
+    hour INTEGER NOT NULL,
+    metric TEXT NOT NULL,
+    key TEXT NOT NULL DEFAULT '',
+    value INTEGER NOT NULL,
+    PRIMARY KEY (node, hour, metric, key)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS stat_mesh_by_metric ON stat_mesh(metric, hour);
+CREATE TABLE IF NOT EXISTS stat_mesh_day (
+    node TEXT NOT NULL,
+    day INTEGER NOT NULL,
+    metric TEXT NOT NULL,
+    key TEXT NOT NULL DEFAULT '',
+    value INTEGER NOT NULL,
+    PRIMARY KEY (node, day, metric, key)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS stat_mesh_minute (
+    node TEXT NOT NULL,
+    minute INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    n INTEGER NOT NULL,
+    PRIMARY KEY (node, minute, kind)
+) WITHOUT ROWID;
+-- The apps' crash and error reports of the whole mesh, grouped by their signature (a problem: db.rs
+-- diagnostic_signature), as each hub's local diag groups them: every node adds the reports it took (its queue,
+-- local.diag_pending) at most once a minute; a report's uuid counts it once wherever it arrived. Marked done (and
+-- open again by a newer build) here, for every node alike.
+CREATE TABLE IF NOT EXISTS mesh_diag (
+    signature TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK(kind IN ('crash','error')),
+    count INTEGER NOT NULL,
+    first_seen INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL,
+    app TEXT NOT NULL,
+    os TEXT NOT NULL,
+    model TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    done INTEGER NOT NULL DEFAULT 0,
+    done_builds TEXT,
+    done_at INTEGER
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS mesh_diag_recent ON mesh_diag(last_seen DESC);
+CREATE TABLE IF NOT EXISTS mesh_diag_build (
+    signature TEXT NOT NULL,
+    app TEXT NOT NULL,
+    count INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL,
+    PRIMARY KEY (signature, app)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS mesh_diag_install (
+    signature TEXT NOT NULL,
+    install BLOB NOT NULL,
+    day INTEGER NOT NULL,
+    at INTEGER,
+    PRIMARY KEY (signature, install, day)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS mesh_diag_install_by_day ON mesh_diag_install(day);
+CREATE TABLE IF NOT EXISTS mesh_diag_seen (
+    uuid TEXT PRIMARY KEY,
+    signature TEXT NOT NULL
+) WITHOUT ROWID;
+-- A node's groups from before the mesh's (its local diag), each added once (`backfill_diag`).
+CREATE TABLE IF NOT EXISTS mesh_diag_backfill (
+    node TEXT NOT NULL,
+    signature TEXT NOT NULL,
+    PRIMARY KEY (node, signature)
+) WITHOUT ROWID;
 CREATE TRIGGER IF NOT EXISTS reserved_username BEFORE INSERT ON account_name
 WHEN NEW.kind=2 AND EXISTS (SELECT 1 FROM name_reserved WHERE app=NEW.app AND skeleton=CAST(NEW.value AS TEXT))
 BEGIN SELECT RAISE(ABORT,'reserved username'); END;

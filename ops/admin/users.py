@@ -340,68 +340,54 @@ def bot_user(bots) -> str:
             f" WHERE d.user_id = u.id AND NOT ({any_bot}))")
 
 
-# Each node counts what it took itself (a Yo where it was taken, its ack where the device fetched it): this node's
-# local.db has its own counters only. The other members' (their counts.json, fetched by the admin into
-# envs.counts_dir) are added under the same names: temporary views `stat` and `stat_minute` over this node's tables
-# and theirs, so every query below sums the mesh. Only counters come from the others (oy_node_stats.COUNTERS), never
-# the levels (active users, the queue, builds: the same or a share on every node). A member's file older than this
-# is left out and said so ("counted").
-PEER_COUNTS_MAX_AGE_MS = 15 * 60_000
-# The counters (as oy_node_stats.COUNTERS and the hub's Event::KINDS): a member's row of anything else is not taken.
-COUNTER_KINDS = frozenset((
+# Each node counts what it takes in its own local tables (a Yo where it was taken, its ack where the device fetched
+# it, an app's report where it was sent) and adds them to the mesh's synced tables once a minute (Oy's
+# server/src/db/mesh_stat.rs: stat_mesh, stat_mesh_day, stat_mesh_minute; mesh_diag and its builds, installs, uuids).
+# Where the mesh has them, the counts and the problems are read from there, summed over the nodes, under the names
+# the queries below use (temporary views stat, stat_minute, diag, diag_build, diag_install); this node's levels
+# (active users, the queue, builds: the same or a share on every node) stay its own. A mesh of a release from before
+# has none of it, and a mesh whose nodes all stopped writing (back on a release from before: nothing newer than
+# MESH_FRESH_MINUTES in the live strip's minutes) is left too: this node's own tables, as before.
+MESH_FRESH_MINUTES = 5
+COUNTER_KINDS = (
     "yo-in", "yo-out", "media-in", "media-out", "group-create", "yo-in-bot", "media-in-bytes", "latency-1s",
     "latency-5s", "latency-60s", "latency-slow", "push-ok", "push-fail", "http", "http-4xx", "http-429", "http-5xx",
     "account-gone", "bot-yo", "bot-media", "push-folded", "push-paced", "crash", "error", "yo-out-bot", "latency-10m",
-    "latency-1h", "latency-6h", "latency-24h", "deliveries"))
+    "latency-1h", "latency-6h", "latency-24h", "deliveries")
+COUNTER_SQL = ("(key = '' AND (metric IN (" + ",".join(f"'{k}'" for k in COUNTER_KINDS) + ") OR metric GLOB 'bot-media:*'"
+               " OR metric GLOB 'rtt-*' OR metric GLOB 'diagnostics:*') OR metric = 'diag')")
 
 
-def is_counter(metric) -> bool:
-    return isinstance(metric, str) and (metric in COUNTER_KINDS or metric.startswith(("bot-media:", "rtt-", "diagnostics:")))
-
-
-def add_peer_counts(db, name: str, now: int) -> list[dict]:
-    """The environment's other members' counters into `stat` and `stat_minute` (see above); what was counted: per
-    member its id, its counts' time and an error ("missing", "stale", ...), this node first."""
-    counted = [{"id": "this node", "at": now, "error": None}]
-    peers = envs.peers(name)
-    table = lambda t: db.execute("SELECT schema FROM pragma_table_list WHERE name = ? AND type = 'table' AND schema != 'temp'",  # noqa: E731
-                                 (t,)).fetchone()
-    stat, minute = table("stat"), table("stat_minute")
-    if not peers or not stat or not minute:
-        return counted
-    db.execute("CREATE TEMP TABLE peer_stat (metric TEXT, key TEXT, hour INTEGER, value INTEGER)")
-    db.execute("CREATE TEMP TABLE peer_minute (kind TEXT, minute INTEGER, n INTEGER)")
-    for n in peers:
-        entry = {"id": n["id"], "at": None, "error": None}
-        counted.append(entry)
-        try:
-            with open(os.path.join(envs.counts_dir(name), f"{n['id']}.json")) as f:
-                data = json.load(f)
-        except FileNotFoundError:
-            entry["error"] = "missing"
-            continue
-        except (OSError, ValueError) as e:
-            entry["error"] = str(e)[:120]
-            continue
-        entry["at"] = data.get("at_ms")
-        if data.get("error"):
-            entry["error"] = str(data["error"])[:120]
-            continue
-        if not isinstance(entry["at"], int) or now - entry["at"] > PEER_COUNTS_MAX_AGE_MS:
-            entry["error"] = "stale"
-            continue
-        rows = lambda key: [r for r in data.get(key) or [] if isinstance(r, list) and len(r) == 3 and is_counter(r[0])]  # noqa: E731
-        db.executemany("INSERT INTO temp.peer_stat VALUES (?, '', ?, ?)", rows("hours"))
-        # Before its hourly window by the UTC day: each day's sum in its first hour.
-        db.executemany("INSERT INTO temp.peer_stat VALUES (?, '', ? * 24, ?)", rows("days"))
-        db.executemany("INSERT INTO temp.peer_minute VALUES (?, ?, ?)", rows("minutes"))
-    db.execute(f"""CREATE TEMP VIEW stat (metric, key, hour, value) AS SELECT metric, key, hour, sum(value) FROM
-        (SELECT metric, key, hour, value FROM "{stat[0]}".stat UNION ALL SELECT metric, key, hour, value FROM temp.peer_stat)
-        GROUP BY metric, key, hour""")
-    db.execute(f"""CREATE TEMP VIEW stat_minute (kind, minute, n) AS SELECT kind, minute, sum(n) FROM
-        (SELECT kind, minute, n FROM "{minute[0]}".stat_minute UNION ALL SELECT kind, minute, n FROM temp.peer_minute)
-        GROUP BY kind, minute""")
-    return counted
+def mesh_views(db, name: str, now: int) -> list[dict]:
+    """The mesh's counts and problems in place of this node's (see above); what was counted: per member of the
+    environment its id, the hour of its newest counts in the mesh and an error ("no counts in the mesh", "stale")."""
+    has = lambda t: db.execute("SELECT count(*) FROM synchronized.sqlite_schema WHERE type = 'table' AND name = ?",  # noqa: E731
+                               (t,)).fetchone()[0] if "synchronized" in {r[1] for r in db.execute("PRAGMA database_list")} else 0
+    own = [{"id": "this node", "at": now, "error": None}]
+    if not (has("stat_mesh") and has("stat_mesh_day") and has("stat_mesh_minute") and has("mesh_diag")):
+        return own
+    newest_minute = db.execute("SELECT max(minute) FROM synchronized.stat_mesh_minute").fetchone()[0]
+    if newest_minute is None or newest_minute < now // 60_000 - MESH_FRESH_MINUTES:
+        return own
+    db.execute(f"""CREATE TEMP VIEW stat (metric, key, hour, value) AS
+        SELECT metric, key, hour, value FROM local.stat WHERE NOT {COUNTER_SQL}
+        UNION ALL SELECT metric, key, hour, sum(value) FROM synchronized.stat_mesh GROUP BY metric, key, hour
+        UNION ALL SELECT metric, key, day * 24, sum(value) FROM synchronized.stat_mesh_day GROUP BY metric, key, day""")
+    db.execute("""CREATE TEMP VIEW stat_minute (kind, minute, n) AS
+        SELECT kind, minute, sum(n) FROM synchronized.stat_mesh_minute GROUP BY kind, minute""")
+    # A group's id is its signature: the same at every node (a local group's id is this node's alone).
+    db.execute("""CREATE TEMP VIEW diag AS SELECT signature AS id, kind, signature, count, first_seen, last_seen, app, os,
+        model, payload, done, done_builds, done_at FROM synchronized.mesh_diag""")
+    db.execute("""CREATE TEMP VIEW diag_build AS SELECT signature AS diagnostic_id, app, count, last_seen
+        FROM synchronized.mesh_diag_build""")
+    db.execute("""CREATE TEMP VIEW diag_install AS SELECT signature AS diagnostic_id, install, day, at
+        FROM synchronized.mesh_diag_install""")
+    newest = dict(db.execute("SELECT node, max(hour) FROM synchronized.stat_mesh GROUP BY node").fetchall())
+    hour = now // 3_600_000
+    members = [n["id"] for n in envs.get(name).get("nodes", [])] or sorted(newest)
+    return [{"id": n, "at": newest[n] * 3_600_000 if n in newest else None,
+             "error": None if newest.get(n, -9) >= hour - 1 else "stale" if n in newest else "no counts in the mesh"}
+            for n in members]
 
 
 def prepare_stats(db):
@@ -625,10 +611,12 @@ def diagnostics(db):
         for i, app, n, seen in db.execute("SELECT diagnostic_id, app, count, last_seen FROM diag_build ORDER BY app"):
             builds.setdefault(i, []).append([app, n, seen])
     now_h = int(time.time()) // 3600
-    for i, hour, n in db.execute("SELECT cast(key AS INTEGER), hour, value FROM stat WHERE metric = 'diag' AND hour > ? AND hour <= ?", (now_h - 24, now_h)):
-        hours.setdefault(i, [0] * 24)[23 - (now_h - hour)] += n
+    # A group's id: this hub's integer, or its signature where the mesh's groups are read (mesh_views); the hours'
+    # key is the same one as text.
+    for key, hour, n in db.execute("SELECT key, hour, value FROM stat WHERE metric = 'diag' AND hour > ? AND hour <= ?", (now_h - 24, now_h)):
+        hours.setdefault(str(key), [0] * 24)[23 - (now_h - hour)] += n
     for r in rows:
-        r["builds"], r["hours_24h"] = builds.get(r["id"], []), hours.get(r["id"], [0] * 24)
+        r["builds"], r["hours_24h"] = builds.get(r["id"], []), hours.get(str(r["id"]), [0] * 24)
     return with_causes(db, rows)
 
 
@@ -807,7 +795,7 @@ def hub(name: str, path: str) -> dict:
 
     try:
         prepare_stats(db)
-        counted = part("counted", lambda: add_peer_counts(db, name, int(time.time() * 1000)), [])
+        counted = part("counted", lambda: mesh_views(db, name, int(time.time() * 1000)), [])
         one = lambda sql, *args: db.execute(sql, args).fetchone()[0]  # noqa: E731
         now = int(time.time() * 1000)
         bots = list(envs.get(name).get("bot_apps", {}))
