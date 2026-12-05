@@ -1,73 +1,39 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 532 656" width="532" height="656" font-family="Inter, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="A message's journey and what each hop sees. 1 Alice's phone encrypts it with libsignal and sees everything. 2 Cloudflare passes on a sealed request and sees IP, time and size, not what is inside. 3 The nearest node stores a sealed envelope; it sees Bob's inbox, the size, the sender's IP and the time, not which account sent it, and keeps the envelope and its time, never the IP. 4 Murmur keeps a copy in a second zone: the same row, Bob's inbox, time and size, no IP, no sender. 5 Bob's nearest node holds it and wakes his phone; it sees Bob's inbox, time, size and Bob's IP, and deletes it once Bob has it, within 30 days. 6 Bob's phone decrypts it and sees the message and that Alice sent it.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 196" width="640" height="196" font-family="Inter, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="A message goes from Alice's phone through Cloudflare and the mesh of nodes to Bob's phone. It is open only on the two phones and sealed everywhere in between.">
 <style>
-.land{fill:#e9eef4} .mesh{stroke:#c58a2c;stroke-width:2.5;fill:none} .grow{stroke:#c58a2c;stroke-width:2;stroke-dasharray:5 5;fill:none}
-.node{fill:#eef3f8;stroke:#3f7cab;stroke-width:3} .dot{fill:#3f7cab} .new{fill:none;stroke:#3f7cab;stroke-width:2;stroke-dasharray:4 4}
-.city{font-size:15px;font-weight:700;fill:#1d1824;paint-order:stroke;stroke:#ffffff;stroke-width:4px;stroke-linejoin:round}
-.hint{font-size:13px;font-weight:700;fill:#3f7cab;paint-order:stroke;stroke:#ffffff;stroke-width:4px;stroke-linejoin:round}
-.phone{fill:#efe6fa;stroke:#8a5cc4;stroke-width:2.5} .screen{fill:#8a5cc4} .who{font-size:15px;font-weight:700;fill:#8a5cc4;paint-order:stroke;stroke:#ffffff;stroke-width:4px;stroke-linejoin:round}
-.route{stroke:#2d7a4f;stroke-width:3.5;stroke-dasharray:9 6;stroke-linecap:round;fill:none} .env{fill:#ffffff;stroke:#2d7a4f;stroke-width:2.5;stroke-linejoin:round}
-.lockb{fill:#2d7a4f} .locks{fill:none;stroke:#2d7a4f;stroke-width:3} .e2et{font-size:15px;font-weight:700;fill:#2d7a4f;paint-order:stroke;stroke:#ffffff;stroke-width:4px;stroke-linejoin:round}
-.e2es{font-size:13px;fill:#4a4258;paint-order:stroke;stroke:#ffffff;stroke-width:4px;stroke-linejoin:round}
-.card{fill:#f6f8fa;stroke:#c9c2d6;stroke-width:1.5} .cardo{fill:#efe6fa;stroke:#8a5cc4;stroke-width:2} .cardn{fill:#eef3f8;stroke:#3f7cab;stroke-width:2}
-.cardc{fill:#ffffff;stroke:#c9c2d6;stroke-width:2} .cardz{fill:#f8ecd6;stroke:#c58a2c;stroke-width:2}
-.num{fill:#1d1824} .numt{font-size:13px;font-weight:700;fill:#ffffff} .h{font-size:18px;font-weight:700;fill:#1d1824}
-.s{font-size:15px;fill:#4a4258} .see{font-size:15px;font-weight:700;fill:#c58a2c} .keep{font-size:15px;font-weight:700;fill:#3f7cab} .arr{stroke:#c58a2c;stroke-width:3;fill:none} .fa{fill:#c58a2c}
+.phone{fill:#efe6fa;stroke:#8a5cc4;stroke-width:3} .screen{fill:#8a5cc4} .cloud{fill:#ffffff;stroke:#a89eb8;stroke-width:3}
+.node{fill:#eef3f8;stroke:#3f7cab;stroke-width:3} .dot{fill:#3f7cab} .mesh{stroke:#c58a2c;stroke-width:3}
+.open{fill:#ffffff;stroke:#8a5cc4;stroke-width:3;stroke-linejoin:round} .sheet{fill:#ffffff;stroke:#8a5cc4;stroke-width:2} .ln{stroke:#8a5cc4;stroke-width:2}
+.sealed{fill:#ffffff;stroke:#2d7a4f;stroke-width:3;stroke-linejoin:round} .lockb{fill:#2d7a4f} .locks{fill:none;stroke:#2d7a4f;stroke-width:3}
+.arr{stroke:#c58a2c;stroke-width:3.5;fill:none} .fa{fill:#c58a2c}
+.label{font-size:22px;font-weight:700;fill:#1d1824} .tag{font-size:19px;font-weight:700} .tago{fill:#8a5cc4} .tags{fill:#2d7a4f}
 @media (prefers-color-scheme: dark) {
-.land{fill:#1b2330} .mesh,.grow,.arr{stroke:#e3a84c} .fa,.see{fill:#e3a84c}
-.node{fill:#1f2a38;stroke:#6fa8d0} .dot{fill:#6fa8d0} .new{stroke:#6fa8d0}
-.city{fill:#ece6f3;stroke:#0d1117} .hint{fill:#6fa8d0;stroke:#0d1117}
-.phone{fill:#2b2238;stroke:#c79bf0} .screen{fill:#c79bf0} .who{fill:#c79bf0;stroke:#0d1117}
-.route{stroke:#6cc28e} .env{fill:#0d1117;stroke:#6cc28e} .lockb{fill:#6cc28e} .locks{stroke:#6cc28e} .e2et{fill:#6cc28e;stroke:#0d1117} .e2es{fill:#bdb3cc;stroke:#0d1117}
-.card{fill:#0d1117;stroke:#3d3550} .cardo{fill:#2b2238;stroke:#c79bf0} .cardn{fill:#1f2a38;stroke:#6fa8d0} .cardc{fill:#241e2e;stroke:#5a5070}
-.cardz{fill:#3b2e1c;stroke:#e3a84c} .num{fill:#ece6f3} .numt{fill:#0d1117} .h{fill:#ece6f3} .s{fill:#bdb3cc} .keep{fill:#6fa8d0} }
+.phone{fill:#2b2238;stroke:#c79bf0} .screen{fill:#c79bf0} .cloud{fill:#241e2e;stroke:#a89eb8} .node{fill:#1f2a38;stroke:#6fa8d0}
+.dot{fill:#6fa8d0} .mesh{stroke:#e3a84c} .open,.sheet{fill:#0d1117;stroke:#c79bf0} .ln{stroke:#c79bf0}
+.sealed{fill:#0d1117;stroke:#6cc28e} .lockb{fill:#6cc28e} .locks{stroke:#6cc28e} .arr{stroke:#e3a84c} .fa{fill:#e3a84c}
+.label{fill:#ece6f3} .tago{fill:#c79bf0} .tags{fill:#6cc28e} }
 </style>
-<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" class="fa"/></marker></defs>
-<rect class="cardo" x="10" y="10" width="236" height="141" rx="12"/>
-<circle class="num" cx="34" cy="36" r="12"/><text class="numt" x="34" y="41" text-anchor="middle">1</text>
-<text class="h" x="54" y="42">Alice's phone</text>
-<text class="s" x="26" y="76">encrypts it (libsignal, PQXDH)</text>
-<text class="see" x="26" y="108">👁 sees everything:</text>
-<text class="see" x="26" y="129">she wrote it</text>
-<line class="arr" x1="248" y1="80.5" x2="282" y2="80.5" marker-end="url(#a)"/>
-<rect class="cardc" x="286" y="10" width="236" height="141" rx="12"/>
-<circle class="num" cx="310" cy="36" r="12"/><text class="numt" x="310" y="41" text-anchor="middle">2</text>
-<text class="h" x="330" y="42">Cloudflare</text>
-<text class="s" x="302" y="76">passes on a sealed request</text>
-<text class="see" x="302" y="108">👁 sees IP, time, size;</text>
-<text class="see" x="302" y="129">not what's inside (OHTTP)</text>
-<line class="arr" x1="404.0" y1="153" x2="404.0" y2="193" marker-end="url(#a)"/>
-<rect class="cardn" x="286" y="197" width="236" height="212" rx="12"/>
-<circle class="num" cx="310" cy="223" r="12"/><text class="numt" x="310" y="228" text-anchor="middle">3</text>
-<text class="h" x="330" y="229">Nearest node</text>
-<text class="s" x="302" y="263">stores a sealed envelope</text>
-<text class="see" x="302" y="295">👁 sees Bob's inbox, size,</text>
-<text class="see" x="302" y="316">the sender's IP and time;</text>
-<text class="see" x="302" y="337">not which account sent it</text>
-<text class="keep" x="302" y="366">💾 keeps envelope + time;</text>
-<text class="keep" x="302" y="387">the IP is never stored</text>
-<line class="arr" x1="284" y1="303.0" x2="250" y2="303.0" marker-end="url(#a)"/>
-<rect class="cardz" x="10" y="197" width="236" height="212" rx="12"/>
-<circle class="num" cx="34" cy="223" r="12"/><text class="numt" x="34" y="228" text-anchor="middle">4</text>
-<text class="h" x="54" y="229">Second zone</text>
-<text class="s" x="26" y="263">Murmur keeps a copy</text>
-<text class="see" x="26" y="295">👁 sees the stored row:</text>
-<text class="see" x="26" y="316">Bob's inbox, time, size</text>
-<text class="keep" x="26" y="345">💾 keeps the same row:</text>
-<text class="keep" x="26" y="366">no IP, no sender</text>
-<line class="arr" x1="128.0" y1="411" x2="128.0" y2="451" marker-end="url(#a)"/>
-<rect class="cardn" x="10" y="455" width="236" height="191" rx="12"/>
-<circle class="num" cx="34" cy="481" r="12"/><text class="numt" x="34" y="486" text-anchor="middle">5</text>
-<text class="h" x="54" y="487">Bob's nearest node</text>
-<text class="s" x="26" y="521">holds it, wakes his phone</text>
-<text class="see" x="26" y="553">👁 sees Bob's inbox, time,</text>
-<text class="see" x="26" y="574">size, and Bob's IP</text>
-<text class="keep" x="26" y="603">💾 deletes it once Bob</text>
-<text class="keep" x="26" y="624">has it (≤ 30 days)</text>
-<line class="arr" x1="248" y1="550.5" x2="282" y2="550.5" marker-end="url(#a)"/>
-<rect class="cardo" x="286" y="455" width="236" height="191" rx="12"/>
-<circle class="num" cx="310" cy="481" r="12"/><text class="numt" x="310" y="486" text-anchor="middle">6</text>
-<text class="h" x="330" y="487">Bob's phone</text>
-<text class="s" x="302" y="521">decrypts it (libsignal)</text>
-<text class="see" x="302" y="553">👁 sees the message,</text>
-<text class="see" x="302" y="574">and that Alice sent it</text>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5L0 10z" class="fa"/></marker></defs>
+<line class="arr" x1="124" y1="118" x2="194" y2="118" marker-end="url(#a)"/>
+<line class="arr" x1="284" y1="118" x2="354" y2="118" marker-end="url(#a)"/>
+<line class="arr" x1="444" y1="118" x2="514" y2="118" marker-end="url(#a)"/>
+<rect class="phone" x="63" y="88" width="34" height="60" rx="7"/><rect class="screen" x="69" y="97" width="22" height="36" rx="2" opacity=".3"/><circle class="screen" cx="80" cy="140" r="3"/>
+<path class="open" d="M56 38 L80 18 L104 38"/><rect class="sheet" x="64" y="24" width="32" height="26" rx="2"/><line class="ln" x1="70" y1="32" x2="90" y2="32"/><line class="ln" x1="70" y1="39" x2="86" y2="39"/><path class="open" d="M56 38 V62 H104 V38 L80 52 Z"/>
+<text class="tag tago" x="110" y="46">open</text>
+<rect class="phone" x="543" y="88" width="34" height="60" rx="7"/><rect class="screen" x="549" y="97" width="22" height="36" rx="2" opacity=".3"/><circle class="screen" cx="560" cy="140" r="3"/>
+<path class="open" d="M536 38 L560 18 L584 38"/><rect class="sheet" x="544" y="24" width="32" height="26" rx="2"/><line class="ln" x1="550" y1="32" x2="570" y2="32"/><line class="ln" x1="550" y1="39" x2="566" y2="39"/><path class="open" d="M536 38 V62 H584 V38 L560 52 Z"/>
+<text class="tag tago" x="590" y="46">open</text>
+<path class="cloud" d="M206 136 a16 16 0 0 1 4 -31 a22 22 0 0 1 41 -8 a17 17 0 0 1 27 20 a12 12 0 0 1 -2 19 Z"/>
+<line class="mesh" x1="374" y1="134" x2="426" y2="134"/>
+<line class="mesh" x1="426" y1="134" x2="400" y2="94"/>
+<line class="mesh" x1="400" y1="94" x2="374" y2="134"/>
+<circle class="node" cx="374" cy="134" r="12"/><circle class="dot" cx="374" cy="134" r="5"/>
+<circle class="node" cx="426" cy="134" r="12"/><circle class="dot" cx="426" cy="134" r="5"/>
+<circle class="node" cx="400" cy="94" r="12"/><circle class="dot" cx="400" cy="94" r="5"/>
+<rect class="sealed" x="212" y="30" width="48" height="32" rx="3"/><path class="sealed" d="M212 31 L236 48 L260 31" fill="none"/><path class="locks" d="M252 54 v-4 a6 6 0 0 1 12 0 v4"/><rect class="lockb" x="248" y="54" width="20" height="15" rx="3"/>
+<rect class="sealed" x="372" y="30" width="48" height="32" rx="3"/><path class="sealed" d="M372 31 L396 48 L420 31" fill="none"/><path class="locks" d="M412 54 v-4 a6 6 0 0 1 12 0 v4"/><rect class="lockb" x="408" y="54" width="20" height="15" rx="3"/>
+<text class="tag tags" x="320.0" y="50" text-anchor="middle">sealed</text>
+<text class="label" x="80" y="182" text-anchor="middle">Alice</text>
+<text class="label" x="240" y="182" text-anchor="middle">Cloudflare</text>
+<text class="label" x="400" y="182" text-anchor="middle">Nodes</text>
+<text class="label" x="560" y="182" text-anchor="middle">Bob</text>
 </svg>

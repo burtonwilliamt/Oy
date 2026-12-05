@@ -24,9 +24,15 @@ on Oy.
 
 ## How a message travels
 
-<p align="center"><img src="dev/img/journey.svg?v=3" width="532" alt="A message's journey and what each hop sees. 1 Alice's phone encrypts it with libsignal and sees everything. 2 Cloudflare passes on a sealed request and sees IP, time and size, not what is inside. 3 The nearest node stores a sealed envelope; it sees Bob's inbox, the size, the sender's IP and the time, not which account sent it, and keeps the envelope and its time, never the IP. 4 Murmur keeps a copy in a second zone: the same row, Bob's inbox, time and size, no IP, no sender. 5 Bob's nearest node holds it and wakes his phone; it sees Bob's inbox, time, size and Bob's IP, and deletes it once Bob has it, within 30 days. 6 Bob's phone decrypts it and sees the message and that Alice sent it."></p>
+<p align="center"><img src="dev/img/journey.svg?v=5" width="640" alt="A message goes from Alice's phone through Cloudflare and the mesh of nodes to Bob's phone. It is open only on the two phones and sealed everywhere in between."></p>
 
-Every hop sees only what it needs to pass the message on; only Bob's phone can read it.
+Who sees what:
+
+| Hop | Sees | Keeps |
+|---|---|---|
+| Alice's and Bob's phones | the message | what the app keeps |
+| Cloudflare | IP, time and size of each request; not its content (OHTTP) | Cloudflare's own logs, outside Oy |
+| Nodes | recipient's inbox, size, time, sender's IP; not the sending account (sealed sender) | the sealed envelope and its time, on at least 2 nodes in 2 zones, until delivered (max 30 days); IPs only in memory, for rate limits |
 
 ## Data
 
