@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 430" width="800" height="430" font-family="Inter, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="A world map with Oy nodes in Chicago, Frankfurt and Tokyo, linked as one mesh, and a dashed new node joining near Sydney. Alice in Europe talks to the Frankfurt node, Bob in East Asia to the Tokyo node. Their messages are end-to-end encrypted: the servers only see sealed envelopes.">
+<style>
+.land{fill:#e9eef4} .mesh{stroke:#c58a2c;stroke-width:2.5;fill:none} .grow{stroke:#c58a2c;stroke-width:2;stroke-dasharray:5 5;fill:none}
+.node{fill:#eef3f8;stroke:#3f7cab;stroke-width:3} .dot{fill:#3f7cab} .new{fill:none;stroke:#3f7cab;stroke-width:2;stroke-dasharray:4 4}
+.city{font-size:15px;font-weight:700;fill:#1d1824;paint-order:stroke;stroke:#ffffff;stroke-width:4px;stroke-linejoin:round}
+.hint{font-size:13px;font-weight:700;fill:#3f7cab;paint-order:stroke;stroke:#ffffff;stroke-width:4px;stroke-linejoin:round}
+.phone{fill:#efe6fa;stroke:#8a5cc4;stroke-width:2.5} .screen{fill:#8a5cc4} .who{font-size:15px;font-weight:700;fill:#8a5cc4;paint-order:stroke;stroke:#ffffff;stroke-width:4px;stroke-linejoin:round}
+.near{stroke:#8a5cc4;stroke-width:2.5;fill:none} .e2e{stroke:#2d7a4f;stroke-width:3;stroke-dasharray:2 7;stroke-linecap:round;fill:none}
+.lockb{fill:#2d7a4f} .locks{fill:none;stroke:#2d7a4f;stroke-width:3} .e2et{font-size:15px;font-weight:700;fill:#2d7a4f;paint-order:stroke;stroke:#ffffff;stroke-width:4px;stroke-linejoin:round}
+.e2es{font-size:13px;fill:#4a4258;paint-order:stroke;stroke:#ffffff;stroke-width:4px;stroke-linejoin:round}
+.card{fill:#f6f8fa;stroke:#c9c2d6;stroke-width:1.5} .cardo{fill:#efe6fa;stroke:#8a5cc4;stroke-width:2} .cardn{fill:#eef3f8;stroke:#3f7cab;stroke-width:2}
+.cardc{fill:#ffffff;stroke:#c9c2d6;stroke-width:2} .cardz{fill:#f8ecd6;stroke:#c58a2c;stroke-width:2}
+.num{fill:#1d1824} .numt{font-size:13px;font-weight:700;fill:#ffffff} .h{font-size:18px;font-weight:700;fill:#1d1824}
+.s{font-size:15px;fill:#4a4258} .see{font-size:15px;font-weight:700;fill:#c58a2c} .arr{stroke:#c58a2c;stroke-width:3;fill:none} .fa{fill:#c58a2c}
+@media (prefers-color-scheme: dark) {
+.land{fill:#1b2330} .mesh,.grow,.arr{stroke:#e3a84c} .fa,.see{fill:#e3a84c}
+.node{fill:#1f2a38;stroke:#6fa8d0} .dot{fill:#6fa8d0} .new{stroke:#6fa8d0}
+.city{fill:#ece6f3;stroke:#0d1117} .hint{fill:#6fa8d0;stroke:#0d1117}
+.phone{fill:#2b2238;stroke:#c79bf0} .screen{fill:#c79bf0} .who{fill:#c79bf0;stroke:#0d1117} .near{stroke:#c79bf0}
+.e2e{stroke:#6cc28e} .lockb{fill:#6cc28e} .locks{stroke:#6cc28e} .e2et{fill:#6cc28e;stroke:#0d1117} .e2es{fill:#bdb3cc;stroke:#0d1117}
+.card{fill:#0d1117;stroke:#3d3550} .cardo{fill:#2b2238;stroke:#c79bf0} .cardn{fill:#1f2a38;stroke:#6fa8d0} .cardc{fill:#241e2e;stroke:#5a5070}
+.cardz{fill:#3b2e1c;stroke:#e3a84c} .num{fill:#ece6f3} .numt{fill:#0d1117} .h{fill:#ece6f3} .s{fill:#bdb3cc} }
+</style>
+<path class="land" d="M31.1 74.2 L66.7 62.5 L122.2 64.8 L188.9 57.8 L222.2 69.5 L262.2 93.1 L275.6 111.9 L253.3 126.0 L231.1 140.1 L220.0 156.6 L220.0 170.7 L200.0 161.3 L184.4 168.4 L184.4 184.8 L204.4 191.9 L215.6 208.4 L226.7 210.7 L195.6 194.2 L166.7 182.5 L151.1 163.6 L137.8 149.5 L124.4 130.7 L122.2 114.2 L100.0 95.4 L66.7 88.4 L33.3 88.4 Z"/>
+<path class="land" d="M277.8 88.4 L304.4 88.4 L355.6 64.8 L355.6 41.3 L266.7 41.3 L240.0 48.4 Z"/>
+<path class="land" d="M222.2 208.4 L240.0 201.3 L262.2 206.0 L288.9 224.8 L322.2 243.6 L311.1 281.3 L293.3 295.4 L271.1 318.9 L255.6 328.4 L248.9 356.6 L235.6 347.2 L237.8 316.6 L242.2 271.9 L228.9 253.1 L220.0 236.6 Z"/>
+<path class="land" d="M377.8 144.8 L380.0 128.4 L395.6 126.0 L388.9 116.6 L404.4 109.5 L417.8 102.5 L411.1 93.1 L422.2 81.3 L437.8 67.2 L462.2 62.5 L488.9 71.9 L500.0 88.4 L506.7 121.3 L480.0 123.6 L462.2 133.1 L453.3 144.8 L435.6 140.1 L426.7 126.0 L417.8 126.0 L406.7 128.4 L397.8 142.5 Z"/>
+<path class="land" d="M386.7 111.9 L404.4 109.5 L400.0 102.5 L393.3 93.1 L386.7 95.4 Z"/>
+<path class="land" d="M362.2 194.2 L364.4 177.8 L377.8 158.9 L386.7 144.8 L422.2 142.5 L444.4 154.2 L471.1 156.6 L477.8 173.1 L495.6 201.3 L513.3 203.6 L491.1 234.2 L488.9 264.8 L477.8 286.0 L460.0 309.5 L440.0 309.5 L431.1 281.3 L426.7 241.3 L420.0 220.1 L382.2 220.1 L366.7 206.0 Z"/>
+<path class="land" d="M462.2 133.1 L480.0 123.6 L506.7 121.3 L500.0 88.4 L488.9 71.9 L533.3 64.8 L577.8 57.8 L633.3 48.4 L711.1 60.1 L777.8 64.8 L795.6 74.2 L755.6 88.4 L715.6 104.8 L700.0 128.4 L684.4 140.1 L671.1 158.9 L666.7 177.8 L640.0 180.1 L633.3 206.0 L622.2 198.9 L617.8 210.7 L608.9 189.5 L600.0 177.8 L577.8 198.9 L571.1 210.7 L560.0 182.5 L546.7 170.7 L526.7 168.4 L511.1 158.9 L524.4 177.8 L515.6 191.9 L495.6 198.9 L477.8 163.6 L477.8 144.8 Z"/>
+<path class="land" d="M688.9 156.6 L697.8 149.5 L711.1 147.2 L713.3 135.4 L715.6 123.6 L708.9 133.1 L704.4 142.5 L693.3 147.2 Z"/>
+<path class="land" d="M611.1 217.8 L635.6 243.6 L655.6 248.4 L666.7 250.7 L677.8 248.4 L662.2 238.9 L644.4 234.2 L631.1 227.2 Z"/>
+<path class="land" d="M653.3 281.3 L671.1 271.9 L688.9 257.8 L704.4 257.8 L715.6 255.4 L724.4 274.2 L740.0 290.7 L733.3 316.6 L720.0 318.9 L706.7 309.5 L691.1 302.5 L675.6 307.2 L655.6 309.5 Z"/>
+<path class="mesh" d="M205.3 130.9 Q312.3 75.9 419.3 111.6"/>
+<path class="mesh" d="M419.3 111.6 Q564.85 51.599999999999994 710.4 145.5"/>
+<path class="mesh" d="M205.3 130.9 Q457.85 10 710.4 145.5"/>
+<path class="grow" d="M710.4 145.5 Q740.4 227.4 736.0 309.3"/>
+<line class="near" x1="391.1" y1="133.1" x2="419.3" y2="111.6"/>
+<line class="near" x1="662.2" y1="156.6" x2="710.4" y2="145.5"/>
+<path class="e2e" d="M391.1 155.1 Q526.6500000000001 412 662.2 178.6"/>
+<path class="locks" d="M519.6500000000001 283.425 v-6 a7 7 0 0 1 14 0 v6"/><rect class="lockb" x="515.6500000000001" y="283.425" width="22" height="17" rx="3"/>
+<text class="e2et" x="526.6500000000001" y="323.425" text-anchor="middle">end-to-end encrypted</text>
+<text class="e2es" x="526.6500000000001" y="341.425" text-anchor="middle">servers only see sealed envelopes</text>
+<circle class="node" cx="205.3" cy="130.9" r="11"/><circle class="dot" cx="205.3" cy="130.9" r="4.5"/>
+<text class="city" x="189.3" y="135.9" text-anchor="end">Chicago</text>
+<circle class="node" cx="419.3" cy="111.6" r="11"/><circle class="dot" cx="419.3" cy="111.6" r="4.5"/>
+<text class="city" x="419.3" y="93.6" text-anchor="middle">Frankfurt</text>
+<circle class="node" cx="710.4" cy="145.5" r="11"/><circle class="dot" cx="710.4" cy="145.5" r="4.5"/>
+<text class="city" x="726.4" y="150.5" text-anchor="start">Tokyo</text>
+<circle class="new" cx="736.0" cy="309.3" r="11"/>
+<text class="hint" x="719.0" y="314.3" text-anchor="end">+ node</text>
+<rect class="phone" x="380.1" y="114.1" width="22" height="38" rx="5"/><rect class="screen" x="384.1" y="120.1" width="14" height="22" rx="2" opacity=".35"/><circle class="screen" cx="391.1" cy="146.1" r="2"/><text class="who" x="373.1" y="138.1" text-anchor="end">Alice</text>
+<rect class="phone" x="651.2" y="137.6" width="22" height="38" rx="5"/><rect class="screen" x="655.2" y="143.6" width="14" height="22" rx="2" opacity=".35"/><circle class="screen" cx="662.2" cy="169.6" r="2"/><text class="who" x="644.2" y="161.6" text-anchor="end">Bob</text>
+</svg>

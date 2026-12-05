@@ -12,7 +12,7 @@ one node, and add nodes around the world later without changing the app: they sh
 [Murmur](https://github.com/chriopter/murmur). [Yo](https://github.com/YoAgain/yo) runs
 on Oy.
 
-<p align="center"><img src="dev/img/layers.svg?v=3" width="800" alt="On the phone: the app on the Oy client. It talks to the Oy server, which runs on Murmur. There are many servers."></p>
+<p align="center"><img src="dev/img/world.svg?v=1" width="800" alt="A world map with Oy nodes in Chicago, Frankfurt and Tokyo, linked as one mesh, and a dashed new node joining near Sydney. Alice in Europe talks to the Frankfurt node, Bob in East Asia to the Tokyo node. Their messages are end-to-end encrypted: the servers only see sealed envelopes."></p>
 
 - 🔒 **End-to-end encrypted** with libsignal, the library inside Signal. The servers store messages they cannot read.
 - 🌍 **One node or a mesh:** nodes share one database through [Murmur](https://github.com/chriopter/murmur), so each
@@ -24,10 +24,9 @@ on Oy.
 
 ## How a message travels
 
-<p align="center"><img src="dev/img/path.svg?v=3" width="800" alt="A message goes from the phone through Cloudflare to the nearest Oy node, which shares it with the other nodes of the mesh."></p>
+<p align="center"><img src="dev/img/journey.svg?v=2" width="532" alt="A message's journey and what each hop sees. 1 Alice's phone encrypts it with libsignal and sees everything. 2 Cloudflare passes on a sealed request and sees only IP, time and size. 3 The nearest node stores a sealed envelope; it sees Bob's inbox and the size, not who sent it. 4 Murmur keeps a copy in a second zone, the same sealed bytes. 5 Bob's nearest node holds it and wakes his phone. 6 Bob's phone decrypts it and sees the message from Alice."></p>
 
-The app encrypts the message and sends it through Cloudflare to the nearest node. That node stores it, and Murmur
-copies it to the node where the recipient fetches it.
+Every hop sees only what it needs to pass the message on; only Bob's phone can read it.
 
 ## Data
 
