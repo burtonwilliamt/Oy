@@ -145,6 +145,22 @@ const nodeStatsView = (nodes, now) => {
 // services are down as a whole already).
 const nodeWarnings = (nodes, now) => (nodes || []).filter((n) => n && !n.unreachable && now - (n.at_ms || 0) <= 180000)
   .flatMap((n) => (n.health?.warnings || []).map((text) => ({ label: nodeLabel(n), text })));
+// Every node's server (oy_node_stats.py system: CPU, memory, disk, network) for the header's dials: CPU, memory
+// and disk the busiest node's (each node's in the hover), the network all nodes' together. Nodes not heard from in 3
+// minutes are left out; null with none (the dials stay this server's).
+const meshSystem = (nodes, now) => {
+  const list = (nodes || []).filter((n) => n && !n.unreachable && n.system && now - (n.at_ms || 0) <= 180000);
+  if (!list.length) return null;
+  const rows = list.map((n) => {
+    const s = n.system, m = s.memory, d = s.disk;
+    return { label: nodeLabel(n), cpu: s.cpu ?? null, mem: m?.total ? 100 * (m.total - m.available) / m.total : null,
+      disk: d?.total ? 100 * d.used / d.total : null, rx: s.rx_per_s ?? null, tx: s.tx_per_s ?? null, load: s.load || null,
+      cores: s.cores || null, memory: m || null, diskBytes: d || null };
+  });
+  const top = (k) => rows.reduce((best, r) => (r[k] != null && (best == null || r[k] > best[k]) ? r : best), null);
+  const sum = (k) => (rows.some((r) => r[k] != null) ? rows.reduce((a, r) => a + (r[k] || 0), 0) : null);
+  return { rows, cpu: top("cpu"), mem: top("mem"), disk: top("disk"), rx: sum("rx"), tx: sum("tx") };
+};
 // </node-stats-view>
 // A crash or error group's title and text from its payload; "expected" ones (known to happen) count but stay hidden.
 const diagPayload = (d) => {
@@ -467,12 +483,15 @@ if (document.body.classList.contains("login")) {
     set("host", s.host || "");
     const firstSample = !srvNow;
     srvNow = s;
-    serverPercent("cpu", s.cpu?.percent);
+    // The whole mesh's servers where their node stats come in (meshSystem), else this one's.
+    const ms = meshSystem(s.nodes, Date.now());
+    s.meshSystem = ms;
     const m = s.memory, d = s.disk;
-    serverPercent("mem", m?.total ? 100 * (m.total - m.available) / m.total : null);
-    serverPercent("disk", d?.total ? 100 * d.used / d.total : null);
+    serverPercent("cpu", ms?.cpu ? ms.cpu.cpu : s.cpu?.percent);
+    serverPercent("mem", ms?.mem ? ms.mem.mem : m?.total ? 100 * (m.total - m.available) / m.total : null);
+    serverPercent("disk", ms?.disk ? ms.disk.disk : d?.total ? 100 * d.used / d.total : null);
     part(() => {
-      const n = s.network || {};
+      const n = ms && ms.rx != null ? { rx_per_s: ms.rx, tx_per_s: ms.tx } : s.network || {};
       // Below 100 KB/s in KB/s ("79K"), from there in Mbit/s with one decimal ("1.4M").
       const k = v => {
         if (v == null) return "–";
@@ -905,12 +924,21 @@ if (document.body.classList.contains("login")) {
     hint($("problem-dial"), () => problemCard || { head: "Problems", note: "Waiting for data" });
     hint($("mesh-svg"), () => meshNow ? { head: "Mesh, round trips", rows: meshNow.rows } : { head: "Mesh", note: "No status from yo-mesh on this server" });
     const pct = (v) => `${Math.round(v)} %`;
+    // Each node's figure under a dial's own (meshSystem), the busiest marked; none on a server without node stats.
+    const perNode = (key, fmt) => {
+      const ms = srvNow?.meshSystem;
+      if (!ms) return [];
+      const top = ms[key];
+      return [{ section: key === "net" ? "Per node (the dial: all together)" : "Per node (the dial: the busiest)" },
+        ...ms.rows.map((r) => ({ label: r.label + (top && r === top ? " ●" : ""), value: fmt(r) }))];
+    };
+    const sysPct = (k) => (r) => (r[k] == null ? "–" : pct(r[k]));
     hint($("c-cpu"), () => { const s = srvNow || {}, c = s.cpu || {};
-      return { cap: 1, head: "CPU", nodes: histNode((p) => p[1] ?? 0, pct), rows: [c.cores ? { label: "Cores", value: String(c.cores) } : null, c.load?.length ? { label: "Load", value: c.load.map((x) => x.toFixed(2)).join(" · ") } : null, s.uptime == null ? null : { label: "Up", value: span(s.uptime) }] }; });
+      return { cap: 1, head: "CPU", nodes: histNode((p) => p[1] ?? 0, pct), rows: [c.cores ? { label: "Cores", value: String(c.cores) } : null, c.load?.length ? { label: "Load", value: c.load.map((x) => x.toFixed(2)).join(" · ") } : null, s.uptime == null ? null : { label: "Up", value: span(s.uptime) }, ...perNode("cpu", (r) => `${r.cpu == null ? "–" : pct(r.cpu)}${r.load ? ` · load ${r.load[0].toFixed(2)}` : ""}`)] }; });
     hint($("c-mem"), () => { const m = (srvNow || {}).memory, used = m ? m.total - m.available : 0;
-      return { cap: 1, head: "Memory", nodes: histNode((p) => p[2] ?? 0, pct), rows: m ? [{ label: "Used", value: `${bytes(used)} of ${bytes(m.total)}` }, m.swap_total ? { label: "Swap", value: bytes(m.swap_total - m.swap_free) } : null] : [] }; });
+      return { cap: 1, head: "Memory", nodes: histNode((p) => p[2] ?? 0, pct), rows: m ? [{ label: "Used", value: `${bytes(used)} of ${bytes(m.total)}` }, m.swap_total ? { label: "Swap", value: bytes(m.swap_total - m.swap_free) } : null, ...perNode("mem", (r) => `${sysPct("mem")(r)}${r.memory ? ` of ${bytes(r.memory.total)}` : ""}`)] : perNode("mem", sysPct("mem")) }; });
     hint($("c-disk"), () => { const d = (srvNow || {}).disk;
-      return { cap: 1, head: "Disk", rows: d ? [{ label: "Used", value: bytes(d.used) }, { label: "Free", value: bytes(d.free) }, { label: "Size", value: bytes(d.total) }] : [{ label: "Disk", value: "unknown" }] }; });
+      return { cap: 1, head: "Disk", rows: d ? [{ label: "Used", value: bytes(d.used) }, { label: "Free", value: bytes(d.free) }, { label: "Size", value: bytes(d.total) }, ...perNode("disk", (r) => `${sysPct("disk")(r)}${r.diskBytes ? ` of ${bytes(r.diskBytes.total)}` : ""}`)] : [{ label: "Disk", value: "unknown" }] }; });
     hint($("c-net"), () => {
       const n = srvNow?.network || {}, recent = srvNow?.history || [];
       const throughput = (p) => (p[4] || 0) + (p[5] || 0);
@@ -929,7 +957,8 @@ if (document.body.classList.contains("login")) {
         nodes.push(plotWithAxis(chart, clock(recent[0][0]), clock(recent.at(-1)[0])), caption);
       }
       return { cap: 1, head: "LAN", note: "K = KB/s · M = Mbit/s", nodes,
-        rows: [{ label: "Down", value: rate(n.rx_per_s) }, { label: "Up", value: rate(n.tx_per_s) }] };
+        rows: [{ label: "Down (this server)", value: rate(n.rx_per_s) }, { label: "Up (this server)", value: rate(n.tx_per_s) },
+          ...perNode("net", (r) => `↓${rate(r.rx)} ↑${rate(r.tx)}`)] };
     });
     const updateDetails = () => {
       const u = updData;
@@ -2081,7 +2110,7 @@ if (document.body.classList.contains("login")) {
   const LIVE_SPREAD = 10000, LIVE_CAP = 30, LIVE_BARS = 10, LIVE_FLY = 540;
   const LIVE_DEAD = 35000, LIVE_RETRY = 2000, LIVE_RETRY_MAX = 30000, LIVE_DIM = 6000;
   const calm = matchMedia("(prefers-reduced-motion: reduce)");
-  let liveSeen = null, liveTimers = [], liveData = null;
+  let liveSeen = null, liveTimers = [], liveData = null, liveStreamed = 0;
   let liveSource = null, liveOpen = false, liveRetry = null, liveBack = LIVE_RETRY, liveHeard = 0, liveLost = 0;
   const liveStop = () => {
     liveTimers.forEach(clearTimeout);
@@ -2176,7 +2205,11 @@ if (document.body.classList.contains("login")) {
     if (liveSeen?.key === key) for (const [k, v] of byMinute) fresh += Math.max(0, v - (liveSeen.m.get(k) ?? (k > liveSeen.minute ? 0 : v)));
     else fresh = m[n - 1];
     liveSeen = { key, minute: d.minute, m: byMinute };
-    if (liveOpen || calm.matches || document.visibilityState !== "visible") return;
+    // The stream is this node's hub's alone; the minutes are the whole mesh's: while it is open, the mesh's Yos beyond
+    // what it showed since the refresh before.
+    if (liveOpen) fresh = Math.max(0, fresh - liveStreamed);
+    liveStreamed = 0;
+    if (calm.matches || document.visibilityState !== "visible") return;
     fresh = Math.min(LIVE_CAP, fresh);
     for (let i = 0; i < fresh; i++) liveLater(Math.round(((i + Math.random()) / fresh) * LIVE_SPREAD), () => liveSpark());
   };
@@ -2236,6 +2269,7 @@ if (document.body.classList.contains("login")) {
         liveData.minute = minute;
       }
       liveData.minutes[liveData.minutes.length - 1]++;
+      liveStreamed++;
       if (bot) liveData.bots[liveData.bots.length - 1]++;
       paintLive();
       liveSpark(bot);

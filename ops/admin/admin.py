@@ -687,6 +687,112 @@ def nodes(hub: str) -> list[dict]:
     return _nodes(hub, int(time.time() // 30))
 
 
+# The mesh's stray rows (waiting envelopes, photos, reports), each counted once: every member's oy-node-stats says
+# what it counts of them (oy_node_stats.py stray: the rows it wrote, those of members gone it is for, and the rest by
+# a hash of their ids, "orphans"), the admin adds them up once a minute into STATE_DIRECTORY/mesh-stray-NAME.json,
+# and the collector (users.py mesh_stray) shows them in place of this node's own copies. History: each member's own
+# rows at each hour's end, added up (orphans, held by two nodes, halved).
+MESH_STRAY_DIR = os.environ.get("STATE_DIRECTORY", "./state")
+
+
+def merge_stray(parts: list[dict], now_ms: int) -> dict:
+    """One environment's members' stray.json (each {"id", "messages", "blobs", "orphans", "reports", "hours"}, or
+    {"id", "error"}) as the mesh's figures."""
+    ok = [p for p in parts if not p.get("error")]
+    orphan_msgs = {h: (d, r) for p in ok for h, d, r in p["orphans"]["messages"]}
+    orphan_blobs = {h: size for p in ok for h, size in p["orphans"]["blobs"]}
+    ages = [sum(x) for x in zip(*[p["messages"]["ages"] for p in ok])] if ok else []
+    devices = {}
+    for p in ok:
+        for d, n in p["messages"]["devices"].items():
+            devices[d] = devices.get(d, 0) + n
+    bands = (3_600_000, 6 * 3_600_000, 24 * 3_600_000, 7 * 24 * 3_600_000)
+    for d, received in orphan_msgs.values():
+        devices[d] = devices.get(d, 0) + 1
+        age = now_ms - (received or now_ms)
+        ages[next((i for i, edge in enumerate(bands) if age < edge), len(bands))] += 1
+    oldest = [p["messages"]["oldest"] for p in ok if p["messages"]["oldest"] is not None]
+    oldest += [r for _, r in orphan_msgs.values() if r is not None]
+    reports = {}
+    for p in ok:
+        for r in p["reports"]:
+            reports[r[0]] = r
+    # Each hour: [envelopes, photos, photo bytes, envelopes per age band (5)], a member's own and half the orphans
+    # it holds (an orphan is held by two nodes: each counts it).
+    hours = {}
+    for p in ok:
+        for h, v in (p.get("hours") or {}).items():
+            if len(v) != 16:
+                continue
+            got = hours.setdefault(h, [0.0] * 8)
+            for i in range(8):
+                got[i] += v[i] + v[8 + i] / 2
+    return {
+        "at_ms": now_ms, "answered": sorted(p["id"] for p in ok),
+        "missing": {p["id"]: p["error"] for p in parts if p.get("error")},
+        "messages": sum(p["messages"]["n"] for p in ok) + len(orphan_msgs),
+        "oldest": min(oldest) if oldest else None, "ages": ages, "devices": devices,
+        "blobs": [sum(p["blobs"]["n"] for p in ok) + len(orphan_blobs),
+                  sum(p["blobs"]["bytes"] for p in ok) + sum(s or 0 for s in orphan_blobs.values())],
+        "reports": sorted(reports.values()),
+        "hours": {h: [round(x) for x in v] for h, v in sorted(hours.items())},
+    }
+
+
+def fetch_stray(name: str, addr: str, local: str) -> dict:
+    try:
+        if addr == "local":
+            data = json.loads(read_bytes(os.path.join(os.path.dirname(local), "stray.json")))
+        else:
+            with urllib.request.urlopen(f"http://{addr}/stray.json", timeout=10) as r:
+                data = json.load(r)
+        if not isinstance(data, dict) or "messages" not in data:
+            raise ValueError("no stray rows yet")
+        return data
+    except (OSError, ValueError) as e:
+        return {"id": name, "error": str(getattr(e, "reason", e))[:120]}
+
+
+def stray_round(now_ms: int) -> None:
+    """Each environment with node stats: its members' stray rows, added up (merge_stray), into its file."""
+    for name in envs.names():
+        env = envs.get(name)
+        peers = [(n.get("id", "?"), n["stats"]) for n in env.get("nodes", []) if n.get("stats")]
+        if not peers:
+            continue
+        parts = [None] * len(peers)
+
+        def one(i, node, addr):
+            parts[i] = fetch_stray(node, addr, env.get("node_stats", ""))
+        threads = [threading.Thread(target=one, args=(i, *p)) for i, p in enumerate(peers)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(15)
+        parts = [p if p else {"id": peers[i][0], "error": "no answer"} for i, p in enumerate(parts)]
+        if all(p.get("error") for p in parts):
+            continue  # no node stats with stray rows anywhere yet: the collector keeps this node's own
+        merged = merge_stray(parts, now_ms)
+        path = os.path.join(MESH_STRAY_DIR, f"mesh-stray-{name}.json")
+        try:
+            with open(path + ".new", "w") as f:
+                json.dump(merged, f, separators=(",", ":"))
+            os.chmod(path + ".new", 0o644)
+            os.replace(path + ".new", path)
+        except OSError as e:
+            print(f"stray: {name}: {e}", flush=True)
+
+
+def stray_loop() -> None:
+    while True:
+        started = time.time()
+        try:
+            stray_round(int(started * 1000))
+        except Exception as e:  # noqa: BLE001 -- one bad round must not end the loop
+            print(f"stray: {type(e).__name__}: {e}", flush=True)
+        time.sleep(max(5.0, 60 - (time.time() - started)))
+
+
 def mesh_with_probes(status: dict | None, nodes: list[dict], now_ms: int) -> dict | None:
     """The mesh status (oy_status.py: who is reachable from here, no round trips) with the round trips each node
     measured itself (oy-node-stats' TCP connect to each member's mesh port, once a minute): this node's own on its
@@ -1138,4 +1244,5 @@ if __name__ == "__main__":
     print(f"yo-admin: listening on {LISTEN[0]}:{LISTEN[1]}", flush=True)
     section("cpu/network", cpu_net)  # a first sample, so the first page already gets CPU and network rates
     section("renamed environments", rename_environments)
+    threading.Thread(target=stray_loop, daemon=True, name="stray").start()
     ThreadingHTTPServer(LISTEN, Admin).serve_forever()

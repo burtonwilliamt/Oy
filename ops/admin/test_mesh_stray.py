@@ -1,0 +1,140 @@
+"""The mesh's stray rows counted once: each node's oy-node-stats (oy_node_stats.stray: the rows it wrote, those of a
+member gone it is for, the rest by a hash of their ids), the admin's sum (admin.merge_stray) and the collector's use
+of it in place of one node's copies (users.apply_mesh_stray). Three nodes, each row on two of them."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from test_help import load
+from test_murmur import oy_node, stray_schemas
+from testing import write_config
+
+HERE = Path(__file__).parent
+spec = importlib.util.spec_from_file_location("oy_node_stats", HERE / "oy_node_stats.py")
+ns = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ns)
+
+NOW = 1_796_400_000_000
+HOUR = 3_600_000
+MEMBERS = ["hub-1", "hub-4", "hub-5"]
+# id, writer, the node it is for, device, received; held by
+MESSAGES = [("1", "hub-1", "hub-1", "aa", NOW - 30 * 60_000, ("hub-1", "hub-4")),
+            ("2", "hub-4", "hub-5", "aa", NOW - 2 * HOUR, ("hub-4", "hub-5")),
+            ("3", "hub-9", "hub-5", "bb", NOW - 30 * HOUR, ("hub-5", "hub-1")),   # its writer gone: hub-5's
+            ("4", "hub-9", "hub-9", "bb", NOW - 9 * 24 * HOUR, ("hub-4", "hub-5"))]  # both gone: an orphan
+BLOBS = [("b1", "hub-1", "hub-4", 100, ("hub-1", "hub-4")), ("b2", "hub-9", "hub-9", 50, ("hub-4", "hub-5"))]
+REPORTS = [("00/0a/1/1", "00" * 16, "0a" * 16, 1, 10, ("hub-1", "hub-4")),
+           ("ff/0a/2/2", "ff" * 16, "0a" * 16, 2, 20, ("hub-4", "hub-5"))]
+
+
+def load_admin(state):
+    with patch.dict(os.environ, {"ADMIN_USER": "test", "ADMIN_PASSWORD_HASH": "unused", "ADMIN_SESSION_KEY": "00",
+                                 "ACCESS_TEAM": "invalid", "ACCESS_AUD": "test", "STATE_DIRECTORY": state,
+                                 "OY_ADMIN_TOKEN_LIVE": "t", "OY_ADMIN_TOKEN_DEV": "t", "ADMIN_CONFIG": write_config(state)}):
+        return load("admin")
+
+
+def stray_dir(root, node):
+    path = os.path.join(root, node)
+    os.makedirs(path)
+    db = sqlite3.connect(os.path.join(path, "stray.db"))
+    db.executescript(stray_schemas())
+    db.executemany("INSERT INTO message VALUES (?, ?, ?, ?, ?, 'e')",
+                   [m[:5] for m in MESSAGES if node in m[5]])
+    db.executemany("INSERT INTO message_blob VALUES (?, ?, ?, '00', 1, ?, 5)", [b[:4] for b in BLOBS if node in b[4]])
+    db.executemany("INSERT INTO support_report VALUES (?, ?, ?, ?, ?)", [r[:5] for r in REPORTS if node in r[5]])
+    db.commit()
+    db.close()
+    return path
+
+
+class StrayTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.parts = [ns.stray(NOW, n, MEMBERS, stray_dir(self.dir, n)) for n in MEMBERS]
+
+    def test_each_node_counts_what_it_wrote_or_is_for_and_hashes_the_orphans(self):
+        own = {p["id"]: (p["messages"]["n"], p["blobs"]["n"], len(p["orphans"]["messages"])) for p in self.parts}
+        self.assertEqual(own, {"hub-1": (1, 1, 0), "hub-4": (1, 0, 1), "hub-5": (1, 0, 1)})
+        orphan = self.parts[1]["orphans"]["messages"][0]
+        self.assertEqual(orphan, self.parts[2]["orphans"]["messages"][0], "the same hash at every node")
+        self.assertEqual([len(orphan[0]), len(orphan[1])], [12, 12])  # hashes: neither the id nor the device
+
+    def test_the_admin_counts_each_row_once(self):
+        admin = load_admin(self.dir)
+        m = admin.merge_stray(self.parts + [{"id": "hub-6", "error": "timed out"}], NOW)
+        self.assertEqual(m["messages"], 4)  # 8 copies on 3 nodes
+        self.assertEqual(m["blobs"], [2, 150])
+        self.assertEqual(m["ages"], [1, 1, 0, 1, 1])  # under 1 h, 1-6 h, 6-24 h, 1-7 d, older
+        self.assertEqual(m["oldest"], NOW - 9 * 24 * HOUR)
+        self.assertEqual(sorted(m["devices"].values()), [2, 2])
+        self.assertEqual([r[0] for r in m["reports"]], ["00/0a/1/1", "ff/0a/2/2"])
+        self.assertEqual((m["answered"], m["missing"]), (MEMBERS, {"hub-6": "timed out"}))
+
+    def test_hours_add_up_own_rows_and_half_the_orphans(self):
+        admin = load_admin(self.dir)
+        for p in self.parts:
+            p["hours"] = ns.StrayHours(os.path.join(self.dir, p["id"] + "-hours.json")).add(NOW // HOUR, p)
+        m = admin.merge_stray(self.parts, NOW)
+        self.assertEqual(m["hours"][str(NOW // HOUR)], [4, 2, 150, 1, 1, 0, 1, 1])
+        again = ns.StrayHours(os.path.join(self.dir, "hub-1-hours.json"))  # kept across a restart
+        self.assertEqual(list(again.hours), [NOW // HOUR])
+
+
+class CollectorTests(unittest.TestCase):
+    """users.hub on a node with its own copies: the mesh's figures where the admin's file is fresh."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.data = os.path.join(self.dir, "murmur")
+        os.makedirs(self.data)
+        oy_node(self.data)  # one envelope, one photo of 500 bytes, one report: this node's copies
+        env = patch.dict(os.environ, {"ADMIN_LEVELS_DIR": self.dir, "ADMIN_CONFIG": write_config(self.dir, live={
+            "data": self.data, "nodes": [{"id": n, "zone": "z"} for n in MEMBERS]})})
+        env.start()
+        self.addCleanup(env.stop)
+        self.users = load("users")
+        admin = load_admin(self.dir)
+        parts = [ns.stray(NOW, n, MEMBERS, stray_dir(self.dir, n)) for n in MEMBERS]
+        for p in parts:
+            p["hours"] = {str(NOW // HOUR - 1): [1, 0, 0, 0, 1, 0, 0, 0] + [0] * 8, str(NOW // HOUR): [1, 1, 100] + [0] * 13}
+        self.merged = admin.merge_stray(parts, NOW)
+
+    def snapshot(self, at=NOW):
+        with patch.object(self.users.time, "time", return_value=at / 1000):
+            return self.users.hub("live", self.data)
+
+    def write(self, merged):
+        Path(self.dir, "mesh-stray-live.json").write_text(json.dumps(merged))
+
+    def test_the_meshs_queue_photos_and_reports(self):
+        self.write(self.merged)
+        h = self.snapshot()
+        self.assertEqual((h["messages"], h["blobs"], h["oldest_waiting"]), (4, [2, 150], NOW - 9 * 24 * HOUR))
+        self.assertEqual(h["queue_ages"]["now"], [1, 1, 0, 1, 1])
+        self.assertEqual(h["queue_ages"]["24h"], [0.0, 1.5, 0.0, 0.0, 0.0])
+        self.assertEqual(len(h["reports"]), 2)  # this node holds one of them
+        self.assertEqual(h["queue_hours"][str(NOW // HOUR - 1)], [3, 0])
+        self.assertEqual(h["queue_hours"][str(NOW // HOUR)], [4, 150])  # now: the mesh's
+        self.assertEqual(next(t["count"] for t in h["tables"] if t["name"] == "message"), 4)
+        self.assertEqual(h["stray_counted"]["answered"], MEMBERS)
+        self.assertEqual(h["push_backlog_devices"], 0)
+
+    def test_a_stale_file_leaves_this_nodes_own(self):
+        self.write({**self.merged, "at_ms": NOW - 10 * 60_000})
+        h = self.snapshot()
+        self.assertEqual((h["messages"], tuple(h["blobs"])), (1, (1, 500)))
+        self.assertNotIn("stray_counted", h)
+
+
+if __name__ == "__main__":
+    unittest.main()

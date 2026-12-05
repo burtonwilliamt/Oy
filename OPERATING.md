@@ -219,7 +219,7 @@ on the node (login, session key, Cloudflare Access; refused without, never writt
 | drop-ins `oy.conf` | both read `ADMIN_CONFIG`; the page the token file; the collector runs as the first service's hub user (with read access to everything) and may write in each service's `DATA/murmur` (SQLite's `-shm` of a reader stays the hub's) |
 | `oy-admin-status-NAME.service`, per environment | `oy status --json` every 3 s as that hub's user into `/run/oy-admin-status/NAME/status.json` (the Mesh card: the members by zone, up when reachable from this node) and `version` (the footer) |
 | `oy-node-stats-NAME.service`, on **every** member of a service with `node_stats_port` | [`oy_node_stats.py`](ops/admin/oy_node_stats.py) once a minute as the hub's user into `/run/oy-node-stats/NAME/node.json`: the node's own last 24 h from its `local.db` (the apps' round-trip reports per continent, requests, 5xx, app error reports), its role and lag, the states of its `oy` and (on an ingress node) its tunnel connector (the Status card's mesh services), and two probes from the node itself: the service's public health URL (`[ingress]` hostname) through Cloudflare, warm on a kept connection, and a TCP connect to each member's mesh port (one round trip; one request and a few connects a minute). Restarts nothing else |
-| `oy-node-stats-NAME.socket`, on every other member | `GET /node.json` on the node's mesh address, port `node_stats_port`, admitting the admin's server only; the page fetches `node.json` at most every 30 s for the Mesh card's per-node section |
+| `oy-node-stats-NAME.socket`, on every other member | `GET /node.json` and `GET /stray.json` on the node's mesh address, port `node_stats_port`, admitting the admin's server only; the page fetches `node.json` at most every 30 s for the Mesh card's per-node section |
 
 Each hub counts what it takes in its own local tables (a Yo where it was taken, its ack where the device fetched it,
 media, requests, push results, the apps' crash and error reports) and, from release-7 on, adds them to the mesh's
@@ -245,6 +245,15 @@ The levels' history is the admin node's own (each hub samples them every hour in
 moves to another node, `--levels-from OLD` keeps the old node's levels (counts only, read there and copied to
 `/var/lib/yo-admin/levels-NAME.db` before the page restarts; run again, it replaces them): per hour the page takes the
 fuller of the two (more devices in its builds). Run it while the old node's data dir is still there.
+
+The stray rows (waiting envelopes, photos, reports) live on two nodes or more each, so no node's copies are the
+mesh's. Each member's oy-node-stats counts the rows it wrote itself (the writer keeps a copy), those it is for whose
+writer has left, and sends the rest (neither node a member any more) as short hashes of their ids, the reports as
+they are, and its own rows at each hour's end (30 days); `stray.json`. The admin adds them up once a minute, each row
+once (`/var/lib/yo-admin/mesh-stray-NAME.json`), and the page's queue, its ages and history, the devices over the push
+backlog, the photos and the reports come from there (a file older than 5 minutes: the admin node's own copies, as
+before). An environment without `node_stats_port` has none of this. The header's CPU, memory and disk dials show the
+busiest member's, the network all members' together, each member's in the hover (`node.json` "system").
 
 The run takes over what the admin installed before environments: it stops and removes `oy-admin-status.service` and
 the one `oy-node-stats.service`/`.socket` per node (its probe history moved to the environment's), and deletes

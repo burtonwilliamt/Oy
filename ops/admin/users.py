@@ -836,6 +836,66 @@ def levels(db, now: int, messages=None, blobs=None) -> dict:
     }
 
 
+# The mesh's stray rows (waiting envelopes, photos, reports): each lives on two nodes or more, so this node's own
+# copies are a share of them. The admin adds up what every member counts of them, each row once (admin.py
+# merge_stray, from each node's oy-node-stats), into LEVELS_DIR/mesh-stray-NAME.json once a minute; fresher than
+# MESH_STRAY_FRESH_MS it stands in for this node's copies: the queue, its ages and oldest, the devices over the push
+# backlog, the photos, the reports, and the queue's history by the hour.
+MESH_STRAY_FRESH_MS = 5 * 60_000
+
+
+def mesh_stray(name: str, now: int) -> dict | None:
+    try:
+        with open(os.path.join(LEVELS_DIR, f"mesh-stray-{name}.json")) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or now - (data.get("at_ms") or 0) > MESH_STRAY_FRESH_MS or not data.get("answered"):
+        return None
+    return data
+
+
+def mesh_reports(db, stray: dict) -> None:
+    """The mesh's reports as `support_report` (a report per pair, its latest, as Oy's own view)."""
+    db.execute("CREATE TEMP TABLE mesh_support_report (id TEXT, reporter TEXT, reported_id TEXT, reason INTEGER, "
+               "created_at INTEGER)")
+    db.executemany("INSERT INTO mesh_support_report VALUES (?, ?, ?, ?, ?)", [tuple(r) for r in stray["reports"]])
+    db.execute("DROP VIEW IF EXISTS temp.support_report")
+    db.execute("""CREATE TEMP VIEW support_report AS SELECT unhex(reporter) AS reporter, unhex(reported_id) AS reported_id,
+        reason, max(created_at) AS created_at FROM mesh_support_report GROUP BY reporter, reported_id""")
+
+
+def apply_mesh_stray(out: dict, stray: dict, now: int, backlog: int) -> None:
+    """The mesh's stray figures in place of this node's copies (mesh_stray)."""
+    hour, today = now // 3_600_000, now // DAY_MS
+    out["messages"], out["oldest_waiting"], out["blobs"] = stray["messages"], stray["oldest"], list(stray["blobs"])
+    out["push_backlog_devices"] = sum(1 for n in stray["devices"].values() if n > backlog)
+    hours = {int(h): v for h, v in stray["hours"].items()}
+
+    def mean(span):
+        kept = [v[3:8] for h, v in hours.items() if h > hour - span]
+        return [round(sum(v[i] for v in kept) / len(kept), 1) for i in range(5)] if kept else None
+    out["queue_ages"] = {"hour": hour, "now": list(stray["ages"]), "24h": mean(24), "7d": mean(168)}
+    for t in out.get("tables") or []:
+        if t.get("name") == "message":
+            t["count"] = stray["messages"]
+        elif t.get("name") == "message_blob":
+            t["count"] = stray["blobs"][0]
+        elif t.get("name") == "support_report":
+            t["count"] = len(stray["reports"])
+    # The queue's history: the mesh's hours over this node's (and the history kept from before, levels_archive).
+    for h, v in hours.items():
+        if hour - h < 48:
+            out.setdefault("queue_hours", {})[str(h)] = [v[0], v[2]]
+        if hour - 168 < h <= hour:
+            out.setdefault("queue_week", {})[str(h)] = [v[0], v[2]]
+        out.setdefault("queue_days", {})[str((h - 1) // 24)] = [v[0], v[2]]
+    now_row = [stray["messages"], stray["blobs"][1]]
+    for key, at in (("queue_hours", str(hour)), ("queue_week", str(hour)), ("queue_days", str(today))):
+        out.setdefault(key, {})[at] = now_row
+    out["stray_counted"] = {"at": stray["at_ms"], "answered": stray["answered"], "missing": stray.get("missing") or {}}
+
+
 def hub(name: str, path: str) -> dict:
     """Each part on its own: one that fails (a table or column the hub's schema no longer has) comes out as None (or
     empty) with its error in "errors", the others still show."""
@@ -852,6 +912,9 @@ def hub(name: str, path: str) -> dict:
     try:
         prepare_stats(db)
         counted = part("counted", lambda: mesh_views(db, name, int(time.time() * 1000)), [])
+        stray = mesh_stray(name, int(time.time() * 1000)) if is_murmur(path) else None
+        if stray:
+            part("reports", lambda: mesh_reports(db, stray))
         one = lambda sql, *args: db.execute(sql, args).fetchone()[0]  # noqa: E731
         now = int(time.time() * 1000)
         bots = list(envs.get(name).get("bot_apps", {}))
@@ -1028,6 +1091,8 @@ def hub(name: str, path: str) -> dict:
         }
         # The hub's hourly levels as the page's histories (see levels); a hub without the table has none.
         out.update(part("levels", lambda: levels(db, now, out["messages"], out["blobs"]), {}))
+        if stray:
+            part("stray", lambda: apply_mesh_stray(out, stray, now, push_backlog(name)))
         out["counted"] = counted
         out["errors"] = errors
         return out

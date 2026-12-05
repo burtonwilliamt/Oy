@@ -48,6 +48,7 @@ HOURS = 24
 STEP = 10  # minutes per probe slot
 SLOTS = 24 * 60 // STEP
 _body = b"{}"
+_stray_body = b"{}"
 _body_lock = threading.Lock()
 
 
@@ -251,6 +252,39 @@ def warnings(d: list, c: dict) -> list:
 _warned = {"last": []}
 
 
+_cpu = {"last": None}
+
+
+def system() -> dict:
+    """This server's CPU (busy share since the round before, load), memory, root disk and network (bytes per second
+    since the round before, `lo` left out): the admin's header shows each node's."""
+    import shutil
+    out = {}
+    try:
+        f = [int(x) for x in open("/proc/stat").readline().split()[1:]]
+        total, idle = sum(f[:8]), f[3] + f[4]
+        rx = tx = 0
+        for line in open("/proc/net/dev").read().splitlines()[2:]:
+            name, data = line.split(":", 1)
+            if name.strip() != "lo":
+                v = data.split()
+                rx, tx = rx + int(v[0]), tx + int(v[8])
+        now = time.monotonic()
+        last, _cpu["last"] = _cpu["last"], (total, idle, rx, tx, now)
+        if last and total > last[0] and now > last[4]:
+            out["cpu"] = round(100 * ((total - last[0]) - (idle - last[1])) / (total - last[0]), 1)
+            out["rx_per_s"], out["tx_per_s"] = (rx - last[2]) / (now - last[4]), (tx - last[3]) / (now - last[4])
+        out["load"] = [float(x) for x in open("/proc/loadavg").read().split()[:3]]
+        out["cores"] = os.cpu_count()
+        mem = {k: int(v.split()[0]) * 1024 for k, v in (line.split(":", 1) for line in open("/proc/meminfo"))}
+        out["memory"] = {"total": mem["MemTotal"], "available": mem["MemAvailable"]}
+        d = shutil.disk_usage("/")
+        out["disk"] = {"total": d.total, "used": d.used}
+    except (OSError, ValueError, KeyError) as e:
+        out["error"] = str(e)[:120]
+    return out
+
+
 def health() -> dict:
     """{disk, clock, warnings}; a change of the warnings is logged too (the node's journal has it without the admin)."""
     d, c = disk(), clock()
@@ -259,6 +293,92 @@ def health() -> dict:
         print("oy-node-stats: " + ("; ".join(w) if w else "disk and clock ok again"), file=sys.stderr, flush=True)
         _warned["last"] = w
     return {"disk": d, "clock": c, "warnings": w}
+
+
+# --- The mesh's stray rows (waiting envelopes, photos, reports), each counted once --------------------------------
+# A stray row lives on two nodes or more (Murmur's parity): a sum of the nodes' rows counts each twice, one node's
+# alone misses the others'. Each node counts the rows it wrote itself (`from_node`: the writer keeps a copy); a row
+# whose writer has left the mesh is counted by the node it is for (an envelope's `to_node`, a photo's `hash_node`)
+# while that one is a member; a row neither of whose nodes is a member any more ("orphan") goes out by a short hash of
+# its id, and the admin counts it once. Reports are few: their rows go out as they are, the admin keeps each once.
+# Counts, hashes and times only, besides the reports (which the admin page shows anyway).
+QUEUE_BANDS = (3_600_000, 6 * 3_600_000, 24 * 3_600_000, 7 * 24 * 3_600_000)  # the hub's queue-age-* bands
+STRAY_HOURS_KEPT = 30 * 24
+
+
+def short(text) -> str:
+    """A row's or device's id as 12 hex characters of its SHA-256: the same at every node, nothing to read back."""
+    import hashlib
+    return hashlib.sha256(str(text).encode()).hexdigest()[:12]
+
+
+def band(age_ms: int) -> int:
+    return next((i for i, edge in enumerate(QUEUE_BANDS) if age_ms < edge), len(QUEUE_BANDS))
+
+
+def stray(now_ms: int, me: str, members: list, data: str = DATA) -> dict:
+    """This node's share of the mesh's stray rows (see above)."""
+    db = sqlite3.connect(f"file:{quote(os.path.join(data, 'stray.db'))}?mode=ro", uri=True, timeout=5)
+    try:
+        ms = json.dumps(sorted(set(members) | {me}))
+        own = lambda second: (f"(from_node = :me OR (from_node NOT IN (SELECT value FROM json_each(:ms)) "  # noqa: E731
+                              f"AND {second} = :me))")
+        orphan = lambda second: (f"(from_node NOT IN (SELECT value FROM json_each(:ms)) AND "  # noqa: E731
+                                 f"coalesce({second}, '') NOT IN (SELECT value FROM json_each(:ms)))")
+        args = {"me": me, "ms": ms}
+        ages, devices, n, oldest = [0] * (len(QUEUE_BANDS) + 1), {}, 0, None
+        for device, received in db.execute(f"SELECT device, received_at FROM message WHERE {own('to_node')}", args):
+            n += 1
+            ages[band(now_ms - (received or now_ms))] += 1
+            oldest = received if oldest is None or (received is not None and received < oldest) else oldest
+            devices[short(device)] = devices.get(short(device), 0) + 1
+        blobs = db.execute(f"SELECT count(*), coalesce(sum(size), 0) FROM message_blob WHERE {own('hash_node')}",
+                           args).fetchone()
+        return {
+            "at_ms": now_ms, "id": me, "members": sorted(set(members) | {me}),
+            "messages": {"n": n, "oldest": oldest, "ages": ages, "devices": devices},
+            "blobs": {"n": blobs[0], "bytes": blobs[1]},
+            "orphans": {
+                "messages": [[short(i), short(d), r] for i, d, r in db.execute(
+                    f"SELECT id, device, received_at FROM message WHERE {orphan('to_node')}", args)],
+                "blobs": [[short(i), size] for i, size in db.execute(
+                    f"SELECT id, size FROM message_blob WHERE {orphan('hash_node')}", args)]},
+            "reports": [list(r) for r in db.execute(
+                "SELECT id, reporter, reported_id, reason, created_at FROM support_report")],
+        }
+    finally:
+        db.close()
+
+
+class StrayHours:
+    """This node's own rows at the end of each hour (the hour's latest round), STRAY_HOURS_KEPT hours, kept in
+    STATE_DIRECTORY across restarts: the history the admin adds up. Its own [envelopes, photos, photo bytes, then
+    the envelopes per QUEUE_BANDS], then the same of the orphans it holds (every holder counts them)."""
+
+    def __init__(self, path: str):
+        self.path = path
+        try:
+            with open(path) as f:
+                self.hours = {int(k): v for k, v in json.load(f).items()}
+        except (OSError, ValueError, AttributeError):
+            self.hours = {}
+
+    def add(self, hour: int, s: dict) -> dict:
+        o = s["orphans"]
+        ages = [0] * (len(QUEUE_BANDS) + 1)
+        for _, _, received in o["messages"]:
+            ages[band(s["at_ms"] - (received or s["at_ms"]))] += 1
+        self.hours[hour] = [s["messages"]["n"], s["blobs"]["n"], s["blobs"]["bytes"], *s["messages"]["ages"],
+                            len(o["messages"]), len(o["blobs"]), sum(size or 0 for _, size in o["blobs"]), *ages]
+        self.hours = {h: v for h, v in self.hours.items() if h > hour - STRAY_HOURS_KEPT}
+        try:
+            tmp = self.path + ".new"
+            with open(tmp, "w") as f:
+                json.dump(self.hours, f, separators=(",", ":"))
+            os.replace(tmp, self.path)
+        except OSError:
+            pass
+        return {str(h): v for h, v in sorted(self.hours.items())}
 
 
 class History:
@@ -302,7 +422,15 @@ class History:
                 "mesh": {p: series[f"mesh:{p}"] for p in names}}
 
 
-def round_once(out_dir: str, history: History, members: dict) -> dict:
+def write(out_dir: str, name: str, body: bytes) -> None:
+    tmp = os.path.join(out_dir, name + ".new")
+    with open(tmp, "wb") as f:
+        f.write(body)
+    os.chmod(tmp, 0o644)  # the admin page's user reads it
+    os.replace(tmp, os.path.join(out_dir, name))
+
+
+def round_once(out_dir: str, history: History, members: dict, hours: "StrayHours | None" = None) -> dict:
     now = int(time.time() * 1000)
     minute = now // 60000
     out = {"at_ms": now, "hour": now // 3_600_000, "errors": {}}
@@ -316,24 +444,34 @@ def round_once(out_dir: str, history: History, members: dict) -> dict:
         out["errors"]["counts"] = str(e)[:200]
     out["units"] = units(os.environ.get("OY_NODE_UNITS", ""))
     out["health"] = health()
+    out["system"] = system()
     edge = probe_edge() if PROBE_URL else {"error": "no OY_PROBE_URL"}
     mesh = {name: probe_tcp(host, port) for name, (host, port) in members.items() if name != out.get("id")}
     history.add(minute, {"edge": edge.get("warm"), "cold": edge.get("cold"), "mesh": mesh})
     out["probe"] = {"url": PROBE_URL, "last": {**edge, "mesh": mesh}, **history.slots(minute)}
     body = json.dumps(out, separators=(",", ":")).encode()
-    tmp = os.path.join(out_dir, "node.json.new")
-    with open(tmp, "wb") as f:
-        f.write(body)
-    os.chmod(tmp, 0o644)  # counts and milliseconds only: the admin page's user reads it
-    os.replace(tmp, os.path.join(out_dir, "node.json"))
-    global _body
+    write(out_dir, "node.json", body)  # counts and milliseconds only
+    stray_body = None
+    if out.get("id"):
+        try:
+            rows = stray(now, out["id"], list(members))
+            if hours is not None:
+                rows["hours"] = hours.add(now // 3_600_000, rows)
+            stray_body = json.dumps(rows, separators=(",", ":")).encode()
+            write(out_dir, "stray.json", stray_body)
+        except (sqlite3.Error, OSError) as e:
+            out["errors"]["stray"] = str(e)[:200]
+    global _body, _stray_body
     with _body_lock:
         _body = body
+        if stray_body is not None:
+            _stray_body = stray_body
     return out
 
 
 class Serve(BaseHTTPRequestHandler):
-    """GET /node.json, nothing else. The socket admits the admin's node only (systemd's IPAddressAllow)."""
+    """GET /node.json and /stray.json, nothing else. The socket admits the admin's node only (systemd's
+    IPAddressAllow)."""
     server_version = "oy-node-stats"
     sys_version = ""
 
@@ -341,11 +479,11 @@ class Serve(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        if self.path != "/node.json":
+        if self.path not in ("/node.json", "/stray.json"):
             self.send_error(404)
             return
         with _body_lock:
-            body = _body
+            body = _body if self.path == "/node.json" else _stray_body
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -375,14 +513,15 @@ def main(argv: list) -> int:
     out_dir = args[0]
     members = peers(os.environ.get("OY_NODE_PEERS", ""))
     history = History(os.path.join(STATE, "probes.json"))
+    hours = StrayHours(os.path.join(STATE, "stray-hours.json"))
     if not loop:
-        print(json.dumps(round_once(out_dir, history, members), indent=1))
+        print(json.dumps(round_once(out_dir, history, members, hours), indent=1))
         return 0
     serve_systemd_socket()
     while True:
         started = time.time()
         try:
-            round_once(out_dir, history, members)
+            round_once(out_dir, history, members, hours)
         except Exception as e:  # noqa: BLE001 -- one bad round must not end the service
             print(f"oy-node-stats: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
         time.sleep(max(1.0, 60 - (time.time() - started) % 60))

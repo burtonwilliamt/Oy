@@ -145,6 +145,9 @@ class ServeTests(unittest.TestCase):
         base = f"http://127.0.0.1:{server.server_address[1]}"
         with urllib.request.urlopen(base + "/node.json") as r:
             self.assertEqual(json.load(r), {"id": "hub-4"})
+        ns._stray_body = b'{"id":"hub-4","messages":{"n":3}}'
+        with urllib.request.urlopen(base + "/stray.json") as r:
+            self.assertEqual(json.load(r)["messages"], {"n": 3})
         with self.assertRaises(urllib.error.HTTPError):
             urllib.request.urlopen(base + "/other")
 
@@ -248,6 +251,29 @@ class ViewTests(unittest.TestCase):
         out = subprocess.run(["node", "-e", script, json.dumps({"nodes": nodes, "now": now})], capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(out.stdout), [[{"label": "Tokyo", "text": "disk / 85 % full"},
                                                    {"label": "Tokyo", "text": "clock +2.0 s off"}], []])
+
+    def test_the_header_dials_the_busiest_node_and_the_whole_network(self):
+        source = (HERE / "app.js").read_text()
+        fn = source[source.index("// <mesh-view>"):source.index("// </node-stats-view>")]
+        now = 100 * 3_600_000
+        sys = lambda cpu, used, disk, rx: {"cpu": cpu, "rx_per_s": rx, "tx_per_s": rx / 2, "load": [0.5, 0.4, 0.3],  # noqa: E731
+                                           "memory": {"total": 100, "available": 100 - used}, "disk": {"total": 10, "used": disk}}
+        nodes = [{**node("hub-1", "fsn1", "leader", 100, {}), "system": sys(10, 30, 2, 1000)},
+                 {**node("hub-4", "nrt", "learner", 100, {}), "system": sys(70, 20, 9, 3000)},
+                 {**node("hub-5", "ord", "learner", 90, {}), "system": sys(99, 99, 10, 9999)},  # not heard from: out
+                 {"id": "hub-6", "name": "hub-6", "unreachable": "timed out"}]
+        script = fn + ("\nconst c = JSON.parse(process.argv[1]); const m = meshSystem(c.nodes, c.now);"
+                       "\nconsole.log(JSON.stringify([m.cpu.label, m.mem.label, m.disk.label, m.rx, m.tx, m.rows.length,"
+                       " meshSystem([], 0)]));\n")
+        out = subprocess.run(["node", "-e", script, json.dumps({"nodes": nodes, "now": now})], capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(out.stdout), ["Tokyo", "Falkenstein", "Tokyo", 4000, 2000, 2, None])
+
+    def test_each_round_has_the_servers_own_figures(self):
+        first, second = ns.system(), ns.system()
+        self.assertIn("memory", second)
+        self.assertIn("disk", second)
+        self.assertGreaterEqual(second.get("cpu", 0), 0)
+        self.assertNotIn("error", first)
 
     def test_none_without_nodes(self):
         self.assertIsNone(self.view([], 0))
