@@ -389,7 +389,9 @@ fn a_device_linked_by_ml_kem_takes_its_place_in_the_vault() {
     let zk = zk.of("demo").to_vec();
     let transport = ohttp(&url, "demo");
     let mut a = register(transport.clone(), "HEIDIHEIDI", None, &zk);
-    assert!(matches!(a.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
+    let Migrated::Made { keychain } = a.migrate_to_vault(None).unwrap() else { panic!("not made") };
+    // Another device comes in through a door meanwhile: a new vault key a does not hold yet (found on dev).
+    let _c = through(transport.clone(), &DoorSecret::keychain(&keychain), &zk);
     let request = oy_client::link::start(transport.as_ref()).unwrap();
     assert!(request.text.starts_with(oy_client::link::PREFIX_PQ));
     assert!(request.text.len() < 80, "the code stays small: {}", request.text);

@@ -667,7 +667,12 @@ impl<C: AppContent> Client<C> {
             }
             let state = client.vault_get()?.flatten().ok_or(Error::Protocol("no vault"))?;
             client.check_state(&state)?;
-            let contents = seal::open_vault(&vault_key, &user, &state.vault).map_err(vault_error)?;
+            // A vault key drawn anew since the bundle was sealed: this device's mailbox is offered, and the device
+            // that let it in (its admit window open) seals the key to it (`vault_sync` on both).
+            let Ok(contents) = seal::open_vault(&vault_key, &user, &state.vault) else {
+                client.offer_mailbox()?;
+                return Ok(client);
+            };
             client.state.vault =
                 Some(Held { key: vault_key, serial: state.vault.serial, contents, admitting_until: 0 });
             // Checked again with the vault held: its identity is the one bound to this account key.

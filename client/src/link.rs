@@ -218,6 +218,10 @@ impl<C: AppContent> Client<C> {
         if oyip::sha256(&public) != offer.key {
             return Err(Error::Protocol("link key"));
         }
+        // The vault key as it is now: another device may have drawn a new one since this device last looked.
+        if self.has_vault() {
+            self.vault_sync()?;
+        }
         let (vault_key, admit) = match self.state.vault.as_ref().map(|held| held.key) {
             Some(key) => (Some(key), Some(self.admit_device()?)),
             None => (None, None),
