@@ -102,6 +102,35 @@ impl<'de> Deserialize<'de> for SentCache {
     }
 }
 
+thread_local! {
+    static CONTACTS_APART: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The contacts, or none while `without_contacts` runs on this thread.
+fn contacts_unless_apart<S: serde::Serializer>(
+    contacts: &BTreeMap<String, Contact>,
+    s: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    if CONTACTS_APART.get() {
+        BTreeMap::<String, Contact>::new().serialize(s)
+    } else {
+        contacts.serialize(s)
+    }
+}
+
+/// `encode` with the state's contacts serialized as none: the state's tables write them apart, only those that
+/// changed (`statedb::tables`). Everything else serializes the contacts as always.
+pub(crate) fn without_contacts<T>(encode: impl FnOnce() -> T) -> T {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            CONTACTS_APART.set(self.0);
+        }
+    }
+    let _back = Back(CONTACTS_APART.replace(true));
+    encode()
+}
+
 /// Read both the current list and the optional single value saved by earlier installs.
 fn roster_list<'de, D, T>(d: D) -> std::result::Result<Vec<T>, D::Error>
 where
@@ -307,6 +336,8 @@ pub struct State<C> {
     pub certificate: Vec<u8>,
     pub registration_id: u32,
     pub name: Option<String>,
+    /// Written apart from the rest by the state's tables, contact by contact (`statedb::tables`).
+    #[serde(serialize_with = "contacts_unless_apart")]
     pub contacts: BTreeMap<String, Contact>,
     /// This account's other devices, as the hub lists them (spec 3.2).
     #[serde(default)]

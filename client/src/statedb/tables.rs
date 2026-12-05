@@ -4,7 +4,7 @@ use crate::AppContent;
 use crate::{error::Error, signal::Entries, state::State};
 use rusqlite::{params, Connection};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 type Object = Map<String, Value>;
 /// (kind, owner, entry) → the row's plain value.
@@ -117,15 +117,55 @@ fn signal_rows(rows: &mut Rows, records: &Entries) {
     }
 }
 
+/// All rows of the state and libsignal's, as a save of everything writes them: what `write` must leave (tests).
+#[cfg(test)]
 fn encode<C: AppContent>(state: &State<C>, records: &Entries) -> Rows {
+    let mut rows = encode_state(state);
+    signal_rows(&mut rows, records);
+    rows
+}
+
+/// The state's rows, without libsignal's.
+fn encode_state<C: AppContent>(state: &State<C>) -> Rows {
     let mut rows = Rows::new();
     let Value::Object(mut root) = serde_json::to_value(state).expect("state encodes") else {
         unreachable!("the state serializes as an object")
     };
     split(&mut rows, "", "", &mut root, STATE);
     put(&mut rows, ROOT, "", "", json(&Value::Object(root)));
-    signal_rows(&mut rows, records);
     rows
+}
+
+/// libsignal's records against their rows, side by side (both in key order): the rows of records gone, and the
+/// records new or changed as rows. Unchanged ones, nearly all, are neither copied nor kept twice.
+fn signal_changes(rows: &Rows, records: &Entries) -> (Vec<Key>, Vec<(Key, Vec<u8>)>) {
+    let first = (SIGNAL.to_owned(), String::new(), String::new());
+    let mut held =
+        rows.range(first..).take_while(|((kind, owner, _), _)| kind == SIGNAL && owner.is_empty()).peekable();
+    let mut now = records.iter().filter(|(name, _)| *name != "seen").peekable();
+    let (mut gone, mut changed) = (Vec::new(), Vec::new());
+    let row = |name: &str| (SIGNAL.to_owned(), String::new(), name.to_owned());
+    loop {
+        match (held.peek(), now.peek()) {
+            (None, None) => break,
+            (Some(((_, _, was), _)), Some((is, _))) if was == *is => {
+                let ((_, value_was), (name, value)) = (held.next().expect("peeked"), now.next().expect("peeked"));
+                if value_was != value {
+                    changed.push((row(name), value.clone()));
+                }
+            }
+            (Some(((_, _, was), _)), Some((is, _))) if was.as_str() > is.as_str() => {
+                let (name, value) = now.next().expect("peeked");
+                changed.push((row(name), value.clone()));
+            }
+            (None, Some(_)) => {
+                let (name, value) = now.next().expect("peeked");
+                changed.push((row(name), value.clone()));
+            }
+            _ => gone.push(held.next().expect("peeked").0.clone()),
+        }
+    }
+    (gone, changed)
 }
 
 /// The rows of `kind` under `owner`, in key order.
@@ -200,56 +240,168 @@ thread_local! {
     pub(super) static LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Writes the rows that changed, and returns the rows as now written. `baseline`: the rows as the database has them
-/// (the snapshot last read or written), so they need not be read back to compare.
+/// The contacts as last written, beside the rows they were written as: a contact equal to its copy here has the rows
+/// it had, so a save neither encodes nor compares them. Most of a bot's state is its thousands of contacts, of which a
+/// message changes one or two: a save of everything each time took a bot ~0.3 s of the processor. (The copies share
+/// the sent plaintexts with the state; like the state itself they are not wiped, the rows are.)
+pub(super) type Written = BTreeMap<String, crate::state::Contact>;
+
+type Key = (String, String, String);
+
+const CONTACTS: &str = "contacts";
+/// A contact's own parts, split as `STATE` splits them.
+const CONTACT_PARTS: &[Part] = &[("handles", List), ("sent", List), ("decryption_errors", List)];
+
+/// Whose a contact's row is: its entry in `contacts`, its owner in `contacts.*`; None for any other row.
+fn contact_of(key: &Key) -> Option<&str> {
+    match key.0.strip_prefix(CONTACTS) {
+        Some("") => Some(&key.2),
+        Some(rest) if rest.starts_with('.') => Some(&key.1),
+        _ => None,
+    }
+}
+
+/// A contact's rows, exactly as `encode` splits them out of the whole state.
+fn contact_rows(rows: &mut Rows, user: &str, contact: &crate::state::Contact) {
+    let Value::Object(mut fields) = serde_json::to_value(contact).expect("a contact encodes") else {
+        unreachable!("a contact serializes as an object")
+    };
+    split(rows, CONTACTS, user, &mut fields, CONTACT_PARTS);
+    put(rows, CONTACTS, "", user, json(&Value::Object(fields)));
+}
+
+/// Puts rows into the database and into the rows held as written, only those that changed.
+struct Writer<'a> {
+    key: &'a [u8; 32],
+    remove: rusqlite::CachedStatement<'a>,
+    upsert: rusqlite::CachedStatement<'a>,
+}
+
+impl Writer<'_> {
+    fn remove(&mut self, rows: &mut Rows, row: &Key) -> crate::Result<()> {
+        self.remove.execute(params![row.0, row.1, row.2]).map_err(sql)?;
+        if let Some(mut value) = rows.remove(row) {
+            zeroize::Zeroize::zeroize(&mut value);
+        }
+        Ok(())
+    }
+
+    fn put(&mut self, rows: &mut Rows, row: Key, mut value: Vec<u8>) -> crate::Result<()> {
+        match rows.get_mut(&row) {
+            Some(was) if *was == value => zeroize::Zeroize::zeroize(&mut value),
+            was => {
+                let sealed = super::cipher::seal(self.key, aad(&row.0, &row.1, &row.2), &value)?;
+                self.upsert.execute(params![row.0, row.1, row.2, sealed]).map_err(sql)?;
+                match was {
+                    Some(was) => zeroize::Zeroize::zeroize(&mut std::mem::replace(was, value)),
+                    None => drop(rows.insert(row, value)),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `fresh` in place of the rows `old` (the keys of those it replaces).
+    fn replace(&mut self, rows: &mut Rows, fresh: Rows, old: Vec<Key>) -> crate::Result<()> {
+        for row in old.iter().filter(|row| !fresh.contains_key(*row)) {
+            self.remove(rows, row)?;
+        }
+        for (row, value) in fresh {
+            self.put(rows, row, value)?;
+        }
+        Ok(())
+    }
+}
+
+/// The kinds of contacts' own parts the rows have (`contacts.handles` …, also of a build before or after this one).
+fn contact_kinds(rows: &Rows) -> Vec<String> {
+    let mut kinds = Vec::new();
+    let mut from = format!("{CONTACTS}.");
+    while let Some(((kind, _, _), _)) = rows.range((from.clone(), String::new(), String::new())..).next() {
+        if !kind.starts_with(&format!("{CONTACTS}.")) {
+            break;
+        }
+        kinds.push(kind.clone());
+        from = format!("{kind}\u{10FFFF}");
+    }
+    kinds
+}
+
+/// The keys of a contact's rows.
+fn contact_keys(rows: &Rows, kinds: &[String], user: &str) -> Vec<Key> {
+    let own = (CONTACTS.to_owned(), String::new(), user.to_owned());
+    let mut keys: Vec<Key> = rows.get_key_value(&own).map(|(row, _)| row.clone()).into_iter().collect();
+    for kind in kinds {
+        keys.extend(under(rows, kind, user).map(|(entry, _)| (kind.clone(), user.to_owned(), entry.to_owned())));
+    }
+    keys
+}
+
+/// Writes the rows that changed; `rows` and `written` are then the rows as written and the contacts they were written
+/// from. Given as the database has them (`known`: the snapshot last read or written), neither is read back nor encoded
+/// again; else they are read first. In place, so that a write that fails leaves them to the snapshot that wipes them.
 pub(super) fn write<C: AppContent>(
     db: &Connection,
     key: &[u8; 32],
     state: &State<C>,
     records: &Entries,
-    baseline: Option<&Rows>,
-) -> crate::Result<Rows> {
-    let rows = encode(state, records);
-    let loaded;
-    let before = match baseline {
-        Some(baseline) => baseline,
-        None => {
-            loaded = load(db, key)?;
-            &loaded
-        }
+    (rows, written): (&mut Rows, &mut Written),
+    known: bool,
+) -> crate::Result<()> {
+    if !known {
+        rows.values_mut().for_each(zeroize::Zeroize::zeroize);
+        *rows = load(db, key)?;
+        written.clear();
+    }
+    let mut writer = Writer {
+        key,
+        remove: db.prepare_cached("DELETE FROM rows WHERE kind = ?1 AND owner = ?2 AND entry = ?3").map_err(sql)?,
+        upsert: db
+            .prepare_cached("INSERT OR REPLACE INTO rows (kind, owner, entry, value) VALUES (?1, ?2, ?3, ?4)")
+            .map_err(sql)?,
     };
-    let mut remove =
-        db.prepare_cached("DELETE FROM rows WHERE kind = ?1 AND owner = ?2 AND entry = ?3").map_err(sql)?;
-    let mut upsert = db
-        .prepare_cached("INSERT OR REPLACE INTO rows (kind, owner, entry, value) VALUES (?1, ?2, ?3, ?4)")
-        .map_err(sql)?;
-    // Both in key order: one walk side by side instead of a lookup per row (most of a save with thousands of rows).
-    let (mut old, mut new) = (before.iter().peekable(), rows.iter().peekable());
-    loop {
-        let order = match (old.peek(), new.peek()) {
-            (None, None) => break,
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (Some((was, _)), Some((is, _))) => was.cmp(is),
-        };
-        let changed = match order {
-            std::cmp::Ordering::Less => {
-                let ((kind, owner, entry), _) = old.next().expect("peeked");
-                remove.execute(params![kind, owner, entry]).map_err(sql)?;
-                None
-            }
-            std::cmp::Ordering::Greater => new.next(),
-            std::cmp::Ordering::Equal => {
-                let ((_, was), is) = (old.next().expect("peeked"), new.next().expect("peeked"));
-                (was != is.1).then_some(is)
-            }
-        };
-        if let Some(((kind, owner, entry), value)) = changed {
-            let sealed = super::cipher::seal(key, aad(kind, owner, entry), value)?;
-            upsert.execute(params![kind, owner, entry, sealed]).map_err(sql)?;
+    // libsignal's records, those that changed.
+    let (gone, changed) = signal_changes(rows, records);
+    for row in &gone {
+        writer.remove(rows, row)?;
+    }
+    for (row, value) in changed {
+        writer.put(rows, row, value)?;
+    }
+    // Everything else but the contacts, encoded whole (the Kyber replays with it).
+    let mut rest = crate::state::without_contacts(|| encode_state(state));
+    let replays = records.iter().filter(|(name, _)| *name == "seen");
+    signal_rows(&mut rest, &replays.map(|(name, value)| (name.clone(), value.clone())).collect());
+    let mine = |row: &Key| row.0 == SIGNAL && row.1.is_empty() || contact_of(row).is_some();
+    let old = rows.keys().filter(|row| !mine(row) && !rest.contains_key(*row)).cloned().collect();
+    writer.replace(rows, rest, old)?;
+    // The contacts gone, and their rows.
+    let kinds = contact_kinds(rows);
+    let mut gone: BTreeSet<String> =
+        written.keys().filter(|user| !state.contacts.contains_key(*user)).cloned().collect();
+    let first = (CONTACTS.to_owned(), String::new(), String::new());
+    for row in rows.range(first..).map(|(row, _)| row).take_while(|row| row.0.starts_with(CONTACTS)) {
+        if let Some(user) = contact_of(row).filter(|user| !state.contacts.contains_key(*user)) {
+            gone.insert(user.to_owned());
         }
     }
-    Ok(rows)
+    for user in gone {
+        written.remove(&user);
+        let old = contact_keys(rows, &kinds, &user);
+        writer.replace(rows, Rows::new(), old)?;
+    }
+    // Those that changed since they were written.
+    for (user, contact) in &state.contacts {
+        if written.get(user) == Some(contact) {
+            continue;
+        }
+        let mut fresh = Rows::new();
+        contact_rows(&mut fresh, user, contact);
+        let old = contact_keys(rows, &kinds, user);
+        writer.replace(rows, fresh, old)?;
+        written.insert(user.clone(), contact.clone());
+    }
+    Ok(())
 }
 
 /// The state and libsignal's records, with the rows they came from.
@@ -366,6 +518,139 @@ mod tests {
         assert!(after.keys().all(|(kind, _, _)| kind != "seen" && kind != "received"));
     }
 
+    /// A bot's state: `contacts` people who each got a few answers, a session each, and full guard lists.
+    pub(crate) fn bot(contacts: usize) -> (State, Entries) {
+        let mut state = full();
+        let mut records = Entries::new();
+        for i in 0..contacts {
+            let user = crate::state::hex(&(i as u128).to_be_bytes());
+            let key = crate::sha256(user.as_bytes());
+            let contact = Contact {
+                account_key: key,
+                handles: vec![format!("person{i:06}")],
+                devices: vec![Slot { key, slot: 1 }],
+                chat: true,
+                accepted: true,
+                profile_key: Some(key),
+                sent: (0..8u8).map(|n| vec![n; 150]).collect(),
+                ..Default::default()
+            };
+            state.contacts.insert(user.clone(), contact);
+            records.insert(format!("s/{user}.1"), vec![(i % 251) as u8; 2200]);
+            if i % 2 == 0 {
+                records.insert(format!("i/{user}"), vec![1; 33]);
+            }
+        }
+        records.insert("seen".into(), Vec::new());
+        (state, records)
+    }
+
+    /// The rows in the database, opened.
+    fn stored(db: &Connection) -> Rows {
+        load(db, &KEY).unwrap()
+    }
+
+    /// A small deterministic random sequence (xorshift).
+    struct Dice(u64);
+    impl Dice {
+        fn roll(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+    }
+
+    /// Whatever changes between saves, a save that writes only the contacts that changed leaves the rows a save of
+    /// everything leaves: in the database and in the rows it holds as written. Also after a read (nothing known
+    /// written) and with rows of contacts gone meanwhile.
+    #[test]
+    fn a_save_of_what_changed_writes_what_a_save_of_everything_writes() {
+        let db = db();
+        let (mut state, mut records) = bot(40);
+        let mut held = (Rows::new(), Written::new());
+        write(&db, &KEY, &state, &records, (&mut held.0, &mut held.1), false).unwrap();
+        let mut dice = Dice(0x9E37_79B9_7F4A_7C15);
+        for round in 0..400u32 {
+            let users: Vec<String> = state.contacts.keys().cloned().collect();
+            let user = users[dice.roll(users.len())].clone();
+            let contact = state.contacts.get_mut(&user).unwrap();
+            match dice.roll(12) {
+                0 => contact.sent.push_back(round.to_be_bytes().to_vec()),
+                1 => drop(contact.sent.pop_front()),
+                2 => contact.handles.push(format!("h{round}")),
+                3 => contact.handles.clear(),
+                4 => contact.chat = !contact.chat,
+                5 => contact.name = Some(format!("n{round}")),
+                6 => {
+                    contact.decryption_errors.push(crate::state::DecryptionError { device: [3; 32], content: vec![4] })
+                }
+                7 => contact.decryption_errors.clear(),
+                8 => drop(state.contacts.remove(&user)),
+                9 => {
+                    let new = crate::state::hex(&(1_000_000 + round as u128).to_be_bytes());
+                    state.contacts.insert(new, Contact { handles: vec![format!("new{round}")], ..Default::default() });
+                }
+                10 => drop(records.insert(format!("s/{user}.1"), round.to_be_bytes().to_vec())),
+                _ => {
+                    records.remove(&format!("s/{user}.1"));
+                    state.name = Some(format!("root{round}"));
+                }
+            }
+            // Now and then the rows held are not the database's (a read, another process): read back, as after a read.
+            let known = dice.roll(10) != 0;
+            if !known {
+                held.1.clear();
+            }
+            write(&db, &KEY, &state, &records, (&mut held.0, &mut held.1), known).unwrap();
+            let everything = encode(&state, &records);
+            assert_eq!(held.0, everything, "round {round}: rows held");
+            assert_eq!(stored(&db), everything, "round {round}: rows stored");
+        }
+        let (read_back, read_records, _) = read::<C>(&db, &KEY).unwrap();
+        assert_eq!(read_back.contacts, state.contacts);
+        assert_eq!(read_records, records);
+    }
+
+    /// A save after one contact changed writes that contact's rows, and none of the others'.
+    #[test]
+    fn a_save_writes_the_rows_of_the_contact_that_changed_only() {
+        let db = db();
+        let (mut state, records) = bot(200);
+        let mut held = (Rows::new(), Written::new());
+        write(&db, &KEY, &state, &records, (&mut held.0, &mut held.1), false).unwrap();
+        let user = state.contacts.keys().nth(17).unwrap().clone();
+        state.contacts.get_mut(&user).unwrap().sent.push_back(vec![7; 150]);
+        let before = db.total_changes();
+        write(&db, &KEY, &state, &records, (&mut held.0, &mut held.1), true).unwrap();
+        // The contact's new `sent` row.
+        assert_eq!(db.total_changes() - before, 1);
+        assert_eq!(stored(&db), encode(&state, &records));
+    }
+
+    /// `cargo test -p oy-client --release --lib saves_of_a_bot -- --ignored --nocapture`: what one save costs a bot
+    /// with YoGPT's numbers (1 800 contacts, 3 800 sessions), one contact and its session changed each time.
+    #[test]
+    #[ignore = "a measurement: run it in release"]
+    fn saves_of_a_bot() {
+        let db = db();
+        let (mut state, mut records) = bot(1800);
+        let mut held = (Rows::new(), Written::new());
+        write(&db, &KEY, &state, &records, (&mut held.0, &mut held.1), false).unwrap();
+        let users: Vec<String> = state.contacts.keys().cloned().collect();
+        let rounds = 20;
+        let start = std::time::Instant::now();
+        for round in 0..rounds {
+            let user = &users[round * 7 % users.len()];
+            state.contacts.get_mut(user).unwrap().sent.push_back(vec![round as u8; 150]);
+            records.insert(format!("s/{user}.1"), vec![round as u8; 2200]);
+            let exported = records.clone(); // `Records::export` copies every entry
+            write(&db, &KEY, &state, &exported, (&mut held.0, &mut held.1), true).unwrap();
+        }
+        let each = start.elapsed() / rounds as u32;
+        println!("one save of a bot (1 800 contacts, {} rows): {each:?}", held.0.len());
+    }
+
     /// A state written by a build of before (a row per hash) reads the same, and its next save leaves one row each.
     #[test]
     fn guard_lists_of_before_read_and_move_to_one_row() {
@@ -388,7 +673,7 @@ mod tests {
         }
         let (read_back, _, baseline) = read::<C>(&db, &KEY).unwrap();
         assert_eq!((&read_back.seen, &read_back.received), (&state.seen, &state.received));
-        write(&db, &KEY, &read_back, &Entries::new(), Some(&baseline)).unwrap();
+        write(&db, &KEY, &read_back, &Entries::new(), (&mut baseline.clone(), &mut Written::new()), true).unwrap();
         let count = |kind: &str| -> i64 {
             db.query_row("SELECT count(*) FROM rows WHERE kind = ?1", [kind], |row| row.get(0)).unwrap()
         };

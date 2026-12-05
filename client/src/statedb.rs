@@ -58,6 +58,8 @@ pub struct StateDb {
 struct Snapshot {
     word: String,
     rows: tables::Rows,
+    /// The contacts the rows were written from (none after a read: the next write compares each once).
+    written: tables::Written,
 }
 
 impl Drop for Snapshot {
@@ -164,7 +166,7 @@ impl StateDb {
                 Some(word) if Some(word.as_str()) == known => Loaded::Same,
                 Some(word) => {
                     let (state, records, rows) = tables::read(&tx, &cipher.key)?;
-                    self.keep(clears, Snapshot { word: word.clone(), rows });
+                    self.keep(clears, Snapshot { word: word.clone(), rows, written: tables::Written::new() });
                     Loaded::Newer { word, state: Box::new(state), records }
                 }
             })
@@ -221,14 +223,21 @@ impl StateDb {
             }
             // The rows of the state replaced, if they are the ones known here (checked against the word above).
             let baseline = self.snapshot().0.take().filter(|s| Some(s.word.as_str()) == known);
-            let rows = tables::write(&tx, &cipher.key, state, records, baseline.as_ref().map(|s| &s.rows))?;
+            let known = baseline.is_some();
+            let mut snapshot = baseline.unwrap_or_else(|| Snapshot {
+                word: String::new(),
+                rows: tables::Rows::new(),
+                written: tables::Written::new(),
+            });
+            tables::write(&tx, &cipher.key, state, records, (&mut snapshot.rows, &mut snapshot.written), known)?;
             let word = new_word();
             cipher::Cipher::set_word(&tx, Some(&word))?;
             if held.is_some_and(|held| !held()) {
                 return Err(Error::Save(TURN_ENDED.into()));
             }
             tx.commit().map_err(cipher::sqlite_error)?;
-            self.keep(clears, Snapshot { word: word.clone(), rows });
+            snapshot.word = word.clone();
+            self.keep(clears, snapshot);
             if guarded {
                 checkpoint(conn);
             }
@@ -262,7 +271,7 @@ pub(crate) fn round_trip<C: AppContent>(
     let mut conn = Connection::open_in_memory().map_err(cipher::sqlite_error)?;
     conn.execute_batch(include_str!("statedb/schema.sql")).map_err(cipher::sqlite_error)?;
     let tx = conn.transaction().map_err(cipher::sqlite_error)?;
-    tables::write(&tx, &[0; 32], state, records, None)?;
+    tables::write(&tx, &[0; 32], state, records, (&mut tables::Rows::new(), &mut tables::Written::new()), false)?;
     tables::read(&tx, &[0; 32]).map(|(state, records, _)| (state, records))
 }
 
@@ -548,7 +557,7 @@ mod tests {
         let word = cipher::Cipher::word(&tx).unwrap().unwrap();
         let (_, _, rows) = tables::read::<C>(&tx, &db.cipher.key).unwrap();
         db.clear().unwrap();
-        db.keep(clears, Snapshot { word, rows });
+        db.keep(clears, Snapshot { word, rows, written: tables::Written::new() });
         drop(tx);
         assert!(!held(&db), "the reader's rows are not kept");
         // A failed clear (another process writing) forgets them as well.
