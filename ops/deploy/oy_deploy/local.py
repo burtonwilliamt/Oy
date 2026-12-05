@@ -81,7 +81,7 @@ def murmur_toml(node_id: str, mesh_port: int, pin: str, tables: str) -> str:
     """This node's [node] and [cluster], then the repo's tables."""
     return (f'[node]\nid = "{node_id}"\nzone = "local"\nlisten = "127.0.0.1:{mesh_port}"\n'
             f'data_dir = "murmur-data"\nkey = "node.key"\n\n'
-            f'[cluster]\nmesh = "{MESH}"\noperator_keys = ["{pin}"]\nvoters = 3\nseeds = []\n\n{tables}')
+            f'[cluster]\nmesh = "{MESH}"\noperator_keys = ["{pin}"]\nseeds = []\nredundancy = 3\n\n{tables}')
 
 
 def oy_toml(http_port: int) -> str:

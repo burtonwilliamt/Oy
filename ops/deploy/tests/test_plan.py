@@ -87,7 +87,7 @@ def test_update_is_one_node_in_place(tmp_path, capsys):
     out = dry(tmp_path, capsys, "update", "hub-2", "--dry-run")
     titles = [line.split("] ", 1)[1].split(" -- ")[0] for line in out.splitlines() if line.startswith("# [")]
     assert titles == ["safe to update (upgrade blockers)", "upload binary (checksum checked on the node)",
-                      "the same Murmur (else every node stops at once)", "swap binary (the one before kept as .prev)",
+                      steps.SAME_WIRE, "swap binary (the one before kept as .prev)",
                       "restart", "wait healthy", "catch up"]
     assert "-- hub-1" not in out, "only the node named"
     assert " leave" not in out, "never oy leave: it is final"
@@ -97,9 +97,40 @@ def test_update_is_one_node_in_place(tmp_path, capsys):
 def test_a_mesh_of_one_node_may_change_murmur(tmp_path):
     n = config.Node("hub-1", "eu", "root@192.0.2.10")
     titles = [st.title for st in steps.update_plan(n, "oy", "0" * 64, alone=True)]
-    assert "the same Murmur (else every node stops at once)" not in titles
+    assert steps.SAME_WIRE not in titles
     titles = [st.title for st in steps.update_plan(n, "oy", "0" * 64, alone=False)]
-    assert "the same Murmur (else every node stops at once)" in titles
+    assert steps.SAME_WIRE in titles
+
+
+@pytest.mark.parametrize("old, new, allowed", [
+    # the same Murmur, as before
+    ("oy 0.2.2 (oy aa) murmur de294fec626c1ac8cad29e7ac1212a48afe4f1d0",
+     "oy 0.2.3 (oy bb) murmur de294fec626c1ac8cad29e7ac1212a48afe4f1d0", True),
+    # release-8 (no wire named; its Murmur speaks 2) to a build naming wire 2: node by node
+    ("oy 0.2.2 (oy aa) murmur de294fec626c1ac8cad29e7ac1212a48afe4f1d0",
+     "oy 0.2.3 (oy bb) murmur a97830138551ac8077f7b2a15a66fde3d2be432a wire 2", True),
+    ("oy 0.2.3 (oy bb) murmur 1111111111111111111111111111111111111111 wire 2",
+     "oy 0.2.4 (oy cc) murmur 2222222222222222222222222222222222222222 wire 2", True),
+    # another wire, or one that cannot be told: refused
+    ("oy 0.2.3 (oy bb) murmur 1111111111111111111111111111111111111111 wire 2",
+     "oy 0.3.0 (oy cc) murmur 2222222222222222222222222222222222222222 wire 3", False),
+    ("oy 0.1.0 (oy aa) murmur 58fccc429cec346e12ebcbf16878d0510c3c6fc3",
+     "oy 0.2.3 (oy bb) murmur a97830138551ac8077f7b2a15a66fde3d2be432a wire 2", False),
+    ("oy 0.2.2 (oy aa) murmur 3333333333333333333333333333333333333333",
+     "oy 0.2.3 (oy bb) murmur a97830138551ac8077f7b2a15a66fde3d2be432a wire 2", False),
+])
+def test_an_update_keeps_the_murmur_wire_version(tmp_path, old, new, allowed):
+    """Node by node only between builds whose Murmur speaks the same wire version (`oy --version`'s last word; an
+    older binary's by its Murmur revision); else the new binary is removed and the update refused."""
+    cur, nxt = tmp_path / "oy", tmp_path / "oy.new"
+    for path, text in ((cur, old), (nxt, new)):
+        path.write_text(f"#!/bin/sh\necho '{text}'\n")
+        path.chmod(0o755)
+    run = subprocess.run(["bash", "-c", "set -eu\n" + steps.same_wire(str(cur), str(nxt))], capture_output=True, text=True)
+    assert (run.returncode == 0) == allowed, run.stderr
+    assert nxt.exists() == allowed
+    if not allowed:
+        assert "update every node at once" in run.stderr
 
 
 def test_no_secret_on_any_command_line():
@@ -317,3 +348,41 @@ def test_update_refuses_unless_the_hub_says_it_is_safe(tmp_path, status, ok):
         assert "refused: not safe to update now" in done.stderr, done
     if "retired" in status:
         assert "is retired but still a member" in done.stderr
+
+
+def test_murmur_writes_one_node_s_murmur_toml_and_restarts_it(tmp_path, capsys):
+    out = dry(tmp_path, capsys, "murmur", "hub-2", "--dry-run")
+    titles = [line.split("] ", 1)[1].split(" -- ")[0] for line in out.splitlines() if line.startswith("# [")]
+    assert titles == ["safe to update (upgrade blockers)", "an oy that reads this murmur.toml",
+                      "murmur.toml (the one before kept as .prev)", "restart", "wait healthy", "catch up"]
+    assert "-- hub-1" not in out, "only the node named"
+    with pytest.raises(SystemExit, match="one node at a time"):
+        dry(tmp_path, capsys, "murmur", "hub-1", "hub-2", "--dry-run")
+
+
+def test_murmur_writes_what_the_config_renders_and_keeps_the_one_before(tmp_path):
+    """The write step on a node (here a directory): unchanged writes nothing; a change is shown, the one before kept
+    as murmur.toml.prev; an oy without a Murmur wire version in its --version is refused (it cannot read it)."""
+    s = config.parse({"mesh_name": "test", "operator_keys": ["ab" * 32],
+                      "murmur": {"parity": {"message_blob": {"nodes": 3, "zones": 3}}},
+                      "node": [{"id": "hub-1", "zone": "eu", "ssh": "x", "etc": str(tmp_path), "bin": str(tmp_path / "oy")}]})
+    n = s.nodes[0]
+    check, reads, write = steps.murmur_plan(s, n)[:3]
+    sh = lambda step: subprocess.run(["bash", "-c", "set -eu\n" + step.script.replace(
+        "install -D -m 0640 -o root -g yo /dev/stdin", "cat >"), "-"], input=step.stdin[1] if step.stdin else "",
+        capture_output=True, text=True)
+    (tmp_path / "oy").write_text("#!/bin/sh\necho 'oy 0.2.2 (oy aa) murmur de294fec626c1ac8cad29e7ac1212a48afe4f1d0'\n")
+    (tmp_path / "oy").chmod(0o755)
+    assert sh(reads).returncode == 1 and "oy-deploy update hub-1 first" in sh(reads).stderr
+    (tmp_path / "oy").write_text("#!/bin/sh\necho 'oy 0.2.3 (oy bb) murmur 1111111111111111111111111111111111111111 wire 2'\n")
+    assert sh(reads).returncode == 0
+    before = "[tables.message]\ntype = \"stray\"\n"
+    (tmp_path / "murmur.toml").write_text(before)
+    done = sh(write)
+    assert done.returncode == 0, done.stderr
+    assert "+message_blob = { type = \"stray\", parity = { nodes = 3, zones = 3 } }" in done.stdout
+    assert (tmp_path / "murmur.toml.prev").read_text() == before
+    assert (tmp_path / "murmur.toml").read_text() == config.murmur_toml(s, n, s.nodes)
+    again = sh(write)
+    assert again.returncode == 0 and "unchanged" in again.stdout
+    assert (tmp_path / "murmur.toml.prev").read_text() == before

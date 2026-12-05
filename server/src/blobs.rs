@@ -24,6 +24,52 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+/// The stray table `message_blob` (Murmur registers it on every node, `crate::murmur::STRAY_SCHEMAS`): a file's
+/// row, and beside it each holder's own counters and the upload quota, kept by triggers in the same transaction as
+/// the row: `blob_admit` refuses an upload over the uploader's home node's limits (`blob_limits`, unless the user is
+/// in `blob_exempt`), `blob_account` counts it (disk, per user, per day), `blob_release` takes a deleted file off.
+pub(crate) const MESSAGE_BLOB_SCHEMA: &str = "\
+CREATE TABLE IF NOT EXISTS message_blob(id TEXT PRIMARY KEY, from_node TEXT, hash_node TEXT, user_id TEXT, recipients INTEGER, size INTEGER, created_at INTEGER);
+CREATE INDEX IF NOT EXISTS message_blob_idx0 ON message_blob(user_id,id);
+CREATE INDEX IF NOT EXISTS message_blob_idx1 ON message_blob(created_at);
+-- Each holder updates these private counters in the same transaction as its file row.
+CREATE TABLE IF NOT EXISTS blob_disk(id INTEGER PRIMARY KEY, bytes INTEGER NOT NULL);
+INSERT OR IGNORE INTO blob_disk VALUES(1,0);
+CREATE TABLE IF NOT EXISTS blob_usage(user_id TEXT PRIMARY KEY, bytes INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS blob_day(user_id TEXT, day INTEGER, count INTEGER, bytes INTEGER, PRIMARY KEY(user_id,day));
+CREATE INDEX IF NOT EXISTS blob_day_expiry ON blob_day(day);
+CREATE TABLE IF NOT EXISTS blob_limits(id INTEGER PRIMARY KEY, home TEXT, stored INTEGER, daily INTEGER, uploads INTEGER);
+CREATE TABLE IF NOT EXISTS blob_exempt(user_id TEXT PRIMARY KEY);
+CREATE TRIGGER IF NOT EXISTS blob_admit BEFORE INSERT ON message_blob
+WHEN EXISTS(SELECT 1 FROM blob_limits WHERE home=NEW.from_node)
+ AND NOT EXISTS(SELECT 1 FROM blob_exempt WHERE user_id=NEW.user_id)
+BEGIN
+ SELECT RAISE(ABORT,'upload quota exceeded') FROM blob_limits
+ LEFT JOIN blob_usage u ON u.user_id=NEW.user_id
+ LEFT JOIN blob_day d ON d.user_id=NEW.user_id AND d.day=NEW.created_at/86400000
+ WHERE coalesce(u.bytes,0)+NEW.size>stored OR coalesce(d.bytes,0)+NEW.size>daily OR coalesce(d.count,0)>=uploads;
+END;
+CREATE TRIGGER IF NOT EXISTS blob_account AFTER INSERT ON message_blob BEGIN
+ UPDATE blob_disk SET bytes=bytes+NEW.size WHERE id=1;
+ INSERT INTO blob_usage VALUES(NEW.user_id,NEW.size) ON CONFLICT(user_id) DO UPDATE SET bytes=bytes+NEW.size;
+ INSERT INTO blob_day SELECT NEW.user_id,NEW.created_at/86400000,1,NEW.size
+ WHERE EXISTS(SELECT 1 FROM blob_limits WHERE home=NEW.from_node)
+ ON CONFLICT(user_id,day) DO UPDATE SET count=count+1,bytes=bytes+NEW.size;
+END;
+CREATE TRIGGER IF NOT EXISTS blob_release AFTER DELETE ON message_blob BEGIN
+ UPDATE blob_disk SET bytes=bytes-OLD.size WHERE id=1;
+ UPDATE blob_usage SET bytes=bytes-OLD.size WHERE user_id=OLD.user_id;
+ DELETE FROM blob_usage WHERE user_id=OLD.user_id AND bytes=0;
+END;
+";
+
+/// The stray table `blob_done`: a fetch of a file acknowledged (its markers; `crate::murmur::STRAY_SCHEMAS`).
+pub(crate) const BLOB_DONE_SCHEMA: &str = "\
+CREATE TABLE IF NOT EXISTS blob_done(id TEXT PRIMARY KEY, from_node TEXT, hash_node TEXT, blob_id TEXT, created_at INTEGER);
+CREATE INDEX IF NOT EXISTS blob_done_by_blob ON blob_done(blob_id);
+CREATE INDEX IF NOT EXISTS blob_done_idx1 ON blob_done(created_at);
+";
+
 /// A file in `tmp/` older than this belongs to no upload under way.
 const TMP_KEPT: Duration = Duration::from_secs(3600);
 /// Uploads of one user at once.
@@ -935,5 +981,60 @@ mod tests {
         assert_eq!(unhex(&"zz".repeat(16)), None);
         assert_eq!(stored_of(&format!("{}.1762000000000", hex(&id))), Some((id, 1_762_000_000_000)));
         assert_eq!(stored_of(&hex(&id)), None);
+    }
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::MESSAGE_BLOB_SCHEMA;
+    use rusqlite::{params, Connection};
+
+    fn put(db: &Connection, id: &str, user: &str, size: i64, at: i64) -> rusqlite::Result<usize> {
+        db.execute(
+            "INSERT INTO message_blob(id,from_node,hash_node,user_id,recipients,size,created_at) VALUES(?1,'hub-1','hub-4',?2,1,?3,?4)",
+            params![id, user, size, at],
+        )
+    }
+    fn counted(db: &Connection, user: &str) -> (i64, i64, Option<(i64, i64)>) {
+        let disk = db.query_row("SELECT bytes FROM blob_disk WHERE id=1", [], |r| r.get(0)).unwrap();
+        let usage = db
+            .query_row("SELECT coalesce((SELECT bytes FROM blob_usage WHERE user_id=?1),0)", [user], |r| r.get(0))
+            .unwrap();
+        let day = db
+            .query_row("SELECT count, bytes FROM blob_day WHERE user_id=?1", [user], |r| Ok((r.get(0)?, r.get(1)?)))
+            .ok();
+        (disk, usage, day)
+    }
+
+    /// The quota kept by `message_blob`'s triggers on each holder: an upload from a home node with limits is
+    /// counted (disk, the user's bytes, the day's count and bytes) and refused once over a limit, unless the user is
+    /// exempt; a deleted file is taken off. Run on the schema as Oy registers it, twice (as at every start).
+    #[test]
+    fn the_blob_schema_counts_uploads_and_refuses_what_is_over_the_quota() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(MESSAGE_BLOB_SCHEMA).unwrap();
+        db.execute_batch(MESSAGE_BLOB_SCHEMA).unwrap();
+        let day = 20_000 * 86_400_000;
+        // No limits for hub-1 yet: counted on disk and per user, not per day, never refused.
+        put(&db, "a", "ann", 400, day).unwrap();
+        assert_eq!(counted(&db, "ann"), (400, 400, None));
+        // hub-1's limits: 1000 bytes stored, 700 a day, 2 uploads a day.
+        db.execute("INSERT INTO blob_limits VALUES(1,'hub-1',1000,700,2)", []).unwrap();
+        put(&db, "b", "ann", 300, day).unwrap();
+        assert_eq!(counted(&db, "ann"), (700, 700, Some((1, 300))));
+        let over = |e: rusqlite::Result<usize>| e.unwrap_err().to_string().contains("upload quota exceeded");
+        assert!(over(put(&db, "c", "ann", 500, day)), "the day's bytes");
+        assert!(over(put(&db, "c", "ann", 301, day + 86_400_000)), "the bytes stored");
+        put(&db, "c", "ann", 100, day).unwrap();
+        assert!(over(put(&db, "d", "ann", 1, day)), "the day's uploads");
+        // Exempt: taken over every limit.
+        db.execute("INSERT INTO blob_exempt VALUES('ann')", []).unwrap();
+        put(&db, "d", "ann", 5000, day).unwrap();
+        // A delete takes the file off the disk and the user's bytes; a user at zero is gone.
+        db.execute("DELETE FROM message_blob WHERE id IN ('a','b','c','d')", []).unwrap();
+        let (disk, usage, _) = counted(&db, "ann");
+        assert_eq!((disk, usage), (0, 0));
+        let users: i64 = db.query_row("SELECT count(*) FROM blob_usage", [], |r| r.get(0)).unwrap();
+        assert_eq!(users, 0);
     }
 }

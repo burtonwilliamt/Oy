@@ -38,7 +38,7 @@ def test_a_node_s_config_is_its_own_ports_the_pin_and_the_repo_s_tables():
     text = local.murmur_toml("hub-2", 7401, "ab" * 32, tables)
     assert 'id = "hub-2"' in text and 'listen = "127.0.0.1:7401"' in text
     assert f'operator_keys = ["{"ab" * 32}"]' in text and 'mesh = "local"' in text
-    assert text.endswith(tables) and "[tables.message]" in text
+    assert text.endswith(tables) and 'message        = { type = "stray" }' in text and "redundancy = 3" in text
     assert 'listen = "127.0.0.1:8081"' in local.oy_toml(8081) and "[apps.demo]" in local.oy_toml(8081)
 
 

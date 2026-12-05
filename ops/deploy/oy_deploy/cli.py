@@ -222,6 +222,19 @@ def cmd_update(s: config.Settings, a) -> int:
     return 0
 
 
+def cmd_murmur(s: config.Settings, a) -> int:
+    """One node's murmur.toml as this config renders it, and a restart (`steps.murmur_plan`): never several in one
+    run; the operator starts the next once this one is healthy and caught up."""
+    if len(a.nodes) != 1:
+        raise SystemExit("oy-deploy murmur: one node at a time: oy-deploy murmur NODE")
+    plan = steps.murmur_plan(s, s.node(a.nodes[0]))
+    if use_tui(a):
+        from .tui import RunApp
+        return RunApp(s, plan, f"murmur {a.nodes[0]}").run() or 0
+    run.Runner(dry_run=a.dry_run, timeout=a.timeout).run(plan)
+    return 0
+
+
 def cmd_apps(s: config.Settings, a) -> int:
     """`apps push`: every node, one after the other, gets the apps' sections and keys and reloads."""
     if not s.apps:
@@ -529,6 +542,11 @@ def parser() -> argparse.ArgumentParser:
     up.add_argument("--binary", help="the oy binary to install")
     common(up)
 
+    mu = sub.add_parser("murmur", help="a node's murmur.toml as the config renders it ([murmur] redundancy, parity), "
+                        "then a restart; one node per run")
+    mu.add_argument("nodes", nargs="*", help="the one node")
+    common(mu)
+
     ap = sub.add_parser("apps", help="the apps' sections and keys onto the nodes, then oy reload, one by one")
     ap.add_argument("action", choices=["push"])
     ap.add_argument("nodes", nargs="*", help="node ids (default: every node, in config order)")
@@ -591,7 +609,7 @@ def main(argv: list[str] | None = None) -> int:
     s = config.load(a.config)
     try:
         return {"add": cmd_add, "remove": cmd_remove, "rotate": cmd_rotate, "promote": cmd_promote, "found": cmd_found,
-                "update": cmd_update, "apps": cmd_apps,
+                "update": cmd_update, "murmur": cmd_murmur, "apps": cmd_apps,
                 "admin": cmd_admin, "backup": cmd_backup, "restore": cmd_restore, "status": cmd_status}[a.command](s, a)
     except run.Failed as e:
         print(f"oy-deploy: failed: {e}", file=sys.stderr)

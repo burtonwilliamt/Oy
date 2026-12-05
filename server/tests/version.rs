@@ -1,5 +1,5 @@
 //! `oy --version` names the Murmur commit it was built with (the one Cargo.lock pins), so a run can prove which
-//! Murmur is inside.
+//! Murmur is inside, and its wire version, so that oy-deploy knows which builds run together.
 use std::path::Path;
 use std::process::Command;
 
@@ -17,6 +17,7 @@ fn version_names_the_hub_and_the_murmur_revision_it_was_built_with() {
     let source = block.lines().find(|l| l.starts_with("source = \"git+")).unwrap();
     let pinned = source.trim_end_matches('"').rsplit('#').next().unwrap();
     assert_eq!(pinned.len(), 40, "{pinned}");
-    let named = text.trim().rsplit("murmur ").next().unwrap();
+    let (named, wire) = text.trim().rsplit("murmur ").next().unwrap().split_once(" wire ").unwrap();
     assert_eq!(named, pinned, "{text}");
+    assert_eq!(wire, murmur::WIRE_VERSION, "{text}");
 }

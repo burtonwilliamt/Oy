@@ -607,13 +607,15 @@ impl Admin {
         // `--via` pins) and the address the others dial; the mesh it belongs to and the operator keys it trusts.
         let contact = node.contact();
         let trust = json!({"mesh": store.mesh, "operator_keys": store.operator_keys});
+        // Every table as murmur.toml makes it and where it lives here, one line each; what does not fit says so.
+        let tables: Vec<String> = node.tables().map(|t| t.iter().map(|t| t.line()).collect()).unwrap_or_default();
         Ok(json!({
             "id": my_name, "member_id": node.id().to_string(), "generation": my_generation, "zone": my_zone, "role": role, "members": members,
             "key_id": murmur::key_id_hex(&contact.key), "addr": contact.addr, "trust": trust,
             "leaving": node.leaving(), "handover_pending": handover_pending,
             "lag": sync.behind, "sync": {"done": done, "total": committed.max(done)},
             "leader_heard_ms": sync.leader_heard.map(|d| d.as_millis() as u64),
-            "serving": serving.serving, "stale_reason": serving.stale_reason, "seats": seats,
+            "serving": serving.serving, "stale_reason": serving.stale_reason, "seats": seats, "tables": tables,
             "read_barrier_failed": barrier, "upgrade": upgrade,
             "pending_parity_copies": pending,
             "media": {"starts_in": 0, "done": media - distributing, "total": media},

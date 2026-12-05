@@ -45,7 +45,7 @@ uniffi = "=0.33.0"
 rand = "=0.9.5"
 # Murmur (MIT): the mesh the hub's synced tables live in. A reviewed commit here, the same in Cargo.lock; a newer
 # Murmur is a deliberate bump of this line ("Hub on Murmur <commit>: …").
-murmur = { git = "https://github.com/chriopter/murmur", rev = "de294fec626c1ac8cad29e7ac1212a48afe4f1d0" }
+murmur = { git = "https://github.com/chriopter/murmur", rev = "a97830138551ac8077f7b2a15a66fde3d2be432a" }
 
 [profile.release]
 lto = "thin"

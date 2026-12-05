@@ -4,6 +4,7 @@ mod challenge;
 pub(crate) use challenge::Challenge;
 mod cleanup;
 mod inbox;
+pub(crate) use inbox::MESSAGE_SCHEMA;
 mod leader;
 mod mesh_stat;
 pub(crate) use inbox::cleared;
@@ -831,6 +832,8 @@ pub(crate) fn initialize(store: &crate::murmur::Store) -> rusqlite::Result<()> {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             }
+            // Every table now made: one that lives elsewhere than murmur.toml says is said (Murmur's report).
+            crate::murmur::say_misplaced_tables(node);
             Ok(())
         })
         .map_err(|e| match e.get_ref().is_some_and(|inner| inner.is::<crate::murmur::RefusedForGood>()) {

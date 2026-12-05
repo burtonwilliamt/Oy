@@ -9,7 +9,7 @@ PIN = "ab" * 32
 
 def network(**extra):
     raw = {
-        "mesh_name": "yo", "operator_keys": [PIN], "voters": 1, "tailscale": True, "binary": "oy",
+        "mesh_name": "yo", "operator_keys": [PIN], "murmur": {"redundancy": 1}, "tailscale": True, "binary": "oy",
         "binary_sha256": "cd" * 32, "credentials": ["apns.p8"],
         "provider": {"vultr": {"token_command": ["op", "read", "op://x/y"], "tags": ["oy-prod"]}},
         "ingress": {"token_command": ["op", "environment", "read", "E"], "token_var": "T", "token_base64": True,
@@ -81,12 +81,12 @@ def test_the_new_node_takes_hub_toml_and_tables_from_the_source_and_the_pinned_b
     a, _, two = add_plan(network())
     by = {st.title: st for st in two}
     assert by["read hub.toml (hub-1)"].node.id == "hub-1"
-    assert by["the mesh's tables (from hub-1)"].script.startswith("sed -n '/^\\[tables\\./,$p' /etc/oy/murmur.toml")
+    assert by["the mesh's tables (from hub-1)"].script.startswith("sed -n '/^\\[tables[].]/,$p' /etc/oy/murmur.toml")
     kinds = [k for k, _ in by["murmur.toml"].stdin[1]]
     assert kinds == ["text", "value"]
     header = by["murmur.toml"].stdin[1][0][1]
     assert 'listen = "100.64.0.4:7400"' in header and 'seeds = ["100.64.0.1:7400"]' in header
-    assert "[tables." not in header
+    assert "[tables" not in header
     binary = by["hub binary (checksum checked on the node)"]
     assert "sha256sum -c" in binary.script and "cd" * 32 in binary.script
     unit = by["systemd unit"].stdin[1]

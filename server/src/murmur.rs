@@ -233,6 +233,38 @@ impl Drop for Store {
     }
 }
 
+/// Oy's stray tables and their schemas: the config (murmur.toml) says only that they are stray, and their parity;
+/// what they look like is Oy's, registered on every node before it starts, so that every holder of a copy has the
+/// table, its indexes and triggers. Exactly the statements of the releases that kept them in murmur.toml: the
+/// databases they made stay as they are.
+pub(crate) const STRAY_SCHEMAS: [(&str, &str); 4] = [
+    ("support_report", crate::support::SUPPORT_REPORT_SCHEMA),
+    ("message", crate::db::MESSAGE_SCHEMA),
+    ("message_blob", crate::blobs::MESSAGE_BLOB_SCHEMA),
+    ("blob_done", crate::blobs::BLOB_DONE_SCHEMA),
+];
+
+/// Registers `STRAY_SCHEMAS` with the node's config; refused when murmur.toml does not list one of them as stray.
+pub(crate) fn register_stray(cfg: &mut murmur::Config) -> std::io::Result<()> {
+    for (table, schema) in STRAY_SCHEMAS {
+        cfg.stray_schema(table, schema).map_err(|e| std::io::Error::new(e.kind(), format!("murmur.toml: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Each table that does not fit murmur.toml (Murmur's `Node::tables`: a local table not listed, one listed as one
+/// kind that lives as another), in the log with what to change. The hub serves on: the declaration moves no table.
+pub(crate) fn say_misplaced_tables(node: &Node) {
+    match node.tables() {
+        Ok(tables) => {
+            for table in tables.iter().filter(|t| t.problem.is_some()) {
+                eprintln!("oy: murmur.toml: {}", table.line());
+            }
+        }
+        Err(error) => eprintln!("oy: murmur.toml: tables not checked: {error}"),
+    }
+}
+
 pub(crate) fn load_config(path: &std::path::Path) -> std::io::Result<murmur::Config> {
     let mut config = murmur::Config::from_toml(&std::fs::read_to_string(path)?)?;
     if let Some(parent) = path.parent() {
@@ -253,10 +285,11 @@ impl Store {
     }
 
     pub(crate) fn start(
-        cfg: murmur::Config,
+        mut cfg: murmur::Config,
         join: Option<&murmur::Authorization>,
         new_mesh: bool,
     ) -> rusqlite::Result<Self> {
+        register_stray(&mut cfg).map_err(sql_err)?;
         // Replicated rows include every SQL column. Align existing holders with fresh nodes
         // before Murmur caches the schema, keeping outstanding completion rows.
         let stray = cfg.node.data_dir.join("stray.db");
@@ -591,5 +624,125 @@ mod tests {
             assert!(super::refused_for_good(&refused), "{token}: {refused}");
             assert!(refused.to_string().contains("invite tokens are gone"), "{refused}");
         }
+    }
+}
+
+#[cfg(test)]
+mod table_tests {
+    use super::*;
+
+    fn config(text: &str, dir: &std::path::Path) -> murmur::Config {
+        let mut cfg: toml::Table = toml::from_str(text).unwrap();
+        let node = cfg["node"].as_table_mut().unwrap();
+        node.insert("id".into(), "hub-0".into());
+        node.insert("listen".into(), "127.0.0.1:0".into());
+        node.insert("data_dir".into(), dir.join("data").to_str().unwrap().into());
+        murmur::Config::from_toml(&toml::to_string(&cfg).unwrap()).unwrap()
+    }
+
+    /// Every table the hub makes lives where murmur.toml says (Murmur's report has nothing to say): the synced
+    /// ones by default, the twelve local ones listed, the four stray ones with Oy's schemas and two copies in two zones.
+    #[test]
+    fn every_table_the_hub_makes_is_where_murmur_toml_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::start(config(include_str!("../../murmur.toml"), dir.path()), None, true).unwrap();
+        crate::db::initialize(&store).unwrap();
+        let tables = store.handle.tables().unwrap();
+        let problems: Vec<String> = tables.iter().filter(|t| t.problem.is_some()).map(|t| t.line()).collect();
+        assert!(problems.is_empty(), "{problems:#?}");
+        for (name, _) in STRAY_SCHEMAS {
+            let table = tables.iter().find(|t| t.name == name).unwrap();
+            assert_eq!(
+                table.line(),
+                format!("{name}: stray (listed, stray.db), parity 2 nodes in 2 zones, schema application")
+            );
+        }
+        let count = |kind: &str| tables.iter().filter(|t| t.kind == kind && t.place.is_some()).count();
+        assert_eq!(count("local"), 12);
+        assert!(count("synced") >= 28, "{tables:#?}");
+        assert!(tables.iter().all(|t| t.kind != "synced" || t.by == "default"));
+    }
+
+    /// The lean murmur.toml, with the schemas Oy registers, is release-8's in effect: the same voters, every table
+    /// of release-8 the same kind, each stray table the same parity, and its schema exactly release-8's statements
+    /// (the stray databases they made stay as they are).
+    #[test]
+    fn the_lean_config_with_oys_schemas_is_release_8s() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = config(include_str!("../tests/fixtures/murmur-release-8.toml"), dir.path());
+        let mut new = config(include_str!("../../murmur.toml"), dir.path());
+        register_stray(&mut new).unwrap();
+        same_in_effect(&old, &new);
+    }
+
+    /// What oy-deploy writes on a server (`murmur_toml`, for the same mesh; ops/deploy/tests checks that the fixtures
+    /// are what it renders): today's, Oy's lean list under `redundancy`, and release-8's, every table written out under
+    /// `voters`, are one config to Murmur.
+    #[test]
+    fn a_servers_murmur_toml_from_oy_deploy_is_release_8s_in_effect() {
+        let old =
+            murmur::Config::from_toml(include_str!("../../ops/deploy/tests/fixtures/murmur-release-8-rendered.toml"))
+                .unwrap();
+        let mut new =
+            murmur::Config::from_toml(include_str!("../../ops/deploy/tests/fixtures/murmur-rendered.toml")).unwrap();
+        register_stray(&mut new).unwrap();
+        same_in_effect(&old, &new);
+    }
+
+    fn same_in_effect(old: &murmur::Config, new: &murmur::Config) {
+        assert_eq!(new.cluster.voters, old.cluster.voters);
+        assert_eq!(old.cluster.voters, 3);
+        let kind = |t: &murmur::Table| match t {
+            murmur::Table::Synced {} => "synced",
+            murmur::Table::Stray { .. } => "stray",
+            murmur::Table::Local {} => "local",
+        };
+        assert_eq!(old.tables.len(), 41);
+        for (name, table) in &old.tables {
+            assert_eq!(kind(new.table(name)), kind(table), "{name}");
+            if let murmur::Table::Stray { parity, schema } = table {
+                let murmur::Table::Stray { parity: now, .. } = new.table(name) else { unreachable!() };
+                assert_eq!(format!("{now:?}"), format!("{parity:?}"), "{name}");
+                let ours = STRAY_SCHEMAS.iter().find(|(t, _)| t == name).map(|(_, s)| *s);
+                assert_eq!(ours, schema.as_deref(), "{name}");
+                assert_eq!(new.schema_source(name), Some(murmur::SchemaSource::Application));
+            }
+        }
+        // Listed now and not then: local tables, which release-8 made local too (a table it did not list).
+        for name in new.tables.keys().filter(|name| !old.tables.contains_key(*name)) {
+            assert_eq!((kind(new.table(name)), kind(old.table(name))), ("local", "local"), "{name}");
+        }
+        assert_eq!(new.table_default, Some(murmur::TableDefault::Synced));
+    }
+
+    /// A node updated before its murmur.toml (oy-deploy update, then oy-deploy murmur): this hub on release-8's file
+    /// (every table listed, the stray schemas in it, voters) starts, makes every table where that file says, and
+    /// runs the stray schemas from its code, the same statements.
+    #[test]
+    fn a_hub_starts_on_release_8s_murmur_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Store::start(config(include_str!("../tests/fixtures/murmur-release-8.toml"), dir.path()), None, true)
+                .unwrap();
+        crate::db::initialize(&store).unwrap();
+        let tables = store.handle.tables().unwrap();
+        let problems: Vec<String> = tables.iter().filter(|t| t.problem.is_some()).map(|t| t.line()).collect();
+        assert!(problems.is_empty(), "{problems:#?}");
+        for (name, _) in STRAY_SCHEMAS {
+            let table = tables.iter().find(|t| t.name == name).unwrap();
+            assert_eq!(
+                table.line(),
+                format!("{name}: stray (listed, stray.db), parity 2 nodes in 2 zones, schema application")
+            );
+        }
+    }
+
+    /// A murmur.toml that does not list one of Oy's stray tables as stray is refused at start, with what to do.
+    #[test]
+    fn a_config_without_one_of_oys_stray_tables_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = include_str!("../../murmur.toml").replace("blob_done      = { type = \"stray\" }\n", "");
+        let error = register_stray(&mut config(&text, dir.path())).unwrap_err().to_string();
+        assert!(error.starts_with("murmur.toml: blob_done is not a stray table here"), "{error}");
     }
 }

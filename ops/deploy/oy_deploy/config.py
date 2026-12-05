@@ -13,7 +13,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-# The table list (the repo's murmur.toml); only its [tables.*] part is used. In the repository the file itself;
+# The table list (the repo's murmur.toml); its [tables] and [cluster] redundancy are used (Oy's defaults, under the
+# operator's [murmur]). In the repository the file itself;
 # installed, the copy packaged beside this module (oy_deploy/murmur.toml, kept equal to it by tests/test_local.py).
 PACKAGED_TABLES = HERE / "murmur.toml"
 TABLES = HERE.parents[2] / "murmur.toml"
@@ -233,7 +234,11 @@ def shell_value(v: str) -> str:
 class Settings:
     nodes: list[Node] = field(default_factory=list)
     mesh_port: int = 7400
+    # The mesh's voters: [murmur] redundancy as it resolves (set by `parse`, not in the config).
     voters: int = 3
+    # [murmur]: the operator's `redundancy` (voters, and the copies of the stray tables without parity) and
+    # `parity.TABLE = { nodes, zones, share }` over Oy's (murmur.toml). Never a table's type: that is Oy's.
+    murmur: dict = field(default_factory=dict)
     binary: str = "target/release/oy"
     tables: str = str(TABLES)
     timezone: str = "UTC"
@@ -344,8 +349,13 @@ def parse(raw: dict) -> Settings:
     backup = Backup(**raw.pop("backup")) if "backup" in raw else None
     providers = {name: Provider(name=name, **p) for name, p in raw.pop("provider", {}).items()}
     ingress = Ingress(**raw.pop("ingress")) if "ingress" in raw else None
+    if "voters" in raw:
+        raise SystemExit("oy-deploy: voters = N is now [murmur] redundancy = N: the voters, and the copies of the stray "
+                         "tables (Murmur's redundancy)")
     s = Settings(**{k: v for k, v in raw.items() if k not in ("limits", "modules")}, backup=backup,
                  providers=providers, ingress=ingress)
+    # Checked here where Oy's table list is at hand already, and again for every murmur.toml written.
+    s.voters = murmur_tables(s)[0] if Path(s.tables).is_file() else s.murmur.get("redundancy", 3)
     for p in providers.values():
         p.check()
     if s.binary_sha256 and not re.match(r"^[0-9a-f]{64}$", s.binary_sha256):
@@ -412,13 +422,76 @@ def fill(s: Settings, n: Node, index: int) -> Node:
 def toml_value(v) -> str:
     if isinstance(v, bool):
         return "true" if v else "false"
-    if isinstance(v, int):
-        return str(v)
+    if isinstance(v, (int, float)):
+        return repr(v)
     if isinstance(v, str):
-        return '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        return '"' + v.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
     if isinstance(v, list):
         return "[" + ", ".join(toml_value(x) for x in v) + "]"
+    if isinstance(v, dict):
+        return "{ " + ", ".join(f"{toml_key(k)} = {toml_value(x)}" for k, x in v.items()) + " }"
     raise TypeError(f"no TOML for {v!r}")
+
+
+def toml_key(k: str) -> str:
+    return k if re.match(r"^[A-Za-z0-9_-]+$", k) else toml_value(k)
+
+
+PARITY_KEYS = ("nodes", "zones", "share")
+
+
+def copies(redundancy: int) -> int:
+    """The copies (and zones) of a stray row that `redundancy` derives (Murmur's Config::copies)."""
+    return (redundancy - 1) // 2 + 1
+
+
+def murmur_tables(s: Settings) -> tuple[int, str | None, dict]:
+    """Oy's tables (`s.tables`, the repo's murmur.toml) under the operator's [murmur]: the redundancy, the default
+    kind, and each listed table with its parity. The operator sets redundancy and the parity of Oy's stray tables;
+    refused: a table Oy does not list, parity for one that is not stray (its type is Oy's), any other key, and parity
+    that keeps fewer copies or zones than the redundancy needs (which Murmur would refuse at start)."""
+    oy = tomllib.loads(Path(s.tables).read_text())
+    tables = {k: dict(v) for k, v in oy.get("tables", {}).items() if isinstance(v, dict)}
+    default = oy.get("tables", {}).get("default")
+    default = default if isinstance(default, str) else None
+    extra = set(s.murmur) - {"redundancy", "parity"}
+    if extra:
+        raise SystemExit(f"oy-deploy: [murmur] {', '.join(sorted(extra))}: [murmur] sets redundancy and parity only; "
+                         "which tables are stray or local is Oy's (its murmur.toml)")
+    redundancy = s.murmur.get("redundancy", oy.get("cluster", {}).get("redundancy", 3))
+    if not isinstance(redundancy, int) or isinstance(redundancy, bool) or redundancy < 1:
+        raise SystemExit(f"oy-deploy: [murmur] redundancy {redundancy!r}: a whole number, at least 1")
+    parity = s.murmur.get("parity", {})
+    if not isinstance(parity, dict):
+        raise SystemExit("oy-deploy: [murmur] parity: one entry per table, e.g. message_blob = { nodes = 3, zones = 3 }")
+    for name, p in parity.items():
+        if name not in tables:
+            raise SystemExit(f"oy-deploy: [murmur.parity] {name}: no such table in Oy's murmur.toml")
+        kind = tables[name].get("type")
+        if kind != "stray":
+            raise SystemExit(f"oy-deploy: [murmur.parity] {name}: a {kind} table in Oy's murmur.toml; parity is for "
+                             "stray tables, and a table's type is Oy's, never the operator's")
+        if not isinstance(p, dict) or not p or set(p) - set(PARITY_KEYS):
+            raise SystemExit(f"oy-deploy: [murmur.parity] {name}: {{ nodes = N, zones = N, share = 0.3 }} (any of them)")
+        tables[name]["parity"] = {**tables[name].get("parity", {}), **p}
+    need = copies(redundancy)
+    for name, t in tables.items():
+        p = t.get("parity", {})
+        if t.get("type") == "stray" and any(p.get(k, need) < need for k in ("nodes", "zones")):
+            raise SystemExit(f"oy-deploy: {name}: parity {p} keeps fewer copies or zones than redundancy = "
+                             f"{redundancy} needs (at least {need} of each)")
+    return redundancy, default, tables
+
+
+def tables_text(s: Settings) -> str:
+    """The [tables] of a node's murmur.toml: Oy's list, one line each, with the operator's parity."""
+    _, default, tables = murmur_tables(s)
+    out = ["# Oy's tables (its murmur.toml), parity over it from [murmur.parity]; the stray schemas are Oy's.",
+           "[tables]"]
+    if default:
+        out.append(f"default = {toml_value(default)}")
+    out += [f"{toml_key(name)} = {toml_value(t)}" for name, t in tables.items()]
+    return "\n".join(out) + "\n"
 
 
 def hub_toml(s: Settings, n: Node) -> str:
@@ -443,11 +516,16 @@ def app_toml(name: str, table: dict) -> list[str]:
     return out
 
 
+TABLES_START = re.compile(r"^\[tables[\].]", re.M)
+
+
 def tables(path: str) -> str:
+    """The tables part of a murmur.toml as it is written: from its first [tables] or [tables.*] on."""
     text = Path(path).read_text()
-    start = text.find("[tables.")
+    found = TABLES_START.search(text)
+    start = found.start() if found else -1
     if start < 0:
-        raise SystemExit(f"oy-deploy: {path}: no [tables.*]")
+        raise SystemExit(f"oy-deploy: {path}: no [tables]")
     # Keep a comment line directly above the first table.
     head = text[:start].rstrip("\n").rsplit("\n", 1)
     if len(head) == 2 and head[1].startswith("#"):
@@ -465,8 +543,8 @@ def trust(s: Settings, joins: bool = True) -> None:
 
 
 def murmur_toml(s: Settings, n: Node, peers: list[Node]) -> str:
-    """murmur.toml: [node] for this server, [cluster] with the mesh's name, the operator keys it trusts for joins and
-    the others as seeds, then the shared tables."""
+    """murmur.toml: [node] for this server, [cluster] with the mesh's name, the operator keys it trusts for joins, the
+    others as seeds and the redundancy, then the shared tables (Oy's, with the operator's parity)."""
     trust(s, joins=False)
     node = {
         "id": n.id,
@@ -479,8 +557,8 @@ def murmur_toml(s: Settings, n: Node, peers: list[Node]) -> str:
     out = ["# Written by oy-deploy; only [node] differs between servers.", "[node]"]
     out += [f"{k} = {toml_value(v)}" for k, v in node.items()]
     out += ["", "[cluster]", f"mesh = {toml_value(s.mesh_name)}", f"operator_keys = {toml_value(list(s.operator_keys))}",
-            f"voters = {s.voters}", f"seeds = {toml_value(seeds)}", ""]
-    return "\n".join(out) + "\n" + tables(s.tables)
+            f"seeds = {toml_value(seeds)}", f"redundancy = {murmur_tables(s)[0]}", ""]
+    return "\n".join(out) + "\n" + tables_text(s)
 
 
 BACKUP_SCRIPT = HERE.parent / "backup" / "oy-backup"

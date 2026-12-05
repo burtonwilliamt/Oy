@@ -12,6 +12,12 @@ use axum::http::{HeaderMap, StatusCode};
 use bytes::Bytes;
 use oyip::{decode, encode, net::api};
 
+/// The stray table `support_report`: a user's report (`crate::murmur::STRAY_SCHEMAS`).
+pub(crate) const SUPPORT_REPORT_SCHEMA: &str = "\
+CREATE TABLE IF NOT EXISTS support_report(id TEXT PRIMARY KEY, reporter TEXT, reported_id TEXT, reason INTEGER, created_at INTEGER);
+CREATE INDEX IF NOT EXISTS support_report_idx0 ON support_report(reported_id,id);
+";
+
 /// The request's install id: `Yo-Install`, 32 lowercase hex digits.
 fn install(headers: &HeaderMap) -> Res<Install> {
     header(headers, api::HEADER_INSTALL).filter(|text| api::install_valid(text)).and_then(blobs::unhex).ok_or_else(bad)

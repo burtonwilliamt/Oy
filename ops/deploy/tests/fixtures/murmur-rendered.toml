@@ -1,0 +1,33 @@
+# Written by oy-deploy; only [node] differs between servers.
+[node]
+id = "hub-1"
+zone = "eu"
+listen = "0.0.0.0:7400"
+data_dir = "/var/lib/yo/murmur"
+key = "node.key"
+
+[cluster]
+mesh = "test"
+operator_keys = ["abababababababababababababababababababababababababababababababab"]
+seeds = ["hub-2:7400", "hub-3:7400"]
+redundancy = 3
+
+# Oy's tables (its murmur.toml), parity over it from [murmur.parity]; the stray schemas are Oy's.
+[tables]
+default = "synced"
+support_report = { type = "stray" }
+message = { type = "stray" }
+message_blob = { type = "stray" }
+blob_done = { type = "stray" }
+message_clock = { type = "local" }
+message_blob_quota = { type = "local" }
+stat_request = { type = "local" }
+stat = { type = "local" }
+stat_minute = { type = "local" }
+diag = { type = "local" }
+diag_build = { type = "local" }
+diag_seen = { type = "local" }
+diag_install = { type = "local" }
+diag_pending = { type = "local" }
+blob_cleanup = { type = "local" }
+device_activity = { type = "local" }

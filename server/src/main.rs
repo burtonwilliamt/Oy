@@ -636,7 +636,14 @@ async fn shutdown_signal() {
 /// What `oy --version` prints: the version, and the git revisions of this repository and of the Murmur it was built with
 /// (build.rs; "-dirty" for a tree with changes).
 fn version() -> String {
-    format!("oy {} (oy {}) murmur {}", env!("CARGO_PKG_VERSION"), env!("OY_REV"), env!("OY_MURMUR_REV"))
+    // The Murmur wire version last: builds that name the same one run together (oy-deploy update, node by node).
+    format!(
+        "oy {} (oy {}) murmur {} wire {}",
+        env!("CARGO_PKG_VERSION"),
+        env!("OY_REV"),
+        env!("OY_MURMUR_REV"),
+        murmur::WIRE_VERSION
+    )
 }
 
 /// Murmur's and openraft's own log lines (leader changes, elections) to stderr, as `RUST_LOG` asks (default `warn`:

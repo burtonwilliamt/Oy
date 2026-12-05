@@ -12,7 +12,7 @@ PIN = "ab" * 32
 
 def network(**extra):
     raw = {
-        "mesh_name": "test", "operator_keys": [PIN], "voters": 3, "tailscale": True, "binary": "oy",
+        "mesh_name": "test", "operator_keys": [PIN], "murmur": {"redundancy": 3}, "tailscale": True, "binary": "oy",
         "ingress": {"token_command": ["true"], "forward": [8081, 8095], "forward_to": "hub-2",
                     "hostname": "hub.example.org"},
         "node": [

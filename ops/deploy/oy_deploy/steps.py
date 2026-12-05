@@ -24,6 +24,7 @@ from .config import (
     LEGACY_KEYS,
     LEGACY_UNIT,
     SERVICE_UNIT,
+    TABLES_START,
     App,
     Node,
     Settings,
@@ -1050,12 +1051,61 @@ fi
     return Step("update", "safe to update (upgrade blockers)", n, check)
 
 
+def murmur_plan(s: Settings, n: Node) -> list[Step]:
+    """One node's murmur.toml written again as this config renders it (Oy's tables under the operator's [murmur]: a
+    changed redundancy or parity), then a restart, as `update` does one: refused unless the mesh is safe to update now,
+    and unless the node's oy reads this murmur.toml (one that names its Murmur wire version, which reads `[tables]
+    default`). Shows what changes; the one before stays beside it (murmur.toml.prev) for a rollback by hand. Murmur
+    reads parity at start; the mesh's rows reach a raised parity at each node's next full sweep (OPERATING.md)."""
+    path, prev = n.etc + "/murmur.toml", n.etc + "/murmur.toml.prev"
+    reads = (f'{q(n.bin)} --version | grep -q " wire [0-9]" || {{ echo "refused: {n.id} runs an oy older than this '
+             f'murmur.toml (no Murmur wire version in oy --version): oy-deploy update {n.id} first" >&2; exit 1; }}\n')
+    write = (f"cat > {q(path + '.new')}\n"
+             f"diff -u {q(path)} {q(path + '.new')} && {{ rm -f {q(path + '.new')}; echo 'unchanged'; exit 0; }} || true\n"
+             f"cp -a {q(path)} {q(prev)}\n"
+             f"{put(path)} < {q(path + '.new')}\nrm -f {q(path + '.new')}\n")
+    return [
+        upgrade_check(n),
+        Step("murmur", "an oy that reads this murmur.toml", n, reads),
+        Step("murmur", "murmur.toml (the one before kept as .prev)", n, write,
+             stdin=("text", murmur_toml(s, n, s.nodes))),
+        Step("update", "restart", n, f"systemctl restart {n.service}\n"),
+        Step("online", "wait healthy", n, wait="online"),
+        Step("sync", "catch up", n, wait="sync"),
+    ]
+
+
+SAME_WIRE = "the same Murmur wire version (else every node stops at once)"
+# The Murmur of every Oy release from before `oy --version` named the wire version, by the wire it speaks: release-6
+# to release-8 (release-5's, 58fccc4, spoke the one before and is not here: refused).
+WIRE_OF = {"d023696257a4c22d1681a18a69872919080ff4fb": "2", "de294fec626c1ac8cad29e7ac1212a48afe4f1d0": "2"}
+
+
+def same_wire(cur: str, new: str) -> str:
+    """Refuses `new` unless it speaks the Murmur wire version `cur` does (`oy --version`: "... murmur REV wire N"; an
+    older binary's by its Murmur revision, WIRE_OF), or has the same Murmur. Refused when it cannot tell."""
+    known = "".join(f'    {rev}) echo {wire} ;;\n' for rev, wire in WIRE_OF.items())
+    return f"""rev() {{ sed -n 's/.* murmur \\([0-9a-f]*\\).*/\\1/p'; }}
+wire() {{ v=$(sed -n 's/.* wire \\([0-9][0-9]*\\)$/\\1/p' <<<"$1"); [ -n "$v" ] && {{ echo "$v"; return; }}
+  case "$(rev <<<"$1")" in
+{known}  esac; }}
+old=$({cur} --version); now=$({new} --version)
+[ "$(rev <<<"$old")" = "$(rev <<<"$now")" ] && exit 0
+ow=$(wire "$old"); nw=$(wire "$now")
+if [ -n "$ow" ] && [ "$ow" = "$nw" ]; then echo "Murmur $(rev <<<"$old") -> $(rev <<<"$now"), wire $nw both: node by node"; exit 0; fi
+rm -f {new}
+echo "refused: Murmur $(rev <<<"$old") (wire ${{ow:-unknown}}) -> $(rev <<<"$now") (wire ${{nw:-unknown}}): update every node at once (OPERATING.md)" >&2
+exit 1
+"""
+
+
 def update_plan(n: Node, binary: str, sha256: str, alone: bool) -> list[Step]:
     """One node's update in place: no `oy leave` (final in Murmur 0.2: a node that left never comes back), only a
     restart, which the mesh rides out as any restart. Refused unless the hub says the mesh is safe to update now; the
-    upload's SHA-256 checked on the node; in a mesh of more nodes (`alone` false) a binary of another Murmur refused,
-    since nodes of two Murmur versions refuse each other: that update stops every node at once (OPERATING.md). The
-    binary before stays beside it (`.prev`) for a rollback by hand."""
+    upload's SHA-256 checked on the node; in a mesh of more nodes (`alone` false) a binary of another Murmur wire
+    version refused, since nodes of two wire versions refuse each other: that update stops every node at once
+    (OPERATING.md). Another Murmur of the same wire version runs beside the old one, node by node. The binary before
+    stays beside it (`.prev`) for a rollback by hand."""
     new, cur, prev = q(n.bin + ".new"), q(n.bin), q(n.bin + ".prev")
     steps = [upgrade_check(n)]
     steps.append(Step("update", "upload binary (checksum checked on the node)", n,
@@ -1064,10 +1114,7 @@ def update_plan(n: Node, binary: str, sha256: str, alone: bool) -> list[Step]:
                       f'{{ rm -f {new}; echo "refused: checksum" >&2; exit 1; }}\n',
                       stdin=("file", binary)))
     if not alone:
-        steps.append(Step("update", "the same Murmur (else every node stops at once)", n,
-                          f"old=$({cur} --version | awk '{{print $NF}}'); now=$({new} --version | awk '{{print $NF}}')\n"
-                          f'[ "$old" = "$now" ] || {{ rm -f {new}; echo "refused: Murmur $old -> $now: update every node '
-                          f'at once (OPERATING.md)" >&2; exit 1; }}\n'))
+        steps.append(Step("update", SAME_WIRE, n, same_wire(cur, new)))
     steps += [
         Step("update", "swap binary (the one before kept as .prev)", n, f"cp -a {cur} {prev}\nmv -f {new} {cur}\n"),
         Step("update", "restart", n, f"systemctl restart {n.service}\n"),
@@ -1117,15 +1164,16 @@ def binary_checked(n: Node, binary: str, sha256: str) -> Step:
 
 
 def tables_of(src: Node) -> Step:
-    """The source node's [tables.*] (what the mesh runs: a new node's must be the same)."""
+    """The source node's [tables] (what the mesh runs: a new node's must be the same), as a node of before writes them
+    ([tables.*]) too."""
     return Step("node", f"the mesh's tables (from {src.id})", src,
-                f"sed -n '/^\\[tables\\./,$p' {q(src.etc + '/murmur.toml')}\n", capture="tables")
+                f"sed -n '/^\\[tables[].]/,$p' {q(src.etc + '/murmur.toml')}\n", capture="tables")
 
 
 def murmur_header(s: Settings, n: Node, peers: list[Node]) -> str:
     """murmur.toml without its tables ([node], [cluster]), as `murmur_toml` writes it."""
     text = murmur_toml(s, n, peers)
-    return text[:text.find("[tables.")].rstrip("\n") + "\n"
+    return text[:TABLES_START.search(text).start()].rstrip("\n") + "\n"
 
 
 def node_files_from(s: Settings, src: Node, n: Node, peers: list[Node], binary: str) -> list[Step]:

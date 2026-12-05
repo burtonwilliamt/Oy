@@ -1,4 +1,6 @@
+import re
 import tomllib
+from pathlib import Path
 
 import pytest
 
@@ -7,7 +9,7 @@ from oy_deploy import config
 RAW = {
     "mesh_name": "test",
     "operator_keys": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
-    "voters": 5,
+    "murmur": {"redundancy": 5},
     "limits": {"new_contacts_per_day": 7},
     "modules": {"support": True},
     "node": [
@@ -59,8 +61,8 @@ def test_murmur_toml_matches_repo_tables():
     m = tomllib.loads(config.murmur_toml(s, new, s.nodes + [new]))
     assert m["node"] == {"id": "hub-3", "zone": "asia", "listen": "0.0.0.0:7400",
                          "data_dir": "/var/lib/yo/murmur", "key": "node.key"}
-    assert m["cluster"] == {"mesh": "test", "operator_keys": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], "voters": 5,
-                            "seeds": ["hub-1:7400", "198.51.100.2:7400"]}
+    assert m["cluster"] == {"mesh": "test", "operator_keys": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+                            "seeds": ["hub-1:7400", "198.51.100.2:7400"], "redundancy": 5}
     repo = tomllib.loads(config.TABLES.read_text())
     assert m["tables"] == repo["tables"]  # the shared table list, unchanged
 
@@ -173,3 +175,77 @@ def test_mesh_and_operator_keys_are_checked():
     with pytest.raises(SystemExit, match="operator_keys"):
         config.trust(s)
     assert 'operator_keys = []' in config.murmur_toml(s, s.nodes[0], s.nodes)  # a first node may come first
+
+
+FIXTURES = Path(__file__).parent / "fixtures"
+# The mesh the fixtures are rendered for (fixtures/*-rendered.toml): three zones, nothing of the operator's.
+NEUTRAL = {
+    "mesh_name": "test",
+    "operator_keys": ["ab" * 32],
+    "node": [
+        {"id": "hub-1", "zone": "eu", "ssh": "root@192.0.2.10"},
+        {"id": "hub-2", "zone": "asia", "ssh": "root@192.0.2.20"},
+        {"id": "hub-3", "zone": "us", "ssh": "root@192.0.2.30"},
+    ],
+}
+
+
+def rendered(raw: dict) -> str:
+    s = config.parse(raw)
+    return config.murmur_toml(s, s.nodes[0], s.nodes)
+
+
+def effective(text: str):
+    """A node's murmur.toml as Murmur reads it (Config::resolve): its voters, and each table's kind and parity."""
+    m = tomllib.loads(text)
+    c, t = m["cluster"], m["tables"]
+    default = t.get("default") if isinstance(t.get("default"), str) else None
+    tables = {k: v for k, v in t.items() if isinstance(v, dict)}
+    redundancy, voters = c.get("redundancy"), c.get("voters", 0)
+    derived = voters == 0 or redundancy is not None or default is not None
+    n = redundancy or voters or 3
+    kinds = {k: v["type"] for k, v in tables.items()}
+    parity = {k: v.get("parity") or ({"nodes": config.copies(n), "zones": config.copies(n)} if derived else {})
+              for k, v in tables.items() if v["type"] == "stray"}
+    return voters or n, default or "local", kinds, parity
+
+
+def test_a_node_s_murmur_toml_is_release_8s_in_effect():
+    """Rendered for the same mesh, today's murmur.toml (Oy's lean table list, redundancy) and release-8's (voters,
+    every table listed, parity written out) are one config to Murmur: the same voters, every table of release-8 the
+    same kind, each stray table the same parity. A table listed now and not then is local, as release-8 made a
+    table it did not list. Also with the operator's `[murmur] redundancy = 3` (oy-hub's yo.toml)."""
+    old_voters, old_default, old_kinds, old_parity = effective((FIXTURES / "murmur-release-8-rendered.toml").read_text())
+    for raw in (NEUTRAL, {**NEUTRAL, "murmur": {"redundancy": 3}}):
+        text = rendered(raw)
+        assert text == (FIXTURES / "murmur-rendered.toml").read_text()  # what server/src/murmur.rs checks with Murmur
+        voters, default, kinds, parity = effective(text)
+        assert (voters, parity) == (old_voters, old_parity) == (3, {t: {"nodes": 2, "zones": 2} for t in old_parity})
+        for name, kind in old_kinds.items():
+            assert kinds.get(name, default) == kind, name
+        for name in kinds.keys() - old_kinds.keys():
+            assert (kinds[name], old_default) == ("local", "local"), name
+    assert len(rendered(NEUTRAL).splitlines()) < 40
+
+
+def test_the_operator_sets_redundancy_and_parity_over_oy_s_and_never_a_type():
+    s = config.parse({**NEUTRAL, "murmur": {"redundancy": 5, "parity": {"message_blob": {"nodes": 4}}}})
+    assert s.voters == 5
+    m = tomllib.loads(config.murmur_toml(s, s.nodes[0], s.nodes))
+    assert m["cluster"]["redundancy"] == 5 and "voters" not in m["cluster"]
+    assert m["tables"]["message_blob"] == {"type": "stray", "parity": {"nodes": 4}}
+    assert m["tables"]["message"] == {"type": "stray"}  # redundancy's: 3 copies in 3 zones
+    assert m["tables"]["default"] == "synced" and m["tables"]["stat"] == {"type": "local"}
+    for murmur, says in [
+        ({"parity": {"nope": {"nodes": 3}}}, "no such table in Oy's murmur.toml"),
+        ({"parity": {"stat": {"nodes": 3}}}, "a local table in Oy's murmur.toml"),
+        ({"parity": {"account": {"nodes": 3}}}, "no such table"),  # synced by default: not Oy's to give parity
+        ({"parity": {"message": {"type": "local"}}}, "{ nodes = N, zones = N, share = 0.3 }"),
+        ({"tables": {"message": {"type": "local"}}}, "[murmur] sets redundancy and parity only"),
+        ({"parity": {"message": {"nodes": 1}}}, "keeps fewer copies or zones than redundancy = 3 needs"),
+        ({"redundancy": 0}, "at least 1"),
+    ]:
+        with pytest.raises(SystemExit, match=re.escape(says)):
+            config.parse({**NEUTRAL, "murmur": murmur})
+    with pytest.raises(SystemExit, match=re.escape("voters = N is now [murmur] redundancy = N")):
+        config.parse({**NEUTRAL, "voters": 3})

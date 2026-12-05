@@ -171,6 +171,23 @@ impl Drop for Mesh {
     }
 }
 
+/// `voters` set in a murmur.toml as an operator who sets them sets them: in place of `redundancy` (which no fewer voters
+/// may contradict), each stray table keeping the parity it had before (2 copies in 2 zones) where it has none.
+fn with_voters(config: &mut toml::Table, voters: u64) {
+    let cluster = config["cluster"].as_table_mut().unwrap();
+    cluster.remove("redundancy");
+    cluster.insert("voters".into(), toml::Value::Integer(voters as i64));
+    for (_, table) in config["tables"].as_table_mut().unwrap().iter_mut() {
+        if let Some(table) = table.as_table_mut().filter(|t| t.get("type").and_then(|t| t.as_str()) == Some("stray")) {
+            let parity: toml::Table = [("nodes", 2), ("zones", 2)]
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), toml::Value::Integer(v)))
+                .collect();
+            table.entry("parity").or_insert(parity.into());
+        }
+    }
+}
+
 impl Mesh {
     /// hub-1 founds the mesh with `voters`, hub-4 and hub-5 join through it.
     async fn start(voters: u64) -> Self {
@@ -223,7 +240,7 @@ impl Mesh {
         let cluster = config["cluster"].as_table_mut().unwrap();
         cluster.insert("mesh".into(), self.mesh.clone().into());
         cluster.insert("operator_keys".into(), toml::Value::Array(vec![pin.into()]));
-        cluster.insert("voters".into(), toml::Value::Integer(voters as i64));
+        with_voters(&mut config, voters);
         let dir = self.root.join(format!("config-{name}"));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("murmur.toml"), toml::to_string(&config).unwrap()).unwrap();
@@ -232,13 +249,18 @@ impl Mesh {
         fs::write(dir.join("hub.toml"), config).unwrap();
     }
 
-    /// Node `i`'s murmur.toml with the tables of `tables` (another release's), its node and cluster kept: what an
-    /// operator's update of the `[tables.*]` entries before a restart does.
+    /// Node `i`'s murmur.toml with the tables of `tables` (another release's), its node kept: what oy-deploy's update
+    /// writes before a restart. A release whose murmur.toml sets `redundancy` brings it, in place of `voters`.
     fn set_tables(&self, i: usize, tables: &str) {
         let path = self.root.join(format!("config-{}/murmur.toml", NODES[i].0));
         let mut config: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         let new: toml::Table = toml::from_str(tables).unwrap();
         config.insert("tables".into(), new["tables"].clone());
+        if let Some(redundancy) = new["cluster"].get("redundancy") {
+            let cluster = config["cluster"].as_table_mut().unwrap();
+            cluster.remove("voters");
+            cluster.insert("redundancy".into(), redundancy.clone());
+        }
         fs::write(path, toml::to_string(&config).unwrap()).unwrap();
     }
 
@@ -246,7 +268,7 @@ impl Mesh {
     fn set_voters(&self, i: usize, voters: u64) {
         let path = self.root.join(format!("config-{}/murmur.toml", NODES[i].0));
         let mut config: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        config["cluster"].as_table_mut().unwrap().insert("voters".into(), toml::Value::Integer(voters as i64));
+        with_voters(&mut config, voters);
         fs::write(path, toml::to_string(&config).unwrap()).unwrap();
     }
 
