@@ -6,8 +6,8 @@
 
 <p align="center"><a href="protocol/SPEC.md">Spec</a> · <a href="OPERATING.md">Operating</a> · <a href="https://github.com/chriopter/Oy/releases">Releases</a> · <a href="https://github.com/chriopter/murmur">Murmur</a> · <a href="https://github.com/YoAgain/yo">Yo</a></p>
 
-Oy is a private messaging backend you run yourself. Your app gets the same encryption Signal uses through the Oy
-client, a library for iOS, Android and the command line; a reference client lets you try it in minutes. Start with
+Oy is a private messaging backend you run yourself. Your app gets Signal's own encryption,
+[libsignal](https://github.com/signalapp/libsignal), through the Oy client, a library for iOS, Android and the command line; a reference client lets you try it in minutes. Start with
 one node, and add nodes around the world later without changing the app. [Yo](https://github.com/YoAgain/yo) runs
 on Oy.
 
