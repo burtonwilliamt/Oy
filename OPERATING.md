@@ -58,7 +58,7 @@ every step with `sudo -n`.
 |---|---|---|
 | base | new | packages, user `yo`, SSH by key only and with post-quantum hybrid key exchange only (ML-KEM, else sntrup761: what the node's OpenSSH knows; `sshd -t` before the reload, which keeps open sessions; your own `ssh` needs OpenSSH 9.0 or later), ufw (all in on `tailscale0`, SSH public unless `public_ssh = false`), unattended-upgrades for every origin with a reboot time per node (staggered 20 min, so two nodes never reboot together) |
 | tailscale | new | install, `tailscale up --auth-key=file:…` (a file in `/run`, removed at once), hostname = node id |
-| node | new | `/opt/yo/oy`, `/etc/yo/hub.toml` (Oy: listen, `[limits]`, modules), `/etc/yo/murmur.toml` (`[node]`, `[cluster]` mesh, operator keys, voters and the other nodes as seeds, the tables of [`server/murmur.toml`](server/murmur.toml)), the keys (`hub.key`, `server.cert`, `zk.params`, `ohttp.key`, copied from the existing node), `oy.service` |
+| node | new | `/opt/yo/oy`, `/etc/yo/hub.toml` (Oy: listen, `[limits]`, modules), `/etc/yo/murmur.toml` (`[node]`, `[cluster]` mesh, operator keys, voters and the other nodes as seeds, the tables of [`murmur.toml`](murmur.toml)), the keys (`hub.key`, `server.cert`, `zk.params`, `ohttp.key`, copied from the existing node), `oy.service` |
 | join | new | `oy node-key new` as user `yo` (a key there from a try before is kept): its key id |
 | join | existing | its mesh address and key id (`oy status --json`: `key_id`) |
 | join | here | `oy authorize` with the operator key on stdin: this key may join this mesh as this node id, through the existing node, for `authorization_valid`; refused unless the key is one of `operator_keys` |
@@ -502,7 +502,7 @@ every backup taken under load restores too.
 
 ```sh
 cargo build -p oy-hub --bin oy
-python3 -I dev/backup/roundtrip.py /tmp/oy-rt target/debug/oy ../yo-main/target/debug/yo server/murmur.toml \
+python3 -I dev/backup/roundtrip.py /tmp/oy-rt target/debug/oy ../yo-main/target/debug/yo murmur.toml \
   ops/deploy/backup/oy-backup DIR_WITH_AGE_AND_RCLONE
 ```
 
@@ -531,7 +531,7 @@ git clone https://github.com/YoAgain/yo yo-main
 git clone -b wip-split https://github.com/chriopter/Oy oy
 (cd oy && cargo build -p oy-hub --bin oy)
 python3 -I oy/dev/golive/rehearsal.py /tmp/golive \
-  yo-main/target/debug/yo-hub yo-main/target/debug/yo oy/target/debug/oy oy/server/murmur.toml
+  yo-main/target/debug/yo-hub yo-main/target/debug/yo oy/target/debug/oy oy/murmur.toml
 ```
 
 It prints one line per check and a JSON summary; it stops at the first failed check (exit 1).

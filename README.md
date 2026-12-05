@@ -28,6 +28,17 @@ on Oy.
 The app encrypts the message and sends it through Cloudflare to the nearest node. That node stores it, and Murmur
 copies it to the node where the recipient fetches it.
 
+## Data
+
+Every table is in [`murmur.toml`](murmur.toml), with the way it spreads over the nodes
+([Murmur's modes](https://github.com/chriopter/murmur#modes-per-table)):
+
+| Kind | Tables | What it means |
+|---|---|---|
+| 👑 Synced | accounts, devices, keys, names, groups, backups, support, statistics, problem reports | every node has every row; the leader orders the writes, so a name is taken once |
+| 🕊️ Stray, 2 copies in 2 zones | messages, photos and videos, photo receipts, user reports | written where it arrives, with a copy on a node in another zone |
+| 🏠 Local | per-node counters and buffers | stays on its node |
+
 ## Quick start
 
 Try a mesh of Oy nodes on your machine. You need Rust, `protoc` and [uv](https://docs.astral.sh/uv/).
@@ -58,10 +69,10 @@ oy-client bob sync                 # Bob gets "Oy!"
 **4. Add a second node** and send through it to Alice on the first:
 
 ```sh
-oy-deploy local add                # hub-2 joins, at http://127.0.0.1:8081
+oy-deploy local add                # hub-2 joins the mesh
 oy-deploy local status             # both list hub-1 and hub-2 as members
-oy-client --hub http://127.0.0.1:8081 carol register
-oy-client --hub http://127.0.0.1:8081 carol send alice 'Oy from node 2'
+oy-client carol register --node 2  # Carol stays on node 2
+oy-client carol send alice 'Oy from node 2'
 oy-client alice sync 5             # Alice gets it on node 1
 ```
 
@@ -108,7 +119,7 @@ Report vulnerabilities privately through [Yo's form](https://github.com/YoAgain/
 <details>
 <summary><b>Configuration and apps</b></summary>
 
-A server reads `oy.toml` ([example](server/oy.example.toml)), `murmur.toml` ([example](server/murmur.toml)) and its
+A server reads `oy.toml` ([example](server/oy.example.toml)), [`murmur.toml`](murmur.toml) and its
 key files from one directory. Environment variables are listed at the top of [server/src/main.rs](server/src/main.rs).
 
 Each app gets an `[apps.NAME]` section with its own accounts, limits and push settings. Add a section and its keys,

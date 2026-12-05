@@ -83,7 +83,7 @@ async fn imports_schema_11_without_modifying_the_source() {
     drop(db);
     let before = fs::read(&old).unwrap();
     let dst = dir.path().join("new");
-    let mut cfg: toml::Table = toml::from_str(include_str!("../murmur.toml")).unwrap();
+    let mut cfg: toml::Table = toml::from_str(include_str!("../../murmur.toml")).unwrap();
     cfg["node"]["data_dir"] = "new".into();
     cfg["node"]["listen"] = format!("127.0.0.1:{}", ports::free_port()).into();
     fs::write(dir.path().join("murmur.toml"), toml::to_string(&cfg).unwrap()).unwrap();

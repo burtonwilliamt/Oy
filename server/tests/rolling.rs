@@ -145,7 +145,7 @@ async fn an_app_added_node_by_node_and_a_rolling_restart() {
         for file in ["hub.key", "yo/server.cert", "yo/zk.params"] {
             copy(&dir, file);
         }
-        let mut murmur: toml::Table = toml::from_str(include_str!("../murmur.toml")).unwrap();
+        let mut murmur: toml::Table = toml::from_str(include_str!("../../murmur.toml")).unwrap();
         let node = murmur["node"].as_table_mut().unwrap();
         node.insert("id".into(), format!("hub-{i}").into());
         node.insert("zone".into(), format!("zone-{i}").into());

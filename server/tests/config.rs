@@ -102,7 +102,7 @@ async fn apps_come_from_their_sections_and_a_sighup_reads_them_again() {
     let base = BASE.replace("LISTEN", &format!("127.0.0.1:{port}"));
     fs::write(dir.join("oy.toml"), &base).unwrap();
     // Beside it, a one-node mesh.
-    let mut murmur: toml::Table = toml::from_str(include_str!("../murmur.toml")).unwrap();
+    let mut murmur: toml::Table = toml::from_str(include_str!("../../murmur.toml")).unwrap();
     let node = murmur["node"].as_table_mut().unwrap();
     node.insert("id".into(), "hub-0".into());
     node.insert("listen".into(), format!("127.0.0.1:{}", ports::free_port()).into());

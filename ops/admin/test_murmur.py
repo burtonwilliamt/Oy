@@ -8,7 +8,7 @@ import users
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, "..", "..", "server", "src", "db")
-TABLES = os.path.join(HERE, "..", "..", "server", "murmur.toml")
+TABLES = os.path.join(HERE, "..", "..", "murmur.toml")
 
 
 def stray_schemas() -> str:

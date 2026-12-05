@@ -13,8 +13,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-# The repo's table list (server/murmur.toml); only its [tables.*] part is used.
-TABLES = HERE.parents[2] / "server" / "murmur.toml"
+# The table list (the repo's murmur.toml); only its [tables.*] part is used. In the repository the file itself;
+# installed, the copy packaged beside this module (oy_deploy/murmur.toml, kept equal to it by tests/test_local.py).
+PACKAGED_TABLES = HERE / "murmur.toml"
+TABLES = HERE.parents[2] / "murmur.toml"
+if not TABLES.is_file():
+    TABLES = PACKAGED_TABLES
 
 # oy.example.toml's defaults; the local config overrides any of them.
 LIMITS = {"accounts_per_ip_per_day": 10, "new_contacts_per_day": 20, "storage_per_user": 1 << 30}

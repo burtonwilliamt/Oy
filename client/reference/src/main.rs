@@ -16,9 +16,10 @@
 //!
 //! ACCOUNT (letters, digits, `-`, `_`) keeps its state in `$XDG_DATA_HOME/oy-client/ACCOUNT` (default
 //! `~/.local/share`) unless `--state` or OY_STATE says otherwise; without it, one account in `~/.local/share/oy-demo`.
-//! Without `--hub` or OY_HUB, the hub is the local mesh's first node (`oy-deploy local up`: the URL in the file `hub`
-//! of `$OY_LOCAL`, default `$XDG_DATA_HOME/oy-local`). So: `oy-client alice register`, `oy-client alice send bob Oy`,
-//! `oy-client bob sync`.
+//! The hub: `--hub` or OY_HUB; else `--node N`, node N of the local mesh (`oy-deploy local`); else the hub the account
+//! registered on (`register` keeps it in the file `hub` of the state directory); else the local mesh's first node (the
+//! URL in the file `hub` of `$OY_LOCAL`, default `$XDG_DATA_HOME/oy-local`). So: `oy-client alice register`,
+//! `oy-client carol register --node 2`, `oy-client carol send alice Oy`, `oy-client alice sync`.
 
 use oy_client::demo::{Demo, APP};
 use oy_client::statedb::{DbStore, Loaded, StateDb};
@@ -39,6 +40,8 @@ struct Config {
     state: PathBuf,
     /// `--state` or OY_STATE was given: an ACCOUNT does not move it.
     state_set: bool,
+    /// `--node N`: node N of the local mesh.
+    node: Option<u32>,
     hub: Option<String>,
     hub_keys: Vec<[u8; 32]>,
     trust_roots: Vec<[u8; 32]>,
@@ -70,6 +73,7 @@ fn parse(args: &[String]) -> (Config, Vec<String>) {
             .map(PathBuf::from)
             .unwrap_or_else(|_| format!("{home}/.local/share/oy-demo").into()),
         state_set: std::env::var_os("OY_STATE").is_some(),
+        node: None,
         hub: std::env::var("OY_HUB").ok(),
         hub_keys: env_list("OY_HUB_KEYS").iter().map(|k| key32("OY_HUB_KEYS", k)).collect(),
         trust_roots: env_list("OY_TRUST_ROOTS").iter().map(|k| key32("OY_TRUST_ROOTS", k)).collect(),
@@ -86,6 +90,7 @@ fn parse(args: &[String]) -> (Config, Vec<String>) {
                 config.state_set = true;
             }
             "--hub" => config.hub = Some(value()),
+            "--node" => config.node = Some(value().parse().unwrap_or_else(|_| fail("--node: a number, e.g. 2"))),
             "--hub-key" => config.hub_keys.push(key32("--hub-key", &value())),
             "--trust-root" => config.trust_roots.push(key32("--trust-root", &value())),
             "--zk-params" => config.zk_params = Some(b64("--zk-params", &value())),
@@ -243,11 +248,20 @@ fn data_home(xdg: Option<&str>, home: &str) -> PathBuf {
     }
 }
 
-/// The local mesh's first node (`oy-deploy local up` writes its URL to `hub` in the local directory), if one is set up.
-fn local_hub(local_dir: &std::path::Path) -> Option<String> {
-    let url = std::fs::read_to_string(local_dir.join("hub")).ok()?;
+/// The URL in the file `hub` of a directory: of the local mesh (its first node, `oy-deploy local up` writes it) or of
+/// an account's state (the hub it registered on).
+fn hub_in(dir: &std::path::Path) -> Option<String> {
+    let url = std::fs::read_to_string(dir.join("hub")).ok()?;
     let url = url.trim();
     (!url.is_empty()).then(|| url.to_owned())
+}
+
+/// Node N of the local mesh: its URL from `state.json` (`oy-deploy local`: `{"nodes": [{"id": "hub-N", "http": PORT}]}`).
+fn local_node(local_dir: &std::path::Path, n: u32) -> Option<String> {
+    let state: Value = serde_json::from_slice(&std::fs::read(local_dir.join("state.json")).ok()?).ok()?;
+    let id = format!("hub-{n}");
+    let node = state["nodes"].as_array()?.iter().find(|node| node["id"] == id.as_str())?;
+    Some(format!("http://127.0.0.1:{}", node["http"].as_u64()?))
 }
 
 fn main() {
@@ -265,10 +279,13 @@ fn main() {
             config.state = data.join("oy-client").join(account);
         }
     }
+    let local = std::env::var("OY_LOCAL").map(PathBuf::from).unwrap_or_else(|_| data.join("oy-local"));
     if config.hub.is_none() {
-        let local = std::env::var("OY_LOCAL").map(PathBuf::from).unwrap_or_else(|_| data.join("oy-local"));
-        config.hub = local_hub(&local);
+        if let Some(n) = config.node {
+            config.hub = Some(local_node(&local, n).unwrap_or_else(|| fail(format!("no node {n} in the local mesh"))));
+        }
     }
+    config.hub = config.hub.take().or_else(|| hub_in(&config.state)).or_else(|| hub_in(&local));
     let out = match words {
         ["register"] if account.is_some() => register(&config, account.unwrap_or_default()),
         ["register", name] => register(&config, name),
@@ -321,6 +338,10 @@ fn register(config: &Config, name: &str) -> Value {
         Client::register_username_saved(transport(config), store, key, name, None, None, None, Push::none(), None)
             .unwrap_or_else(|e| fail(e.to_string()));
     configure(&mut client, config);
+    if let Some(hub) = &config.hub {
+        // Later commands of this account go to the hub it registered on, unless told otherwise.
+        std::fs::write(config.state.join("hub"), format!("{hub}\n")).unwrap_or_else(|e| fail(e.to_string()));
+    }
     json!({ "ok": true, "user": client.user_id(), "username": client.username(), "device": client.device_number() })
 }
 
@@ -354,12 +375,26 @@ mod tests {
     }
 
     #[test]
-    fn the_local_hub_is_the_url_in_the_local_directory() {
-        let dir = std::env::temp_dir().join(format!("oy-client-local-{}", std::process::id()));
+    fn a_hub_is_the_url_in_a_directory_s_hub_file() {
+        let dir = std::env::temp_dir().join(format!("oy-client-hub-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(local_hub(&dir), None, "no local mesh");
+        assert_eq!(hub_in(&dir), None, "none there");
         std::fs::write(dir.join("hub"), "http://127.0.0.1:8080\n").unwrap();
-        assert_eq!(local_hub(&dir).as_deref(), Some("http://127.0.0.1:8080"));
+        assert_eq!(hub_in(&dir).as_deref(), Some("http://127.0.0.1:8080"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn node_n_is_found_in_the_local_mesh_s_state() {
+        let dir = std::env::temp_dir().join(format!("oy-client-node-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(local_node(&dir, 2), None, "no local mesh");
+        let state =
+            r#"{"nodes": [{"id": "hub-1", "http": 8080, "mesh": 7400}, {"id": "hub-2", "http": 8083, "mesh": 7401}]}"#;
+        std::fs::write(dir.join("state.json"), state).unwrap();
+        assert_eq!(local_node(&dir, 2).as_deref(), Some("http://127.0.0.1:8083"));
+        assert_eq!(local_node(&dir, 1).as_deref(), Some("http://127.0.0.1:8080"));
+        assert_eq!(local_node(&dir, 3), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

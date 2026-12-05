@@ -42,6 +42,19 @@ def test_a_node_s_config_is_its_own_ports_the_pin_and_the_repo_s_tables():
     assert 'listen = "127.0.0.1:8081"' in local.oy_toml(8081) and "[apps.demo]" in local.oy_toml(8081)
 
 
+def test_the_packaged_table_list_is_the_repo_s():
+    """oy-deploy ships the repo's murmur.toml as oy_deploy/murmur.toml, so `local up` works from any directory; a
+    change to the one is a change to the other (cp murmur.toml ops/deploy/oy_deploy/murmur.toml)."""
+    assert config.PACKAGED_TABLES.read_text() == (REPO / "murmur.toml").read_text()
+
+
+def test_up_finds_the_table_list_from_any_directory(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    assert local.find_tables(None).read_text() == config.PACKAGED_TABLES.read_text()
+    (tmp_path / "mine.toml").write_text("[tables.x]\n")
+    assert local.find_tables("mine.toml") == Path("mine.toml"), "--tables wins"
+
+
 def test_a_port_another_node_or_program_has_is_skipped():
     with socket.socket() as held:
         held.bind(("127.0.0.1", 0))
@@ -113,8 +126,9 @@ def test_a_local_mesh_grows_restarts_and_carries_a_message_across_nodes(tmp_path
         rows = json.loads(lines[-1])
         assert [r["id"] for r in rows] == ["hub-1", "hub-2"]
         assert all(sorted(r["members"]) == ["hub-1", "hub-2"] for r in rows), rows
-        assert client("--hub", mesh.url(second), "carol", "register")["ok"]
-        assert client("--hub", mesh.url(second), "carol", "send", "alice", "across")["ok"]
+        assert client("carol", "register", "--node", "2")["ok"]
+        assert (tmp_path / "oy-client" / "carol" / "hub").read_text().strip() == mesh.url(second), "remembered"
+        assert client("carol", "send", "alice", "across")["ok"]  # through node 2, without naming it
         got = client("alice", "sync", "5")["events"]
         assert any(ev.get("content", {}).get("text") == "across" for ev in got), got
 

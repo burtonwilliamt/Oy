@@ -55,11 +55,11 @@ def find_oy(arg: str | None) -> str:
 
 
 def find_tables(arg: str | None) -> Path:
-    """The Murmur table list: --tables, the repo's or the packaged server/murmur.toml, or ./server/murmur.toml."""
-    for p in [arg, config.TABLES, Path("server/murmur.toml")]:
+    """The Murmur table list: --tables, else the repo's murmur.toml or the copy installed with oy-deploy."""
+    for p in [arg, config.TABLES]:
         if p and Path(p).is_file():
             return Path(p)
-    raise Error("no server/murmur.toml: run from the Oy repository, or --tables PATH")
+    raise Error("no Murmur table list: --tables PATH (the repo's murmur.toml)")
 
 
 def free_port(start: int, taken: set[int]) -> int:
@@ -189,7 +189,7 @@ class Local:
                 self.out(f"{n['id']}: " + ("started" if any(n is m for m, _ in started) else "running") + f", {self.url(n)}")
             return
         if tables is None:
-            raise Error("no server/murmur.toml")
+            raise Error("no Murmur table list")
         if self.root.exists() and any(self.root.iterdir()):
             raise Error(f"{self.root} is not empty but holds no local mesh: remove it, or --dir another")
         self.root.mkdir(parents=True, exist_ok=True)
@@ -269,7 +269,7 @@ def add_parser(sub) -> None:
     lo.add_argument("action", choices=["up", "add", "status", "down"])
     lo.add_argument("--dir", help="its directory (default: $OY_LOCAL, else $XDG_DATA_HOME/oy-local)")
     lo.add_argument("--bin", help="the oy binary (default: $OY_BIN, else oy on PATH)")
-    lo.add_argument("--tables", help="up: Murmur's table list (default: the repo's server/murmur.toml)")
+    lo.add_argument("--tables", help="up: Murmur's table list (default: murmur.toml, installed with oy-deploy)")
     lo.add_argument("--purge", action="store_true", help="down: delete the directory too")
     lo.add_argument("--json", action="store_true", help="status: JSON")
 

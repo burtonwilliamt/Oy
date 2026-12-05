@@ -198,7 +198,7 @@ impl Mesh {
         fs::create_dir_all(&root).unwrap();
         assert!(Command::new(&bin).env_clear().arg("test-keys").arg(root.join("keys")).status().unwrap().success());
         let mesh_name = format!("latency-{}", std::process::id());
-        let tables = tables.unwrap_or_else(|| include_str!("../murmur.toml").to_owned());
+        let tables = tables.unwrap_or_else(|| include_str!("../../murmur.toml").to_owned());
         let mut mesh = Self { root, hubs: vec![], urls: vec![], mesh: mesh_name, attest, bin, tables };
         let pin = mesh.run(None, &["operator-key", "new", mesh.root.join("operator.key").to_str().unwrap()]);
         for i in 0..NODES.len() {
@@ -1332,7 +1332,7 @@ async fn rolling_upgrade() {
     for i in 0..NODES.len() {
         let at = Instant::now();
         mesh.stop(i);
-        mesh.set_tables(i, include_str!("../murmur.toml"));
+        mesh.set_tables(i, include_str!("../../murmur.toml"));
         mesh.bin = oy();
         mesh.launch(i, None);
         mesh.wait_serving(i).await;

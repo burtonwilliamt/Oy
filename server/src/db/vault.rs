@@ -335,7 +335,7 @@ mod tests {
     }
 
     fn mesh(dir: &std::path::Path) -> Db {
-        let mut cfg: toml::Table = toml::from_str(include_str!("../../murmur.toml")).unwrap();
+        let mut cfg: toml::Table = toml::from_str(include_str!("../../../murmur.toml")).unwrap();
         let node = cfg["node"].as_table_mut().unwrap();
         node.insert("id".into(), "hub-0".into());
         node.insert("listen".into(), "127.0.0.1:0".into());
