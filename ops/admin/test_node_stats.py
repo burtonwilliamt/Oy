@@ -34,7 +34,7 @@ class CountsTests(unittest.TestCase):
             db.commit()
             db.close()
             c = ns.counts(NOW, d)
-        self.assertEqual(set(c), {"rtt-as-3", "http"})
+        self.assertEqual(set(c), {"rtt-as-3", "http", "yo-in"})
         self.assertEqual((c["rtt-as-3"][0], c["rtt-as-3"][23], sum(c["rtt-as-3"])), (1, 2, 3))
         self.assertEqual(c["http"][23], 100)
 

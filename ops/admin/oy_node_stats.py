@@ -15,7 +15,8 @@ Each minute, as the hub's user:
   (OY_NODE_PEERS; one round trip over the mesh's network: Murmur drops a connection without a TLS handshake silently).
 It writes OUT_DIR/node.json (counts and milliseconds only, no account, address or device) and keeps the probes'
 last 24 hours in STATE_DIRECTORY. With a socket from systemd (oy-node-stats.socket: this node's mesh address, port
-8081, open to the admin's node only) it serves that one file read only: GET /node.json.
+8081, open to the admin's node only) it serves them read only: GET /node.json, GET /counts.json. counts.json: its
+counters (COUNTERS) for the admin to add up over the mesh, each node counting what it took itself.
 
   oy_node_stats.py OUT_DIR          until stopped
   oy_node_stats.py --once OUT_DIR   one round, printed too, for a check by hand
@@ -40,11 +41,23 @@ PROBE_URL = os.environ.get("OY_PROBE_URL", "")  # the service's public health UR
 STATE = os.environ.get("STATE_DIRECTORY", ".")
 REGIONS = ("eu", "am", "as", "other")
 RTT_KINDS = tuple(f"rtt-{r}-{b}" for r in REGIONS for b in range(5))
-COUNT_KINDS = ("http", "http-4xx", "http-5xx", "error") + RTT_KINDS
+COUNT_KINDS = ("http", "http-4xx", "http-5xx", "error", "yo-in", "yo-out", "media-in") + RTT_KINDS
+# The hub's counters in local.db's `stat` (each node counts what it took itself: server/src/lib.rs Event::KINDS, the
+# bots' media, the round trips, deliveries, the apps' reports): the admin adds them up over the mesh. Not the levels
+# (active-*, queue-*, build:*, phones-*, open-*: an hour's sample of synced or held data, the same or a share on
+# every node), never summed.
+COUNTERS = ("yo-in", "yo-out", "media-in", "media-out", "group-create", "yo-in-bot", "media-in-bytes", "latency-1s",
+            "latency-5s", "latency-60s", "latency-slow", "push-ok", "push-fail", "http", "http-4xx", "http-429",
+            "http-5xx", "account-gone", "bot-yo", "bot-media", "push-folded", "push-paced", "crash", "error",
+            "yo-out-bot", "latency-10m", "latency-1h", "latency-6h", "latency-24h", "deliveries")
+COUNTER_SQL = ("key = '' AND (metric IN (" + ",".join("?" * len(COUNTERS)) + ") OR metric GLOB 'bot-media:*'"
+               " OR metric GLOB 'rtt-*' OR metric GLOB 'diagnostics:*')")
+HOURLY_DAYS = 7  # the counters by the hour for this many whole UTC days and today; older ones by the day
 HOURS = 24
 STEP = 10  # minutes per probe slot
 SLOTS = 24 * 60 // STEP
 _body = b"{}"
+_counts_body = b"{}"
 _body_lock = threading.Lock()
 
 
@@ -72,6 +85,24 @@ def counts(now_ms: int, data: str = DATA) -> dict:
     for kind, h, n in rows:
         out.setdefault(kind, [0] * HOURS)[h - hour + HOURS - 1] = n
     return out
+
+
+def counter_rows(now_ms: int, data: str = DATA) -> dict:
+    """This node's counters for the admin to add up (counts.json): by the hour since UTC midnight HOURLY_DAYS days
+    ago ([metric, hour, value]), by the UTC day before that ([metric, day, value]), and by the minute for the last two
+    hours ([kind, minute, n], the header's live strip)."""
+    hour, minute = now_ms // 3_600_000, now_ms // 60_000
+    cut = (hour // 24 - HOURLY_DAYS) * 24
+    db = sqlite3.connect("file:" + quote(os.path.join(data, "local.db")) + "?mode=ro", uri=True, timeout=5)
+    try:
+        hours = db.execute(f"SELECT metric, hour, value FROM stat WHERE {COUNTER_SQL} AND hour >= ?", (*COUNTERS, cut)).fetchall()
+        days = db.execute(f"SELECT metric, hour / 24, sum(value) FROM stat WHERE {COUNTER_SQL} AND hour < ? GROUP BY 1, 2",
+                          (*COUNTERS, cut)).fetchall()
+        minutes = db.execute("SELECT kind, minute, n FROM stat_minute WHERE minute > ?", (minute - 120,)).fetchall()
+    finally:
+        db.close()
+    return {"hour": hour, "cut": cut, "hours": [list(r) for r in hours], "days": [list(r) for r in days],
+            "minutes": [list(r) for r in minutes]}
 
 
 def status() -> dict:
@@ -296,6 +327,14 @@ class History:
                 "mesh": {p: series[f"mesh:{p}"] for p in names}}
 
 
+def write_file(out_dir: str, name: str, body: bytes) -> None:
+    tmp = os.path.join(out_dir, name + ".new")
+    with open(tmp, "wb") as f:
+        f.write(body)
+    os.chmod(tmp, 0o644)  # counts only: the admin's users read it
+    os.replace(tmp, os.path.join(out_dir, name))
+
+
 def round_once(out_dir: str, history: History, members: dict) -> dict:
     now = int(time.time() * 1000)
     minute = now // 60000
@@ -314,20 +353,27 @@ def round_once(out_dir: str, history: History, members: dict) -> dict:
     mesh = {name: probe_tcp(host, port) for name, (host, port) in members.items() if name != out.get("id")}
     history.add(minute, {"edge": edge.get("warm"), "cold": edge.get("cold"), "mesh": mesh})
     out["probe"] = {"url": PROBE_URL, "last": {**edge, "mesh": mesh}, **history.slots(minute)}
+    try:
+        counted = {"id": out.get("id"), "at_ms": now, **counter_rows(now)}
+    except sqlite3.Error as e:
+        counted = {"id": out.get("id"), "at_ms": now, "error": str(e)[:200]}
+    counts_body = json.dumps(counted, separators=(",", ":")).encode()
+    write_file(out_dir, "counts.json", counts_body)
     body = json.dumps(out, separators=(",", ":")).encode()
     tmp = os.path.join(out_dir, "node.json.new")
     with open(tmp, "wb") as f:
         f.write(body)
     os.chmod(tmp, 0o644)  # counts and milliseconds only: the admin page's user reads it
     os.replace(tmp, os.path.join(out_dir, "node.json"))
-    global _body
+    global _body, _counts_body
     with _body_lock:
-        _body = body
+        _body, _counts_body = body, counts_body
     return out
 
 
 class Serve(BaseHTTPRequestHandler):
-    """GET /node.json, nothing else. The socket admits the admin's node only (systemd's IPAddressAllow)."""
+    """GET /node.json and /counts.json, nothing else. The socket admits the admin's node only (systemd's
+    IPAddressAllow)."""
     server_version = "oy-node-stats"
     sys_version = ""
 
@@ -335,6 +381,16 @@ class Serve(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.path == "/counts.json":
+            with _body_lock:
+                body = _counts_body
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path != "/node.json":
             self.send_error(404)
             return

@@ -204,7 +204,16 @@ on the node (login, session key, Cloudflare Access; refused without, never writt
 | drop-ins `oy.conf` | both read `ADMIN_CONFIG`; the page the token file; the collector runs as the first service's hub user (with read access to everything) and may write in each service's `DATA/murmur` (SQLite's `-shm` of a reader stays the hub's) |
 | `oy-admin-status-NAME.service`, per environment | `oy status --json` every 3 s as that hub's user into `/run/oy-admin-status/NAME/status.json` (the Mesh card: the members by zone, up when reachable from this node) and `version` (the footer) |
 | `oy-node-stats-NAME.service`, on **every** member of a service with `node_stats_port` | [`oy_node_stats.py`](ops/admin/oy_node_stats.py) once a minute as the hub's user into `/run/oy-node-stats/NAME/node.json`: the node's own last 24 h from its `local.db` (the apps' round-trip reports per continent, requests, 5xx, app error reports), its role and lag, the states of its `oy` and (on an ingress node) its tunnel connector (the Status card's mesh services), and two probes from the node itself: the service's public health URL (`[ingress]` hostname) through Cloudflare, warm on a kept connection, and a TCP connect to each member's mesh port (one round trip; one request and a few connects a minute). Restarts nothing else |
-| `oy-node-stats-NAME.socket`, on every other member | `GET /node.json` on the node's mesh address, port `node_stats_port`, admitting the admin's server only; the page fetches them at most every 30 s for the Mesh card's per-node section |
+| `oy-node-stats-NAME.socket`, on every other member | `GET /node.json` and `GET /counts.json` on the node's mesh address, port `node_stats_port`, admitting the admin's server only; the page fetches `node.json` at most every 30 s for the Mesh card's per-node section |
+
+Each node counts what it took itself in its own `local.db` (a Yo where it was taken, its ack where the device
+fetched it, media, requests, push results, the apps' reports): the page's counts (Sent, Media, Speed, the live strip, the
+round trips, ...) are the sum over the environment's members. `oy-node-stats` writes each node's counters to
+`counts.json` (by the hour for the last week, by the day before, by the minute for two hours; never the levels:
+active users, the queue, builds, which are the same or a share on every node); the admin fetches the members' every
+minute into its state directory (`counts/NAME/ID.json`) and the collector adds them to its own node's. A member whose
+counts are missing or older than 15 minutes is left out of the sums, and the page says so under the header. Not yet
+summed: the apps' error and crash groups (Problems), which each node also keeps of its own.
 
 The run takes over what the admin installed before environments: it stops and removes `oy-admin-status.service` and
 the one `oy-node-stats.service`/`.socket` per node (its probe history moved to the environment's), and deletes

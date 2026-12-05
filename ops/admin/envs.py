@@ -87,6 +87,18 @@ def token(name: str) -> str:
     return os.environ.get(var, "") if var else ""
 
 
+def counts_dir(name: str) -> str:
+    """Where the admin keeps the environment's other members' counters (their counts.json, one file per node id),
+    for the collector to add to this node's: in the admin's state directory."""
+    return os.path.join(os.environ.get("STATE_DIRECTORY") or "./state", "counts", name)
+
+
+def peers(name: str) -> list[dict]:
+    """The environment's members whose counters come from elsewhere: those with a stats address that is not this
+    server's ("local")."""
+    return [n for n in get(name).get("nodes", []) if n.get("stats") and n["stats"] != "local"]
+
+
 def public() -> list[dict]:
     """What the page needs of each environment: name, label, bot apps (no paths, no token names)."""
     return [{"name": e["name"], "label": e["label"], "bots": e["bot_apps"],

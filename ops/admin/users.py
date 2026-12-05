@@ -340,6 +340,70 @@ def bot_user(bots) -> str:
             f" WHERE d.user_id = u.id AND NOT ({any_bot}))")
 
 
+# Each node counts what it took itself (a Yo where it was taken, its ack where the device fetched it): this node's
+# local.db has its own counters only. The other members' (their counts.json, fetched by the admin into
+# envs.counts_dir) are added under the same names: temporary views `stat` and `stat_minute` over this node's tables
+# and theirs, so every query below sums the mesh. Only counters come from the others (oy_node_stats.COUNTERS), never
+# the levels (active users, the queue, builds: the same or a share on every node). A member's file older than this
+# is left out and said so ("counted").
+PEER_COUNTS_MAX_AGE_MS = 15 * 60_000
+# The counters (as oy_node_stats.COUNTERS and the hub's Event::KINDS): a member's row of anything else is not taken.
+COUNTER_KINDS = frozenset((
+    "yo-in", "yo-out", "media-in", "media-out", "group-create", "yo-in-bot", "media-in-bytes", "latency-1s",
+    "latency-5s", "latency-60s", "latency-slow", "push-ok", "push-fail", "http", "http-4xx", "http-429", "http-5xx",
+    "account-gone", "bot-yo", "bot-media", "push-folded", "push-paced", "crash", "error", "yo-out-bot", "latency-10m",
+    "latency-1h", "latency-6h", "latency-24h", "deliveries"))
+
+
+def is_counter(metric) -> bool:
+    return isinstance(metric, str) and (metric in COUNTER_KINDS or metric.startswith(("bot-media:", "rtt-", "diagnostics:")))
+
+
+def add_peer_counts(db, name: str, now: int) -> list[dict]:
+    """The environment's other members' counters into `stat` and `stat_minute` (see above); what was counted: per
+    member its id, its counts' time and an error ("missing", "stale", ...), this node first."""
+    counted = [{"id": "this node", "at": now, "error": None}]
+    peers = envs.peers(name)
+    table = lambda t: db.execute("SELECT schema FROM pragma_table_list WHERE name = ? AND type = 'table' AND schema != 'temp'",  # noqa: E731
+                                 (t,)).fetchone()
+    stat, minute = table("stat"), table("stat_minute")
+    if not peers or not stat or not minute:
+        return counted
+    db.execute("CREATE TEMP TABLE peer_stat (metric TEXT, key TEXT, hour INTEGER, value INTEGER)")
+    db.execute("CREATE TEMP TABLE peer_minute (kind TEXT, minute INTEGER, n INTEGER)")
+    for n in peers:
+        entry = {"id": n["id"], "at": None, "error": None}
+        counted.append(entry)
+        try:
+            with open(os.path.join(envs.counts_dir(name), f"{n['id']}.json")) as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            entry["error"] = "missing"
+            continue
+        except (OSError, ValueError) as e:
+            entry["error"] = str(e)[:120]
+            continue
+        entry["at"] = data.get("at_ms")
+        if data.get("error"):
+            entry["error"] = str(data["error"])[:120]
+            continue
+        if not isinstance(entry["at"], int) or now - entry["at"] > PEER_COUNTS_MAX_AGE_MS:
+            entry["error"] = "stale"
+            continue
+        rows = lambda key: [r for r in data.get(key) or [] if isinstance(r, list) and len(r) == 3 and is_counter(r[0])]  # noqa: E731
+        db.executemany("INSERT INTO temp.peer_stat VALUES (?, '', ?, ?)", rows("hours"))
+        # Before its hourly window by the UTC day: each day's sum in its first hour.
+        db.executemany("INSERT INTO temp.peer_stat VALUES (?, '', ? * 24, ?)", rows("days"))
+        db.executemany("INSERT INTO temp.peer_minute VALUES (?, ?, ?)", rows("minutes"))
+    db.execute(f"""CREATE TEMP VIEW stat (metric, key, hour, value) AS SELECT metric, key, hour, sum(value) FROM
+        (SELECT metric, key, hour, value FROM "{stat[0]}".stat UNION ALL SELECT metric, key, hour, value FROM temp.peer_stat)
+        GROUP BY metric, key, hour""")
+    db.execute(f"""CREATE TEMP VIEW stat_minute (kind, minute, n) AS SELECT kind, minute, sum(n) FROM
+        (SELECT kind, minute, n FROM "{minute[0]}".stat_minute UNION ALL SELECT kind, minute, n FROM temp.peer_minute)
+        GROUP BY kind, minute""")
+    return counted
+
+
 def prepare_stats(db):
     # A hub from before schema 10 (its counts in tables of their own): a read-only view as `stat`.
     if has_table(db, "stat"):
@@ -743,6 +807,7 @@ def hub(name: str, path: str) -> dict:
 
     try:
         prepare_stats(db)
+        counted = part("counted", lambda: add_peer_counts(db, name, int(time.time() * 1000)), [])
         one = lambda sql, *args: db.execute(sql, args).fetchone()[0]  # noqa: E731
         now = int(time.time() * 1000)
         bots = list(envs.get(name).get("bot_apps", {}))
@@ -919,6 +984,7 @@ def hub(name: str, path: str) -> dict:
         }
         # The hub's hourly levels as the page's histories (see levels); a hub without the table has none.
         out.update(part("levels", lambda: levels(db, now, out["messages"], out["blobs"]), {}))
+        out["counted"] = counted
         out["errors"] = errors
         return out
     finally:

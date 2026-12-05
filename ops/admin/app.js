@@ -130,7 +130,7 @@ const nodeStatsView = (nodes, now) => {
     const fails = (s) => sum((s || []).map((x) => x?.[1] || 0));
     return { id: n.id || n.name, label: nodeLabel(n), zone: n.zone || null, role: n.role || null, unreachable: n.unreachable || null,
       stale: !n.unreachable && now - (n.at_ms || 0) > 180000, at: n.at_ms || null,
-      requests: sum(hourly(n, "http")), e5xx: sum(hourly(n, "http-5xx")), e4xx: sum(hourly(n, "http-4xx")), appErrors: sum(hourly(n, "error")),
+      requests: sum(hourly(n, "http")), yosIn: sum(hourly(n, "yo-in")), yosOut: sum(hourly(n, "yo-out")), e5xx: sum(hourly(n, "http-5xx")), e4xx: sum(hourly(n, "http-4xx")), appErrors: sum(hourly(n, "error")),
       lag: n.lag ?? null, heard: n.leader_heard_ms ?? null, errors: n.errors || {},
       regions: Object.entries(RTT_REGIONS).map(([r, label]) => regionRow([n], r, label)).filter(Boolean),
       start: p.start_min ?? null, step: p.step || 10,
@@ -2315,7 +2315,10 @@ if (document.body.classList.contains("login")) {
       if (done.size !== lastDone.size || [...done].some((k) => !lastDone.has(k))) changed = true;
       lastDone = done;
       if (changed) render();
-      status.textContent = last.stale ? "Stale data · waiting for the collector" : "";
+      // Each node counts what it took itself; the totals are the members' sum: say so when one is left out.
+      const left = (last[which]?.counted || []).filter((c) => c.error);
+      const partial = left.length ? `Counts without ${left.map((c) => `${c.id} (${c.error})`).join(", ")}` : "";
+      status.textContent = last.stale ? "Stale data · waiting for the collector" : partial;
     } catch {
       status.textContent = last ? "Stale data · refresh failed" : "Waiting for fresh data…";
     }
@@ -2942,9 +2945,10 @@ if (document.body.classList.contains("login")) {
       head.append(el("span", `dot ${n.unreachable || n.stale ? "bad" : "ok"}`), ` ${n.label}`);
       if (n.zone) head.append(el("small", "mesh-zone-id", n.zone));
       if (n.role) head.append(` · ${n.role}`);
-      const facts = n.unreachable ? `not reachable: ${n.unreachable}` : `${num(n.requests)} requests · ${num(n.e5xx)} 5xx · ${num(n.appErrors)} app errors · lag ${n.lag ?? "–"}`;
+      const facts = n.unreachable ? `not reachable: ${n.unreachable}` : `${num(n.yosIn)} Yos in · ${num(n.yosOut)} out · ${num(n.requests)} requests · ${num(n.e5xx)} 5xx · ${num(n.appErrors)} app errors · lag ${n.lag ?? "–"}`;
       head.append(el("small", bad ? "warn" : "", facts));
       out.push(hint(head, { head: `${n.label} (${[n.zone, n.id].filter(Boolean).join(", ")}) · 24 h`, rows: [{ label: "Role", value: n.role || "–" },
+        { label: "Yos taken here", value: num(n.yosIn) }, { label: "Yos fetched here", value: num(n.yosOut) },
         { label: "Requests", value: num(n.requests) }, { label: "4xx", value: num(n.e4xx) }, { label: "5xx", value: num(n.e5xx), cls: n.e5xx ? "bad" : "" },
         { label: "App error reports", value: num(n.appErrors) }, { label: "Lag", value: n.lag ?? "–" },
         { label: "Leader heard", value: n.heard == null ? "–" : `${num(n.heard)} ms ago` },
