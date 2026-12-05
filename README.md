@@ -260,14 +260,17 @@ with the static `oy` binary, and apps pin it; `release-N` is what runs on Yo's n
 
 Every pin has a watcher. [Dependabot](.github/dependabot.yml) opens weekly PRs (one per ecosystem for minor and patch
 releases, one per major); [watch-pins.yml](.github/workflows/watch-pins.yml) runs
-[dev/watch-pins.py](dev/watch-pins.py) every Monday (and by hand), opens one PR `pins/auto` for what moved and starts
-Test on it. Merge with **Squash and merge**: main takes signed commits and a linear history only, and GitHub signs
-the squash.
+[dev/watch-pins.py](dev/watch-pins.py) every hour (and by hand). A new Murmur release (its newest `vX.Y.Z` tag): a PR
+`pins/murmur` of its own, Test started on it, and auto-merge on: it merges itself (squash) once Test's jobs pass, which
+main requires of a merge (ruleset "Tests before a merge"; an admin's own push bypasses it). Everything else that
+moved: one PR `pins/auto` with Test started, merged by a person with **Squash and merge**. Main takes signed commits
+and a linear history only; GitHub signs the squash. Cargo.toml and Cargo.lock always name one Murmur tag and its
+commit: every build is reproducible, and the newest release follows within the hour.
 
 | Pin | Where | Watched by |
 |---|---|---|
 | crates.io crates (exact `=x.y.z`) | `Cargo.toml` of every crate, `Cargo.lock` | Dependabot `cargo` |
-| Murmur (git, a commit of main) | `Cargo.toml` `murmur` | watch-pins: Murmur's main |
+| Murmur (git, a release tag) | `Cargo.toml` `murmur`, `Cargo.lock` (its entry only) | watch-pins: newest `vX.Y.Z` tag, auto-merged |
 | libsignal (git tag: `libsignal-protocol`, `zkgroup`, `libsignal-core`, `libsignal-account-keys`) | `Cargo.toml` | watch-pins: newest `vX.Y.Z` tag |
 | Rust | `rust-toolchain.toml` | watch-pins: newest stable |
 | GitHub Actions (major tags) | `.github/workflows/*.yml` | Dependabot `github-actions` |

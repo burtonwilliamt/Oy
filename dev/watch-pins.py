@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""The pins Dependabot cannot follow, against their upstream: python3 -I dev/watch-pins.py [--apply]
+"""The pins Dependabot cannot follow, against their upstream: python3 -I dev/watch-pins.py [--apply] [--only NAME |
+--skip NAME]
 
 Prints one line per pin: `ok`, `auto` (behind; --apply rewrites it) or `manual` (behind; a person bumps it, the
-workflow opens an issue). Run weekly by .github/workflows/watch-pins.yml, which turns `auto` into a pull request.
-Standard library only.
+workflow opens an issue). Run hourly by .github/workflows/watch-pins.yml, which turns `auto` into a pull request:
+Murmur's own (its newest release tag; merges itself once Test passes), and one for the others. `--only Murmur` /
+`--skip Murmur` take one pin (by the first word of its name) or leave it out. Standard library only.
 """
 
 import json
@@ -44,18 +46,54 @@ def rust_stable():
 
 # (name, file, regex whose group 1 is the pinned value, newest(), auto)
 PINS = [
-    ("Murmur (main)", "Cargo.toml", r'murmur = \{ git = "https://github.com/chriopter/murmur", rev = "([0-9a-f]{40})"',
-     lambda: head("https://github.com/chriopter/murmur"), True),
+    ("Murmur (release)", "Cargo.toml", r'murmur = \{ git = "https://github.com/chriopter/murmur", tag = "(v[0-9.]+)"',
+     lambda: newest_tag("https://github.com/chriopter/murmur"), True),
     ("libsignal", "Cargo.toml", r'git = "https://github.com/signalapp/libsignal", tag = "(v[0-9.]+)"',
      lambda: newest_tag("https://github.com/signalapp/libsignal"), True),
     ("Rust", "rust-toolchain.toml", r'channel = "([0-9.]+)"', rust_stable, True),
 ]
 
 
+MURMUR = "https://github.com/chriopter/murmur"
+
+
+def lock_murmur():
+    """Cargo.lock's murmur entry to the tag Cargo.toml names: its commit and its crate version, nothing else (a full
+    `cargo update -p murmur` re-resolves unrelated packages). The workflow checks the lock after (`cargo metadata
+    --locked`) and updates Murmur's dependencies only if they changed."""
+    tag = re.search(r'murmur = \{ git = "https://github.com/chriopter/murmur", tag = "(v[0-9.]+)"',
+                    (ROOT / "Cargo.toml").read_text()).group(1)
+    refs = dict((ref, sha) for sha, ref in remote(MURMUR, f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}"))
+    commit = refs.get(f"refs/tags/{tag}^{{}}") or refs[f"refs/tags/{tag}"]
+    version = re.search(r'^version = "([^"]+)"', get(f"https://raw.githubusercontent.com/chriopter/murmur/{commit}/Cargo.toml"),
+                        re.M).group(1)
+    lock = ROOT / "Cargo.lock"
+    text = lock.read_text()
+    block = re.compile(r'(\[\[package\]\]\nname = "murmur"\nversion = ")[^"]+("\nsource = "git\+https://github\.com/chriopter/murmur)'
+                       r'\?[^"]+(")')
+    new, n = block.subn(lambda m: f"{m.group(1)}{version}{m.group(2)}?tag={tag}#{commit}{m.group(3)}", text)
+    if n != 1:
+        sys.exit("watch-pins: no murmur entry in Cargo.lock")
+    lock.write_text(new)
+    print(f"Cargo.lock: murmur {version} {tag} {commit}")
+
+
+def chosen(name):
+    args = sys.argv[1:]
+    first = name.split()[0]
+    if "--only" in args:
+        return first == args[args.index("--only") + 1]
+    if "--skip" in args:
+        return first != args[args.index("--skip") + 1]
+    return True
+
+
 def main():
     apply = "--apply" in sys.argv
     behind = False
     for name, file, pattern, newest, auto in PINS:
+        if not chosen(name):
+            continue
         path = ROOT / file
         text = path.read_text()
         pinned = set(re.findall(pattern, text))
@@ -73,4 +111,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    lock_murmur() if "--lock-murmur" in sys.argv else main()

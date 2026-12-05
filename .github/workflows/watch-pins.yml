@@ -1,11 +1,13 @@
 name: Watch pins
 
-# Weekly (and by hand): the pins Dependabot cannot follow (dev/watch-pins.py: Murmur's commit, libsignal's tag, the
-# Rust toolchain). Behind: one pull request (branch pins/auto, its commit signed by GitHub), and Test started on it.
-# A pin a person has to bump: one issue "Pins behind upstream", closed again once none is.
+# Hourly (and by hand): the pins Dependabot cannot follow (dev/watch-pins.py: Murmur's newest release tag, libsignal's
+# tag, the Rust toolchain). Murmur behind: a pull request of its own (branch pins/murmur, its commit signed by GitHub),
+# Test started on it, and auto-merge on: it merges itself (squash) once Test's jobs pass, which main requires of a
+# merge (ruleset "Tests before a merge"). The others behind: one pull request (pins/auto) a person merges. A pin a
+# person has to bump: one issue "Pins behind upstream", closed again once none is.
 on:
   schedule:
-    - cron: "0 5 * * 1"
+    - cron: "17 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -23,10 +25,55 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+      - name: Murmur against its newest release
+        id: murmur
+        run: |
+          report=$(python3 -I dev/watch-pins.py --apply --only Murmur)
+          echo "$report"
+          {
+            echo "auto<<EOF"; echo "$report" | grep '^auto ' | sed 's/^auto //' || true; echo "EOF"
+            echo "tag=$(echo "$report" | grep '^auto ' | sed -E 's/.* -> ([^ ]+) .*/\1/')"
+          } >> "$GITHUB_OUTPUT"
+      - name: Cargo.lock (Murmur)
+        if: steps.murmur.outputs.auto != ''
+        # Murmur's entry only; its dependencies too only where they changed (the lock then no longer holds).
+        run: |
+          python3 -I dev/watch-pins.py --lock-murmur
+          cargo metadata --locked --format-version 1 > /dev/null || cargo update -p murmur
+      - name: Pull request (Murmur)
+        id: murmur_pr
+        if: steps.murmur.outputs.auto != ''
+        uses: peter-evans/create-pull-request@v8.1.3
+        with:
+          branch: pins/murmur
+          delete-branch: true
+          sign-commits: true
+          title: "Murmur ${{ steps.murmur.outputs.tag }}"
+          commit-message: |
+            Murmur ${{ steps.murmur.outputs.tag }}
+
+            ${{ steps.murmur.outputs.auto }}
+          body: |
+            Murmur released ${{ steps.murmur.outputs.tag }} (dev/watch-pins.py, `.github/workflows/watch-pins.yml`);
+            Cargo.lock follows for Murmur only. Test runs on this branch; it merges itself (squash) once Test passes.
+
+            ```
+            ${{ steps.murmur.outputs.auto }}
+            ```
+      - name: Test and auto-merge (Murmur)
+        if: contains(fromJSON('["created", "updated"]'), steps.murmur_pr.outputs.pull-request-operation)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run test.yml --ref pins/murmur --repo "$GITHUB_REPOSITORY"
+          gh pr merge pins/murmur --auto --squash --repo "$GITHUB_REPOSITORY"
+      - name: Back to main
+        if: steps.murmur.outputs.auto != ''
+        run: git checkout -f main && git clean -fdq
       - name: Pins against upstream
         id: pins
         run: |
-          report=$(python3 -I dev/watch-pins.py --apply)
+          report=$(python3 -I dev/watch-pins.py --apply --skip Murmur)
           echo "$report"
           {
             echo "report<<EOF"; echo "$report"; echo "EOF"
