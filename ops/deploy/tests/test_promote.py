@@ -12,14 +12,14 @@ PIN = "ab" * 32
 
 def network(**extra):
     raw = {
-        "mesh_name": "yo", "operator_keys": [PIN], "voters": 3, "tailscale": True, "binary": "oy",
+        "mesh_name": "test", "operator_keys": [PIN], "voters": 3, "tailscale": True, "binary": "oy",
         "ingress": {"token_command": ["true"], "forward": [8081, 8095], "forward_to": "hub-2",
                     "hostname": "hub.example.org"},
         "node": [
-            {"id": "hub-1", "zone": "fsn1", "ssh": "root@hub-one", "mesh": "100.64.0.1:7400", "etc": "/etc/oy",
+            {"id": "hub-1", "zone": "z1", "ssh": "root@hub-one", "mesh": "100.64.0.1:7400", "etc": "/etc/oy",
              "data": "/var/lib/oy"},
-            {"id": "hub-4", "zone": "nrt", "ssh": "root@hub-four", "mesh": "100.64.0.4:7400", "ingress": True},
-            {"id": "hub-2", "zone": "fra", "ssh": "root@hub-two", "mesh": "100.64.0.2:7400", "role": "learner",
+            {"id": "hub-4", "zone": "z2", "ssh": "root@hub-four", "mesh": "100.64.0.4:7400", "ingress": True},
+            {"id": "hub-2", "zone": "z4", "ssh": "root@hub-two", "mesh": "100.64.0.2:7400", "role": "learner",
              "ingress": True},
         ],
     }
@@ -40,7 +40,7 @@ def test_promote_signs_here_and_applies_on_the_node_voter_then_the_replaced_one_
     assert all(st.node.id == "operator" and st.stdin[1][0] == ("secret", "operator-key") for st in signs)
     assert "oy grant hub-2 voter --operator-key - " in signs[0].script and f"--pin {PIN}" in signs[0].script
     assert "oy grant hub-1 learner --operator-key - " in signs[1].script
-    assert "--mesh yo" in signs[0].script and "--via" not in signs[0].script
+    assert "--mesh test" in signs[0].script and "--via" not in signs[0].script
     applies = [st for st in plan if ", applied on " in st.title]
     assert [st.node.id for st in applies] == ["hub-2", "hub-2"]
     assert all("/opt/yo/oy grant --apply -" in st.script and st.stdin[0] == "value" for st in applies)

@@ -710,13 +710,13 @@ mod tests {
         }
     }
 
-    /// The live mesh before the move: three voters in three zones, Frankfurt a learner.
+    /// Three voters in three zones and a learner in a fourth.
     fn live() -> Vec<murmur::Member> {
         vec![
-            member(30, "hub-1", "fsn1", Auto, true),
-            member(10, "hub-4", "nrt", Auto, true),
-            member(20, "hub-5", "ord", Auto, true),
-            member(40, "hub-2", "fra", Learner, false),
+            member(30, "n-1", "z1", Auto, true),
+            member(10, "n-4", "z2", Auto, true),
+            member(20, "n-5", "z3", Auto, true),
+            member(40, "n-2", "z4", Learner, false),
         ]
     }
 
@@ -729,56 +729,56 @@ mod tests {
     fn a_learner_made_a_voter_waits_for_a_seat_and_takes_the_one_a_demoted_voter_frees() {
         let mut mesh = live();
         // Promoted: the seats are full, nobody is pushed out.
-        let after = check_grant(&mesh, 3, "hub-2", Voter, &[]).unwrap().unwrap();
-        assert_eq!(sorted(after), ["hub-1", "hub-4", "hub-5"]);
+        let after = check_grant(&mesh, 3, "n-2", Voter, &[]).unwrap().unwrap();
+        assert_eq!(sorted(after), ["n-1", "n-4", "n-5"]);
         mesh[3].role = Voter;
-        // The swap: hub-1's seat goes to hub-2, three voters in three zones.
-        let after = check_grant(&mesh, 3, "hub-1", Learner, &[]).unwrap().unwrap();
-        assert_eq!(sorted(after), ["hub-2", "hub-4", "hub-5"]);
+        // The swap: n-1's seat goes to n-2, three voters in three zones.
+        let after = check_grant(&mesh, 3, "n-1", Learner, &[]).unwrap().unwrap();
+        assert_eq!(sorted(after), ["n-2", "n-4", "n-5"]);
     }
 
     #[test]
     fn a_demotion_nobody_can_take_the_seat_of_is_refused() {
-        // hub-2 is still a learner: demoting hub-1 would leave two voters of three configured.
-        let why = check_grant(&live(), 3, "hub-1", Learner, &[]).unwrap_err();
+        // n-2 is still a learner: demoting n-1 would leave two voters of three configured.
+        let why = check_grant(&live(), 3, "n-1", Learner, &[]).unwrap_err();
         assert!(why.contains("would leave 2 voter(s)") && why.contains("3 are configured"), "{why}");
         // A member that could take it but is down does not count.
         let mut mesh = live();
         mesh[3].role = Voter;
         mesh[3].live = false;
-        assert!(check_grant(&mesh, 3, "hub-1", Learner, &[]).is_err());
+        assert!(check_grant(&mesh, 3, "n-1", Learner, &[]).is_err());
     }
 
     #[test]
     fn a_change_that_puts_two_seats_in_one_zone_is_refused() {
         let mut mesh = live();
-        // The only member to take hub-1's seat is in Tokyo, where hub-4 votes already.
-        mesh[3] = member(40, "hub-6", "nrt", Voter, false);
-        let why = check_grant(&mesh, 3, "hub-1", Learner, &[]).unwrap_err();
-        assert!(why.contains("losing zone nrt"), "{why}");
+        // The only member to take n-1's seat is in z2, where n-4 votes already.
+        mesh[3] = member(40, "n-6", "z2", Voter, false);
+        let why = check_grant(&mesh, 3, "n-1", Learner, &[]).unwrap_err();
+        assert!(why.contains("losing zone z2"), "{why}");
     }
 
     #[test]
     fn the_seat_goes_to_a_voter_before_an_auto_member_and_to_a_zone_without_a_seat() {
         let mut mesh = live();
         mesh[3].role = Auto;
-        mesh.push(member(50, "hub-3", "nrt", Voter, false));
-        mesh.push(member(5, "hub-0", "fra", Voter, false));
-        // hub-0 and hub-3 are both `voter`; hub-0's zone has no seat: it gets hub-1's.
-        let after = check_grant(&mesh, 3, "hub-1", Learner, &[]).unwrap().unwrap();
-        assert_eq!(sorted(after), ["hub-0", "hub-4", "hub-5"]);
+        mesh.push(member(50, "n-3", "z2", Voter, false));
+        mesh.push(member(5, "n-0", "z4", Voter, false));
+        // n-0 and n-3 are both `voter`; n-0's zone has no seat: it gets n-1's.
+        let after = check_grant(&mesh, 3, "n-1", Learner, &[]).unwrap().unwrap();
+        assert_eq!(sorted(after), ["n-0", "n-4", "n-5"]);
     }
 
     #[test]
     fn the_same_role_again_is_done_and_unknown_or_retired_members_are_refused() {
         let mut mesh = live();
-        assert_eq!(check_grant(&mesh, 3, "hub-2", Learner, &[]), Ok(None));
-        assert_eq!(check_grant(&mesh, 3, "hub-1", Auto, &[]), Ok(None));
+        assert_eq!(check_grant(&mesh, 3, "n-2", Learner, &[]), Ok(None));
+        assert_eq!(check_grant(&mesh, 3, "n-1", Auto, &[]), Ok(None));
         // Other markers are a change.
-        assert!(check_grant(&mesh, 3, "hub-2", Learner, &["backup".into()]).unwrap().is_some());
-        assert!(check_grant(&mesh, 3, "hub-9", Voter, &[]).unwrap_err().contains("no member named hub-9"));
+        assert!(check_grant(&mesh, 3, "n-2", Learner, &["backup".into()]).unwrap().is_some());
+        assert!(check_grant(&mesh, 3, "n-9", Voter, &[]).unwrap_err().contains("no member named n-9"));
         mesh[3].retired = true;
-        assert!(check_grant(&mesh, 3, "hub-2", Voter, &[]).unwrap_err().contains("retired"));
+        assert!(check_grant(&mesh, 3, "n-2", Voter, &[]).unwrap_err().contains("retired"));
     }
 
     #[test]
@@ -808,14 +808,14 @@ mod tests {
         let node = "ab".repeat(32);
         let args = |role: &'static str, pin: String| {
             vec![
-                "hub-2".to_owned(),
+                "n-2".to_owned(),
                 role.to_owned(),
                 "--operator-key".into(),
                 file.to_str().unwrap().to_owned(),
                 "--node-pub".into(),
                 node.clone(),
                 "--mesh".into(),
-                "yo".into(),
+                "test".into(),
                 "--pin".into(),
                 pin,
             ]
@@ -824,12 +824,12 @@ mod tests {
         let text = grant(&a.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
         let authorization = murmur::Authorization::from_text(&text).unwrap();
         let signed: murmur::Grant = postcard::from_bytes(&authorization.grant).unwrap();
-        assert_eq!((signed.name.as_str(), signed.role, signed.mesh.as_str()), ("hub-2", Voter, "yo"));
+        assert_eq!((signed.name.as_str(), signed.role, signed.mesh.as_str()), ("n-2", Voter, "test"));
         assert!(signed.via.is_empty() && signed.expires > signed.issued && signed.expires - signed.issued == 600);
         // A key the mesh does not pin signs nothing.
         let wrong = args("learner", "00".repeat(32));
         let refused = grant(&wrong.iter().map(String::as_str).collect::<Vec<_>>()).unwrap_err();
         assert_eq!(refused.kind(), ErrorKind::PermissionDenied);
-        assert!(grant(&["hub-2", "boss"]).is_err());
+        assert!(grant(&["n-2", "boss"]).is_err());
     }
 }

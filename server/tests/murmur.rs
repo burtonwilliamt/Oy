@@ -2442,8 +2442,8 @@ async fn operator_grant_promotes_a_learner_and_swaps_a_voter_keeping_three_voter
             .unwrap();
         String::from_utf8(out.stdout).unwrap().trim().to_owned()
     };
-    // hub-3, Frankfurt, joins as a learner.
-    cluster.configure(3, "fra", &pin);
+    // hub-3 joins as a learner, in a zone of its own.
+    cluster.configure(3, "z4", &pin);
     let join = cluster.authorize(3, 0, &["--role", "learner"]);
     let (hub, url) = cluster.spawn(3, Launch::Join(join)).await;
     cluster.hubs.push(hub);
