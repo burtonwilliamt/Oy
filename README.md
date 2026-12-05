@@ -36,8 +36,9 @@ Who sees what:
 
 ## Data
 
-Every table is in [`murmur.toml`](murmur.toml), with the way it spreads over the nodes
-([Murmur's modes](https://github.com/chriopter/murmur#modes-per-table)):
+[`murmur.toml`](murmur.toml) lists the stray and the local tables; every other table is synced
+([Murmur's modes](https://github.com/chriopter/murmur#modes-per-table)). The stray tables' schemas are Oy's code,
+their copies follow `redundancy` (the operator's to change: OPERATING.md, Murmur's config):
 
 | Kind | Tables | What it means |
 |---|---|---|

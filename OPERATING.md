@@ -58,7 +58,7 @@ every step with `sudo -n`.
 |---|---|---|
 | base | new | packages, user `yo`, SSH by key only and with post-quantum hybrid key exchange only (ML-KEM, else sntrup761: what the node's OpenSSH knows; `sshd -t` before the reload, which keeps open sessions; your own `ssh` needs OpenSSH 9.0 or later), ufw (all in on `tailscale0`, SSH public unless `public_ssh = false`), unattended-upgrades for every origin with a reboot time per node (staggered 20 min, so two nodes never reboot together) |
 | tailscale | new | install, `tailscale up --auth-key=file:…` (a file in `/run`, removed at once), hostname = node id |
-| node | new | `/opt/yo/oy`, `/etc/yo/hub.toml` (Oy: listen, `[limits]`, modules), `/etc/yo/murmur.toml` (`[node]`, `[cluster]` mesh, operator keys, voters and the other nodes as seeds, the tables of [`murmur.toml`](murmur.toml)), the keys (`hub.key`, `server.cert`, `zk.params`, `ohttp.key`, copied from the existing node), `oy.service` |
+| node | new | `/opt/yo/oy`, `/etc/yo/hub.toml` (Oy: listen, `[limits]`, modules), `/etc/yo/murmur.toml` (`[node]`, `[cluster]` mesh, operator keys, the other nodes as seeds and `redundancy`, the tables of [`murmur.toml`](murmur.toml) with the operator's parity), the keys (`hub.key`, `server.cert`, `zk.params`, `ohttp.key`, copied from the existing node), `oy.service` |
 | join | new | `oy node-key new` as user `yo` (a key there from a try before is kept): its key id |
 | join | existing | its mesh address and key id (`oy status --json`: `key_id`) |
 | join | here | `oy authorize` with the operator key on stdin: this key may join this mesh as this node id, through the existing node, for `authorization_valid`; refused unless the key is one of `operator_keys` |
@@ -97,7 +97,7 @@ voter is removed or leaves); a `voter` takes a free seat. `add` still checks the
 at once; with every seat taken it waits, nobody is pushed out); with `--replace`, OLD becomes a `learner` right after
 and its seat goes to NAME in the same change, so the mesh never has fewer voters. Each change is signed here with the
 operator key (its key id from the member itself, its markers as they are) and applied on NAME's hub, which refuses a
-change that would leave fewer voters than now and than `[cluster] voters`, or one zone holding the majority where none
+change that would leave fewer voters than now and than the mesh's (`redundancy`), or one zone holding the majority where none
 does now; Murmur's leader checks the signature, the mesh, the key and the name. The same role again is done already.
 OLD stays a member (a learner): `remove OLD` after, once it has handed over. Then the network config: NAME without
 `role = "learner"`, OLD gone or `role = "learner"`.
@@ -159,6 +159,63 @@ than one node, a binary built with another Murmur refused (that update stops eve
 binary kept as `BIN.prev`; the new one swapped in; restart; wait until healthy and caught up.
 
 Rollback of a node: `mv BIN.prev BIN` and restart it, the same way.
+
+A binary of another Murmur is taken node by node when it speaks the same Murmur wire version (`oy --version` ends in
+`wire N`; the oy of release-6 to release-8, which does not say it, speaks 2); another wire version, or one that cannot
+be told, is refused: such an update stops every node at once.
+
+### Murmur's config: Oy's tables, the operator's redundancy and parity
+
+Each server's `murmur.toml` comes from two places, merged by oy-deploy:
+
+- **Oy's** [`murmur.toml`](murmur.toml), part of the release: which tables are stray and which local (`[tables] default
+  = "synced"`: every other table is synced), and the defaults: `[cluster] redundancy = 3`, no parity of its own (each
+  stray table takes redundancy's). The stray tables' schemas, the blob quota's triggers included, are Oy's code
+  (`crate::murmur::STRAY_SCHEMAS`), registered on every node before its Murmur starts.
+- **The operator's** config (`yo.toml`): `[murmur]` with `redundancy` (the voters, and each stray table's copies on
+  ⌊(N-1)/2⌋+1 nodes in as many zones) and `[murmur.parity]`, a stray table's own parity over redundancy's:
+
+```toml
+[murmur]
+redundancy = 3                              # 3 voters; each stray table 2 copies in 2 zones
+[murmur.parity]
+message_blob = { nodes = 3, zones = 3 }     # this one on 3 nodes in 3 zones
+```
+
+Oy's values first, the operator's over them, never a table's type. oy-deploy refuses a table Oy does not list,
+parity for a table that is not stray, any other key in `[murmur]` (`voters` too: it is `redundancy` now), and parity
+under what redundancy needs (Murmur would refuse it at start). Written: `[cluster] redundancy` and `[tables]`, one
+line per table, the operator's parity merged in. `redundancy = 3` without parity is the mesh of release-8
+(`voters = 3`, `parity.nodes = 2`, `parity.zones = 2` on the four stray tables): ops/deploy/tests/test_config.py and
+server/src/murmur.rs render both and compare them as Murmur reads them.
+
+`oy status --json` lists every table (`tables`): synced, stray or local, why (listed, the default, found), where it
+lives, a stray table's parity and schema. A table that lives elsewhere than `murmur.toml` says is in the hub's log at
+start (`oy: murmur.toml: ...`) with what to change; the hub serves on (where Oy writes a table decides what it is).
+
+### murmur: a changed redundancy or parity
+
+`oy-deploy murmur NODE [--dry-run]`: one node per run, as `update`: refused unless the mesh is safe to update now and
+unless the node's oy reads the new form (one whose `--version` names the wire version); shows the change, keeps the
+file before as `murmur.toml.prev`, restarts, waits healthy and caught up. The next node only then. No Oy release: one
+line in the operator's config, then each node once.
+
+Murmur reads its config at start, so each node takes the change at its restart. Throughout the rollout writes go on
+and no row has fewer copies than it had (Murmur's test, 4 nodes, parity 2 → 3 → 2 node by node: no row from before
+under 2). Lowered: the extra copies go as soon as the last node runs the new parity. Raised: a node still on the old
+parity lets go of a new copy it is sent, so the rows reach the new parity at each node's next full repair sweep, at
+most an hour after the last restart (`oy status`'s `pending_parity_copies` shows the work under way). Redundancy also
+sets the voters: a raise gives the next free seats as members can take them (`promote` for roles).
+
+Rollback of a node: `mv murmur.toml.prev murmur.toml` and restart it.
+
+### The release after release-8 (Murmur's config in two places)
+
+Node by node, as always: `oy-deploy update NODE --binary OY` (Murmur a978301, wire 2 as release-8's de294fe). The node
+keeps its `murmur.toml` of release-8 (every table listed, the stray schemas in it, `voters = 3`): the new oy reads it
+as before, and registers the same schemas from its code. Then, once every node runs it, `oy-deploy murmur NODE` node
+by node writes the new form (Oy's lean list, `redundancy`): the same mesh to Murmur, no copy moves. Rollback: the
+file first (`murmur.toml.prev`: the oy of release-8 does not read `[tables] default`), then the binary (`oy.prev`).
 
 ### apps
 
