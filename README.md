@@ -12,7 +12,7 @@ one node, and add nodes around the world later without changing the app: they sh
 [Murmur](https://github.com/chriopter/murmur). [Yo](https://github.com/YoAgain/yo) runs
 on Oy.
 
-<p align="center"><img src="dev/img/world.svg?v=1" width="800" alt="A world map with Oy nodes in Chicago, Frankfurt and Tokyo, linked as one mesh, and a dashed new node joining near Sydney. Alice in Europe talks to the Frankfurt node, Bob in East Asia to the Tokyo node. Their messages are end-to-end encrypted: the servers only see sealed envelopes."></p>
+<p align="center"><img src="dev/img/world.svg?v=2" width="800" alt="A world map with Oy nodes in Chicago, Frankfurt and Tokyo, linked as one mesh, and a dashed new node joining near Sydney. A message from Alice in Europe goes to the Frankfurt node, along the mesh to the Tokyo node, and on to Bob in East Asia. It is end-to-end encrypted: the nodes carry sealed envelopes they cannot read."></p>
 
 - 🔒 **End-to-end encrypted** with libsignal, the library inside Signal. The servers store messages they cannot read.
 - 🌍 **One node or a mesh:** nodes share one database through [Murmur](https://github.com/chriopter/murmur), so each
@@ -24,7 +24,7 @@ on Oy.
 
 ## How a message travels
 
-<p align="center"><img src="dev/img/journey.svg?v=2" width="532" alt="A message's journey and what each hop sees. 1 Alice's phone encrypts it with libsignal and sees everything. 2 Cloudflare passes on a sealed request and sees only IP, time and size. 3 The nearest node stores a sealed envelope; it sees Bob's inbox and the size, not who sent it. 4 Murmur keeps a copy in a second zone, the same sealed bytes. 5 Bob's nearest node holds it and wakes his phone. 6 Bob's phone decrypts it and sees the message from Alice."></p>
+<p align="center"><img src="dev/img/journey.svg?v=3" width="532" alt="A message's journey and what each hop sees. 1 Alice's phone encrypts it with libsignal and sees everything. 2 Cloudflare passes on a sealed request and sees IP, time and size, not what is inside. 3 The nearest node stores a sealed envelope; it sees Bob's inbox, the size, the sender's IP and the time, not which account sent it, and keeps the envelope and its time, never the IP. 4 Murmur keeps a copy in a second zone: the same row, Bob's inbox, time and size, no IP, no sender. 5 Bob's nearest node holds it and wakes his phone; it sees Bob's inbox, time, size and Bob's IP, and deletes it once Bob has it, within 30 days. 6 Bob's phone decrypts it and sees the message and that Alice sent it."></p>
 
 Every hop sees only what it needs to pass the message on; only Bob's phone can read it.
 

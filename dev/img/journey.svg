@@ -1,66 +1,73 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 532 562" width="532" height="562" font-family="Inter, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="A message's journey and what each hop sees. 1 Alice's phone encrypts it with libsignal and sees everything. 2 Cloudflare passes on a sealed request and sees only IP, time and size. 3 The nearest node stores a sealed envelope; it sees Bob's inbox and the size, not who sent it. 4 Murmur keeps a copy in a second zone, the same sealed bytes. 5 Bob's nearest node holds it and wakes his phone. 6 Bob's phone decrypts it and sees the message from Alice.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 532 656" width="532" height="656" font-family="Inter, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="A message's journey and what each hop sees. 1 Alice's phone encrypts it with libsignal and sees everything. 2 Cloudflare passes on a sealed request and sees IP, time and size, not what is inside. 3 The nearest node stores a sealed envelope; it sees Bob's inbox, the size, the sender's IP and the time, not which account sent it, and keeps the envelope and its time, never the IP. 4 Murmur keeps a copy in a second zone: the same row, Bob's inbox, time and size, no IP, no sender. 5 Bob's nearest node holds it and wakes his phone; it sees Bob's inbox, time, size and Bob's IP, and deletes it once Bob has it, within 30 days. 6 Bob's phone decrypts it and sees the message and that Alice sent it.">
 <style>
 .land{fill:#e9eef4} .mesh{stroke:#c58a2c;stroke-width:2.5;fill:none} .grow{stroke:#c58a2c;stroke-width:2;stroke-dasharray:5 5;fill:none}
 .node{fill:#eef3f8;stroke:#3f7cab;stroke-width:3} .dot{fill:#3f7cab} .new{fill:none;stroke:#3f7cab;stroke-width:2;stroke-dasharray:4 4}
 .city{font-size:15px;font-weight:700;fill:#1d1824;paint-order:stroke;stroke:#ffffff;stroke-width:4px;stroke-linejoin:round}
 .hint{font-size:13px;font-weight:700;fill:#3f7cab;paint-order:stroke;stroke:#ffffff;stroke-width:4px;stroke-linejoin:round}
 .phone{fill:#efe6fa;stroke:#8a5cc4;stroke-width:2.5} .screen{fill:#8a5cc4} .who{font-size:15px;font-weight:700;fill:#8a5cc4;paint-order:stroke;stroke:#ffffff;stroke-width:4px;stroke-linejoin:round}
-.near{stroke:#8a5cc4;stroke-width:2.5;fill:none} .e2e{stroke:#2d7a4f;stroke-width:3;stroke-dasharray:2 7;stroke-linecap:round;fill:none}
+.route{stroke:#2d7a4f;stroke-width:3.5;stroke-dasharray:9 6;stroke-linecap:round;fill:none} .env{fill:#ffffff;stroke:#2d7a4f;stroke-width:2.5;stroke-linejoin:round}
 .lockb{fill:#2d7a4f} .locks{fill:none;stroke:#2d7a4f;stroke-width:3} .e2et{font-size:15px;font-weight:700;fill:#2d7a4f;paint-order:stroke;stroke:#ffffff;stroke-width:4px;stroke-linejoin:round}
 .e2es{font-size:13px;fill:#4a4258;paint-order:stroke;stroke:#ffffff;stroke-width:4px;stroke-linejoin:round}
 .card{fill:#f6f8fa;stroke:#c9c2d6;stroke-width:1.5} .cardo{fill:#efe6fa;stroke:#8a5cc4;stroke-width:2} .cardn{fill:#eef3f8;stroke:#3f7cab;stroke-width:2}
 .cardc{fill:#ffffff;stroke:#c9c2d6;stroke-width:2} .cardz{fill:#f8ecd6;stroke:#c58a2c;stroke-width:2}
 .num{fill:#1d1824} .numt{font-size:13px;font-weight:700;fill:#ffffff} .h{font-size:18px;font-weight:700;fill:#1d1824}
-.s{font-size:15px;fill:#4a4258} .see{font-size:15px;font-weight:700;fill:#c58a2c} .arr{stroke:#c58a2c;stroke-width:3;fill:none} .fa{fill:#c58a2c}
+.s{font-size:15px;fill:#4a4258} .see{font-size:15px;font-weight:700;fill:#c58a2c} .keep{font-size:15px;font-weight:700;fill:#3f7cab} .arr{stroke:#c58a2c;stroke-width:3;fill:none} .fa{fill:#c58a2c}
 @media (prefers-color-scheme: dark) {
 .land{fill:#1b2330} .mesh,.grow,.arr{stroke:#e3a84c} .fa,.see{fill:#e3a84c}
 .node{fill:#1f2a38;stroke:#6fa8d0} .dot{fill:#6fa8d0} .new{stroke:#6fa8d0}
 .city{fill:#ece6f3;stroke:#0d1117} .hint{fill:#6fa8d0;stroke:#0d1117}
-.phone{fill:#2b2238;stroke:#c79bf0} .screen{fill:#c79bf0} .who{fill:#c79bf0;stroke:#0d1117} .near{stroke:#c79bf0}
-.e2e{stroke:#6cc28e} .lockb{fill:#6cc28e} .locks{stroke:#6cc28e} .e2et{fill:#6cc28e;stroke:#0d1117} .e2es{fill:#bdb3cc;stroke:#0d1117}
+.phone{fill:#2b2238;stroke:#c79bf0} .screen{fill:#c79bf0} .who{fill:#c79bf0;stroke:#0d1117}
+.route{stroke:#6cc28e} .env{fill:#0d1117;stroke:#6cc28e} .lockb{fill:#6cc28e} .locks{stroke:#6cc28e} .e2et{fill:#6cc28e;stroke:#0d1117} .e2es{fill:#bdb3cc;stroke:#0d1117}
 .card{fill:#0d1117;stroke:#3d3550} .cardo{fill:#2b2238;stroke:#c79bf0} .cardn{fill:#1f2a38;stroke:#6fa8d0} .cardc{fill:#241e2e;stroke:#5a5070}
-.cardz{fill:#3b2e1c;stroke:#e3a84c} .num{fill:#ece6f3} .numt{fill:#0d1117} .h{fill:#ece6f3} .s{fill:#bdb3cc} }
+.cardz{fill:#3b2e1c;stroke:#e3a84c} .num{fill:#ece6f3} .numt{fill:#0d1117} .h{fill:#ece6f3} .s{fill:#bdb3cc} .keep{fill:#6fa8d0} }
 </style>
 <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" class="fa"/></marker></defs>
-<rect class="cardo" x="10" y="10" width="236" height="150" rx="12"/>
+<rect class="cardo" x="10" y="10" width="236" height="141" rx="12"/>
 <circle class="num" cx="34" cy="36" r="12"/><text class="numt" x="34" y="41" text-anchor="middle">1</text>
 <text class="h" x="54" y="42">Alice's phone</text>
 <text class="s" x="26" y="76">encrypts it (libsignal, PQXDH)</text>
-<text class="see" x="26" y="114">👁 sees everything:</text>
-<text class="see" x="26" y="136">she wrote it</text>
-<line class="arr" x1="248" y1="85.0" x2="282" y2="85.0" marker-end="url(#a)"/>
-<rect class="cardc" x="286" y="10" width="236" height="150" rx="12"/>
+<text class="see" x="26" y="108">👁 sees everything:</text>
+<text class="see" x="26" y="129">she wrote it</text>
+<line class="arr" x1="248" y1="80.5" x2="282" y2="80.5" marker-end="url(#a)"/>
+<rect class="cardc" x="286" y="10" width="236" height="141" rx="12"/>
 <circle class="num" cx="310" cy="36" r="12"/><text class="numt" x="310" y="41" text-anchor="middle">2</text>
 <text class="h" x="330" y="42">Cloudflare</text>
 <text class="s" x="302" y="76">passes on a sealed request</text>
-<text class="see" x="302" y="114">👁 sees only IP, time,</text>
-<text class="see" x="302" y="136">size (OHTTP)</text>
-<line class="arr" x1="404.0" y1="162" x2="404.0" y2="202" marker-end="url(#a)"/>
-<rect class="cardn" x="286" y="206" width="236" height="150" rx="12"/>
-<circle class="num" cx="310" cy="232" r="12"/><text class="numt" x="310" y="237" text-anchor="middle">3</text>
-<text class="h" x="330" y="238">Nearest node</text>
-<text class="s" x="302" y="272">stores a sealed envelope</text>
-<text class="see" x="302" y="310">👁 sees Bob's inbox, size;</text>
-<text class="see" x="302" y="332">not who sent it</text>
-<line class="arr" x1="284" y1="281.0" x2="250" y2="281.0" marker-end="url(#a)"/>
-<rect class="cardz" x="10" y="206" width="236" height="150" rx="12"/>
-<circle class="num" cx="34" cy="232" r="12"/><text class="numt" x="34" y="237" text-anchor="middle">4</text>
-<text class="h" x="54" y="238">Second zone</text>
-<text class="s" x="26" y="272">Murmur keeps a copy</text>
-<text class="see" x="26" y="310">👁 sees the same</text>
-<text class="see" x="26" y="332">sealed bytes</text>
-<line class="arr" x1="128.0" y1="358" x2="128.0" y2="398" marker-end="url(#a)"/>
-<rect class="cardn" x="10" y="402" width="236" height="150" rx="12"/>
-<circle class="num" cx="34" cy="428" r="12"/><text class="numt" x="34" y="433" text-anchor="middle">5</text>
-<text class="h" x="54" y="434">Bob's nearest node</text>
-<text class="s" x="26" y="468">holds it, wakes his phone</text>
-<text class="see" x="26" y="506">👁 sees Bob's inbox,</text>
-<text class="see" x="26" y="528">time, size</text>
-<line class="arr" x1="248" y1="477.0" x2="282" y2="477.0" marker-end="url(#a)"/>
-<rect class="cardo" x="286" y="402" width="236" height="150" rx="12"/>
-<circle class="num" cx="310" cy="428" r="12"/><text class="numt" x="310" y="433" text-anchor="middle">6</text>
-<text class="h" x="330" y="434">Bob's phone</text>
-<text class="s" x="302" y="468">decrypts it (libsignal)</text>
-<text class="see" x="302" y="506">👁 sees the message,</text>
-<text class="see" x="302" y="528">from Alice</text>
+<text class="see" x="302" y="108">👁 sees IP, time, size;</text>
+<text class="see" x="302" y="129">not what's inside (OHTTP)</text>
+<line class="arr" x1="404.0" y1="153" x2="404.0" y2="193" marker-end="url(#a)"/>
+<rect class="cardn" x="286" y="197" width="236" height="212" rx="12"/>
+<circle class="num" cx="310" cy="223" r="12"/><text class="numt" x="310" y="228" text-anchor="middle">3</text>
+<text class="h" x="330" y="229">Nearest node</text>
+<text class="s" x="302" y="263">stores a sealed envelope</text>
+<text class="see" x="302" y="295">👁 sees Bob's inbox, size,</text>
+<text class="see" x="302" y="316">the sender's IP and time;</text>
+<text class="see" x="302" y="337">not which account sent it</text>
+<text class="keep" x="302" y="366">💾 keeps envelope + time;</text>
+<text class="keep" x="302" y="387">the IP is never stored</text>
+<line class="arr" x1="284" y1="303.0" x2="250" y2="303.0" marker-end="url(#a)"/>
+<rect class="cardz" x="10" y="197" width="236" height="212" rx="12"/>
+<circle class="num" cx="34" cy="223" r="12"/><text class="numt" x="34" y="228" text-anchor="middle">4</text>
+<text class="h" x="54" y="229">Second zone</text>
+<text class="s" x="26" y="263">Murmur keeps a copy</text>
+<text class="see" x="26" y="295">👁 sees the stored row:</text>
+<text class="see" x="26" y="316">Bob's inbox, time, size</text>
+<text class="keep" x="26" y="345">💾 keeps the same row:</text>
+<text class="keep" x="26" y="366">no IP, no sender</text>
+<line class="arr" x1="128.0" y1="411" x2="128.0" y2="451" marker-end="url(#a)"/>
+<rect class="cardn" x="10" y="455" width="236" height="191" rx="12"/>
+<circle class="num" cx="34" cy="481" r="12"/><text class="numt" x="34" y="486" text-anchor="middle">5</text>
+<text class="h" x="54" y="487">Bob's nearest node</text>
+<text class="s" x="26" y="521">holds it, wakes his phone</text>
+<text class="see" x="26" y="553">👁 sees Bob's inbox, time,</text>
+<text class="see" x="26" y="574">size, and Bob's IP</text>
+<text class="keep" x="26" y="603">💾 deletes it once Bob</text>
+<text class="keep" x="26" y="624">has it (≤ 30 days)</text>
+<line class="arr" x1="248" y1="550.5" x2="282" y2="550.5" marker-end="url(#a)"/>
+<rect class="cardo" x="286" y="455" width="236" height="191" rx="12"/>
+<circle class="num" cx="310" cy="481" r="12"/><text class="numt" x="310" y="486" text-anchor="middle">6</text>
+<text class="h" x="330" y="487">Bob's phone</text>
+<text class="s" x="302" y="521">decrypts it (libsignal)</text>
+<text class="see" x="302" y="553">👁 sees the message,</text>
+<text class="see" x="302" y="574">and that Alice sent it</text>
 </svg>
