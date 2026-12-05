@@ -36,7 +36,8 @@ Who sees what:
 
 ## Data
 
-[`murmur.toml`](murmur.toml) lists the stray and the local tables; every other table is synced
+[`murmur.toml`](murmur.toml), built into `oy`, lists the stray and the local tables; every other table is synced (a
+server's own murmur.toml holds only its node and mesh)
 ([Murmur's modes](https://github.com/chriopter/murmur#modes-per-table)). The stray tables' schemas are Oy's code,
 their copies follow `redundancy` (the operator's to change: OPERATING.md, Murmur's config):
 
@@ -261,8 +262,9 @@ with the static `oy` binary, and apps pin it; `release-N` is what runs on Yo's n
 Every pin has a watcher. [Dependabot](.github/dependabot.yml) opens weekly PRs (one per ecosystem for minor and patch
 releases, one per major); [watch-pins.yml](.github/workflows/watch-pins.yml) runs
 [dev/watch-pins.py](dev/watch-pins.py) every hour (and by hand). A new Murmur release (its newest `vX.Y.Z` tag): a PR
-`pins/murmur` of its own, Test started on it, and auto-merge on: it merges itself (squash) once Test's jobs pass, which
-main requires of a merge (ruleset "Tests before a merge"; an admin's own push bypasses it). Everything else that
+`pins/murmur` of its own, auto-merge on and its Test run approved by the workflow: it merges itself (squash) once
+Test's jobs pass, which main
+requires of a merge (ruleset "Tests before a merge"; an admin's own push bypasses it). Everything else that
 moved: one PR `pins/auto` with Test started, merged by a person with **Squash and merge**. Main takes signed commits
 and a linear history only; GitHub signs the squash. Cargo.toml and Cargo.lock always name one Murmur tag and its
 commit: every build is reproducible, and the newest release follows within the hour.
