@@ -1363,38 +1363,6 @@ async fn a_users_requests_of_an_hour_reach_every_node_after_it() {
     assert_eq!((0..3).map(|at| request(at, hour)).collect::<Vec<_>>(), [None, None, None], "the running hour: not yet");
 }
 
-/// A node of an older release writes nothing into the mesh's statistics; run as this one, its groups from before
-/// come into the mesh's once, with their installs and uuids, and the reports it queued meanwhile not a second time.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_nodes_problems_from_before_come_into_the_meshs_once() {
-    let mut cluster = MurmCluster::start_full(false, false, true, Some(2)).await;
-    let client = reqwest::Client::new();
-    let install = "0123456789abcdef0123456789abcdef";
-    for (i, uuid) in [(1, "a"), (2, "b"), (2, "c")] {
-        let body = serde_json::json!({"uuid": format!("6f1c2a5e-0000-4000-8000-00000000000{uuid}"),
-            "app": "ios/202612050000", "os": "26.1", "model": "iPhone", "domain": "Test", "code": "7", "place": "A.swift:1"});
-        let post = client.post(format!("{}{}", cluster.urls[i], api::HELP_ERROR)).header(api::HEADER_INSTALL, install);
-        assert_eq!(post.body(body.to_string()).send().await.unwrap().status(), 204);
-    }
-    let reports = |c: &MurmCluster, at: usize| -> i64 {
-        c.db(at, "app").query_row("SELECT coalesce(sum(count), 0) FROM mesh_diag", [], |r| r.get(0)).unwrap_or(-1)
-    };
-    wait_for("node 1's report in the mesh", Duration::from_secs(30), || reports(&cluster, 0) == 1).await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(reports(&cluster, 0), 1, "node 2's not, while it writes nothing");
-    cluster.kill(2);
-    cluster.quiet = None;
-    cluster.restart(2).await;
-    wait_for("node 2's group from before in the mesh's", Duration::from_secs(30), || reports(&cluster, 0) == 3).await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(reports(&cluster, 0), 3, "its two reports once, its queue not again");
-    let count =
-        |sql: &str, db: &str, at: usize| -> i64 { cluster.db(at, db).query_row(sql, [], |r| r.get(0)).unwrap() };
-    assert_eq!(count("SELECT count(*) FROM mesh_diag_seen", "app", 0), 3, "three uuids");
-    assert_eq!(count("SELECT count(*) FROM diag_pending", "local", 2), 0, "node 2's queue in its group from before");
-    assert_eq!(count("SELECT count(*) FROM mesh_diag_backfill WHERE node = 'hub-2' AND signature = ''", "app", 0), 1);
-}
-
 /// A node down (no leave): new photos still go up on the others, whichever node their id hashes to, and come down
 /// from another; the same upload again is still 409.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

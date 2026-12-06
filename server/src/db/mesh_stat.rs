@@ -116,8 +116,8 @@ struct Flush {
 
 impl Db {
     /// This node's counters, minutes and reports into the mesh's tables (see the module). `full` (at start and every
-    /// hour): the last `MESH_DAYS` days by the hour, the days before by the day, the groups from before the mesh's
-    /// (once per node), and on the leader the groups past their time; else the last two hours. Returns the rows
+    /// hour): the last `MESH_DAYS` days by the hour, the days before by the day, and on the leader the groups past their
+    /// time; else the last two hours. Returns the rows
     /// written. Standalone, or before the mesh's schema has the tables: nothing.
     pub async fn flush_mesh(&self, now: u64, full: bool) -> rusqlite::Result<usize> {
         let Some(m) = &self.murm else { return Ok(0) };
@@ -125,9 +125,6 @@ impl Db {
             return Ok(0);
         }
         let node = m.node_id().to_owned();
-        if full {
-            self.backfill_diag(&node).await?;
-        }
         let flush = self.mesh_rows(&node, now, full)?;
         let written = flush.statements.len();
         for chunk in flush.statements.chunks(PER_BATCH) {
@@ -328,10 +325,8 @@ impl Db {
                 out.statements.push(statement(DEVICE_UPSERT, params![id, app, version, day, ohttp])?);
             }
         }
-        // The reports taken since, into the mesh's groups (none while the groups from before are not all in).
-        if !self.backfill_left(&conn, node)? {
-            self.report_rows(&conn, &mut out)?;
-        }
+        // The reports taken since, into the mesh's groups.
+        self.report_rows(&conn, &mut out)?;
         Ok(out)
     }
 
@@ -449,131 +444,6 @@ impl Db {
             out.reports_through = Some(seq);
         }
         Ok(())
-    }
-
-    /// Whether this node's groups from before are not all in the mesh's yet (`backfill_diag`: its row with no
-    /// signature says they are).
-    fn backfill_left(&self, conn: &Connection, node: &str) -> rusqlite::Result<bool> {
-        conn.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM mesh_diag_backfill WHERE node = ?1 AND signature = '')",
-            [node],
-            |r| r.get(0),
-        )
-    }
-
-    /// This node's groups from before the mesh's (its local diag, with their builds, installs, uuids and done marks)
-    /// into the mesh's, once: each group once (`mesh_diag_backfill`, a retry adds nothing twice), then the node's row
-    /// with no signature (all in). Its queue's reports up to then are in them, so they go; later ones are added from
-    /// the queue (`report_rows`).
-    async fn backfill_diag(&self, node: &str) -> rusqlite::Result<()> {
-        let Some(m) = &self.murm else { return Ok(()) };
-        type Group =
-            (i64, String, String, i64, i64, i64, String, String, String, String, bool, Option<String>, Option<i64>);
-        let (groups, through, mut batch) = {
-            let conn = self.conn();
-            if !self.backfill_left(&conn, node)? {
-                return Ok(());
-            }
-            let through: i64 =
-                conn.query_row("SELECT coalesce(max(seq), 0) FROM local.diag_pending", [], |r| r.get(0))?;
-            let groups: Vec<Group> = conn
-                .prepare(
-                    "SELECT id,kind,signature,count,first_seen,last_seen,app,os,model,payload,done,done_builds,done_at
-                     FROM local.diag d WHERE NOT EXISTS
-                     (SELECT 1 FROM mesh_diag_backfill b WHERE b.node = ?1 AND b.signature = d.signature)",
-                )?
-                .query_map([node], |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                        r.get(7)?,
-                        r.get(8)?,
-                        r.get(9)?,
-                        r.get(10)?,
-                        r.get(11)?,
-                        r.get(12)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<_>>()?;
-            let mut batch: Vec<Vec<Statement>> = Vec::new();
-            for (id, kind, signature, count, first, last, app, os, model, payload, done, builds, done_at) in &groups {
-                // Each statement only while this node's group is not in yet: a retry after a failed batch adds nothing twice.
-                const NEW: &str = "NOT EXISTS (SELECT 1 FROM mesh_diag_backfill WHERE node = ?1 AND signature = ?2)";
-                let mut group = vec![statement(
-                    &format!(
-                        "INSERT INTO mesh_diag(signature,kind,count,first_seen,last_seen,app,os,model,payload,done,
-                         done_builds,done_at) SELECT ?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13 WHERE {NEW}
-                         ON CONFLICT(signature) DO UPDATE SET count = count + excluded.count,
-                         first_seen = min(first_seen, excluded.first_seen), last_seen = max(last_seen, excluded.last_seen),
-                         done = CASE WHEN done_builds IS NULL AND excluded.done_builds IS NOT NULL THEN excluded.done ELSE done END,
-                         done_at = CASE WHEN done_builds IS NULL AND excluded.done_builds IS NOT NULL THEN excluded.done_at ELSE done_at END,
-                         done_builds = coalesce(done_builds, excluded.done_builds)"
-                    ),
-                    params![node, signature, kind, count, first, last, app, os, model, payload, done, builds, done_at],
-                )?];
-                let builds: Vec<(String, i64, i64)> = conn
-                    .prepare("SELECT app, count, last_seen FROM local.diag_build WHERE diagnostic_id = ?1")?
-                    .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                    .collect::<rusqlite::Result<_>>()?;
-                for (app, n, seen) in builds {
-                    group.push(statement(
-                        &format!(
-                            "INSERT INTO mesh_diag_build(signature,app,count,last_seen) SELECT ?2,?3,?4,?5 WHERE {NEW}
-                             ON CONFLICT(signature,app) DO UPDATE SET count = count + excluded.count,
-                             last_seen = max(last_seen, excluded.last_seen)"
-                        ),
-                        params![node, signature, app, n, seen],
-                    )?);
-                }
-                let installs: Vec<(Vec<u8>, i64, Option<i64>)> = conn
-                    .prepare("SELECT install, day, at FROM local.diag_install WHERE diagnostic_id = ?1")?
-                    .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                    .collect::<rusqlite::Result<_>>()?;
-                for (install, day, at) in installs {
-                    group.push(statement(
-                        &format!(
-                            "INSERT INTO mesh_diag_install(signature,install,day,at) SELECT ?2,?3,?4,?5 WHERE {NEW}
-                             ON CONFLICT(signature,install,day) DO UPDATE SET at = max(coalesce(at, 0), coalesce(excluded.at, 0))"
-                        ),
-                        params![node, signature, install, day, at],
-                    )?);
-                }
-                let uuids: Vec<String> = conn
-                    .prepare("SELECT uuid FROM local.diag_seen WHERE diagnostic_id = ?1")?
-                    .query_map([id], |r| r.get(0))?
-                    .collect::<rusqlite::Result<_>>()?;
-                for uuid in uuids {
-                    group.push(statement(
-                        "INSERT OR IGNORE INTO mesh_diag_seen(uuid,signature) VALUES(?1,?2)",
-                        params![uuid, signature],
-                    )?);
-                }
-                group.push(statement(
-                    "INSERT OR IGNORE INTO mesh_diag_backfill(node,signature) VALUES(?1,?2)",
-                    params![node, signature],
-                )?);
-                batch.push(group);
-            }
-            (groups, through, batch)
-        };
-        // A group's statements stay in one transaction; transactions of up to PER_BATCH statements.
-        let mut pending: Vec<Statement> = Vec::new();
-        for group in batch.drain(..) {
-            if !pending.is_empty() && pending.len() + group.len() > PER_BATCH {
-                m.batch(std::mem::take(&mut pending)).await?;
-            }
-            pending.extend(group);
-        }
-        pending
-            .push(statement("INSERT OR IGNORE INTO mesh_diag_backfill(node,signature) VALUES(?1,'')", params![node])?);
-        m.batch(pending).await?;
-        eprintln!("oy: {} problem groups of this node into the mesh's", groups.len());
-        self.local_write(|tx| tx.execute("DELETE FROM local.diag_pending WHERE seq <= ?1", [through]).map(drop))
     }
 
     /// The leader's: groups not reported for `DIAGNOSTICS_KEPT_DAYS` go, with their builds, installs and uuids, as

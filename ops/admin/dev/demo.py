@@ -630,6 +630,33 @@ class FakeLive:
         return False
 
 
+def level_rows(hub, state, now):
+    """(metric, hour, value) for the hubs' levels from the demo's JSON files in `state` for `hub`; none past this hour."""
+    H, D = 3600 * 1000, 86400 * 1000
+
+    def load(name):
+        try:
+            with open(os.path.join(state, name)) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+
+    out = []
+    for day, n in (load("active-days.json").get(hub) or {}).items():
+        if day.isdigit() and isinstance(n, int):
+            out.append(("active-24h", (int(day) + 1) * D, n))
+    queue = load("queue.json").get(hub) or {}
+    for slots, at in ((queue.get("hours") or {}, lambda k: k + 1), (queue.get("days") or {}, lambda k: (k + 1) * D)):
+        for key, value in slots.items():
+            if key.isdigit() and isinstance(value, list) and len(value) == 2:
+                out += [("queue-envelopes", at(int(key)), value[0]), ("queue-media-bytes", at(int(key)), value[1])]
+    for point in load("problems-open.json").get(hub) or []:
+        if isinstance(point, dict) and isinstance(point.get("t"), int):
+            hour = point["t"] // H + 1
+            out += [("open-errors", hour, point.get("errors_open", 0)), ("open-crashes", hour, point.get("crashes_open", 0))]
+    return [(k, h, int(v or 0)) for k, h, v in out if h <= now // H]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--demo", action="store_true", help="required: serve without Access or login, fake data only")
@@ -708,11 +735,10 @@ def main():
         return [yos, yos * rng.randint(60_000, 140_000)]
     write("queue.json", {"live": {"hours": {str(h): queue_at(h) for h in range(now // HOUR - 47, now // HOUR)},
                                   "days": {str(d): queue_at(d) for d in range(today - 30, today)}}})
-    # The active users and the queue into the hubs' levels, as migrate_levels.py brought the JSON of before.
-    import migrate_levels  # noqa: E402
+    # The active users and the queue into the hubs' levels (`level_rows`).
     for hub_name, path in paths.items():
         with sqlite3.connect(path) as db:
-            db.executemany("INSERT OR IGNORE INTO stat(metric,hour,value) VALUES (?, ?, ?)", migrate_levels.rows(hub_name, state, now))
+            db.executemany("INSERT OR IGNORE INTO stat(metric,hour,value) VALUES (?, ?, ?)", level_rows(hub_name, state, now))
             # Active accounts (seen within 48 hours), sampled hourly for the last five days: the line starts when data does.
             db.executemany("INSERT OR IGNORE INTO stat(metric,hour,value) VALUES ('active-48h', ?, ?)",
                            [(h, int(args.users * (0.5 + 0.1 * math.sin(h / 9)) + (h - now // HOUR))) for h in range(now // HOUR - 119, now // HOUR + 1)])

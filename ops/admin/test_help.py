@@ -164,29 +164,6 @@ class HelpTests(unittest.TestCase):
             self.assertEqual(request.data,"reply 🎨".encode())
             self.assertEqual(request.get_header("Yo-admin-token"),"test-token")
 
-    def test_done_import_keeps_ids_and_is_repeatable(self):
-        import json
-        migration = load("migrate_support_done")
-        with tempfile.TemporaryDirectory() as directory:
-            path = str(Path(directory) / "hub.sqlite")
-            done = Path(directory) / "done.json"
-            done.write_text(json.dumps(["dev:3","dev:4","live:5","dev:r123"]))
-            with sqlite3.connect(path) as db:
-                db.executescript("CREATE TABLE todos(id INTEGER,text TEXT,done_at INTEGER);"
-                    "CREATE TABLE support(id INTEGER,from_team INTEGER,read_at INTEGER);"
-                    "INSERT INTO todos VALUES(3,'task',NULL),(5,'other hub',NULL);"
-                    "INSERT INTO support VALUES(4,0,NULL),(4,1,NULL);")
-            migration.migrate("dev",path,str(done))
-            with sqlite3.connect(path) as db:
-                first = db.execute("SELECT done_at FROM todos WHERE id=3").fetchone()[0]
-                self.assertIsNotNone(first)
-                self.assertIsNone(db.execute("SELECT done_at FROM todos WHERE id=5").fetchone()[0])
-                self.assertIsNotNone(db.execute("SELECT read_at FROM support WHERE from_team=0").fetchone()[0])
-                self.assertIsNone(db.execute("SELECT read_at FROM support WHERE from_team=1").fetchone()[0])
-            migration.migrate("dev",path,str(done))
-            with sqlite3.connect(path) as db:
-                self.assertEqual(db.execute("SELECT done_at FROM todos WHERE id=3").fetchone()[0],first)
-
 
 class ReservedTests(unittest.TestCase):
     def setUp(self):

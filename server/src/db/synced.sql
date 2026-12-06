@@ -276,7 +276,8 @@ CREATE TABLE IF NOT EXISTS device_seen (
     seen_day INTEGER NOT NULL,
     ohttp_day INTEGER
 ) WITHOUT ROWID;
--- A node's groups from before the mesh's (its local diag), each added once (`backfill_diag`).
+-- No longer written (the backfill of every node's diag of before is done). Kept while a node of v0.2.2 may run,
+-- which still reads it; drop after that (migrations).
 CREATE TABLE IF NOT EXISTS mesh_diag_backfill (
     node TEXT NOT NULL,
     signature TEXT NOT NULL,
