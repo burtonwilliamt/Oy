@@ -1,6 +1,6 @@
-//! Remove after the cutoff (#20): the one-time migration of an account from before the vault (backup v3) into the
-//! vault (spec 2.6), and the deletion of its backup v3 record afterwards. Remove when no app from before the vault is
-//! left (`YO_MIN_APP` at or above the first build with the vault) and every account has a vault.
+//! The one-time migration of an account from before the vault (backup v3) into the vault (spec 2.6), and the deletion
+//! of its backup v3 record afterwards. Kept permanently: migrates local data (the account secret, the recovery key
+//! this device holds) of an install from before the vault, whenever it updates.
 
 use crate::vault::{sign_roster, vault_error, Held, Identity};
 use crate::*;

@@ -95,9 +95,6 @@ const SIGN_AHEAD_MS: u64 = 60 * 1000;
 const SEEN: usize = 2000;
 /// Messages kept per contact to resend when a decryption error names one, and decryption errors due at most (3.2).
 const KEPT_FOR_RESEND: usize = 64;
-/// Saves from before multi-device (sent messages without their devices, received ids without the sending device)
-/// are read until 1 March 2027 (UTC); a device not opened since starts those afresh. Remove the fallbacks then.
-pub(crate) const LEGACY_UNTIL_MS: u64 = 1_803_859_200_000;
 /// A sender certificate holds a day at the hub (spec 4.1); used for an hour less by this device's own clock.
 const CERTIFICATE_USED_MS: u64 = 23 * 3600 * 1000;
 
@@ -1642,18 +1639,15 @@ impl<C: AppContent> Client<C> {
                 }
                 self.state.siblings = devices;
             } else {
-                let wall = self.wall();
                 let contact = self.state.contacts.get_mut(user).expect("pinned");
-                // Saves from before multi-device keep no devices per sent message: theirs are the device known now.
-                // Until LEGACY_UNTIL_MS, after which no such save is left (remove then).
-                if wall < LEGACY_UNTIL_MS {
-                    for plain in contact.sent.iter() {
-                        if let Ok(message) = Message::<C>::decode(plain) {
-                            contact
-                                .sent_devices
-                                .entry(message.sent_at_ms)
-                                .or_insert_with(|| contact.devices.iter().map(|d| d.key).collect());
-                        }
+                // Kept permanently (a migration of local data): saves from before multi-device keep no devices per
+                // sent message; theirs are the devices known now.
+                for plain in contact.sent.iter() {
+                    if let Ok(message) = Message::<C>::decode(plain) {
+                        contact
+                            .sent_devices
+                            .entry(message.sent_at_ms)
+                            .or_insert_with(|| contact.devices.iter().map(|d| d.key).collect());
                     }
                 }
                 if !contact.devices.is_empty() && !added.is_empty() {

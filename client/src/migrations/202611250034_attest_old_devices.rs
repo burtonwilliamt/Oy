@@ -1,6 +1,5 @@
 //! Devices registered before attestation came (8764123, 25.11.2026) are attested once, like a new one at its
-//! registration. Remove once the admin shows no device of a build before attestation; then a device registered
-//! before it is never asked again.
+//! registration. Kept permanently: migrates a device registered before attestation (local state without it).
 
 use crate::state::State;
 use crate::AppContent;

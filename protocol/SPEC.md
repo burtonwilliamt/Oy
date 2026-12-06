@@ -669,6 +669,22 @@ One network of hubs serves several apps. Each app has accounts of its own; apps 
 - **The app's keys.** Each app has its own server certificate under the network's one trust root, with a key id of its own, and its own zkgroup server params. Clients of an app MUST pin its key ids and accept sealed sender certificates (§4.1) only under them, and MUST pin its zkgroup public params (§3.4): another app's sender certificate or group credential does not hold. The trust root, the hub key and the OHTTP key configs are the network's, shared by all apps.
 - **The app's rules.** Name rules (§2.2), limits and quotas (§4.1), totals (accounts, blob bytes: beyond them `507`), retention, push credentials and texts (§4.2), attestation and minimum builds (`426` for that app's older builds) are each app's. Limits by address count per app.
 - **Release cycles.** Apps release independently: a hub MUST speak every protocol version some app's live clients use. A change comes to the hub first and is removed only once every app's minimum builds exclude the clients that need it.
+- **Old clients and old data.** Two rules:
+  - *The hub's compatibility with old clients* (routes, wire formats, keys only older builds use) is removed once `YO_MIN_APP` excludes every build that needs it.
+  - *Migrations of a device's local data* (state, keychain items, saves, the vault from an account of before) are kept permanently, in the client's `migrations/`, so an install of any age can always update. What the hub needs to serve such a migration stays as long as such data can exist, whatever the minimum builds.
+
+  Kept now:
+
+  | Kept | Where | Rule | Goes when |
+  |---|---|---|---|
+  | Direct OyIP routes, hub key, signed answers (`Yo-Nonce`) | hub `ohttp.rs`, `request.rs`; client `hub_signed` | old clients | `YO_MIN_APP` ≥ the first OHTTP builds, then `YO_DIRECT_GONE=1` (§4.1) |
+  | X25519 OHTTP key | hub `ohttp.rs` | old clients | `YO_MIN_APP` ≥ the first ML-KEM-only builds (§4.1) |
+  | `Register` without `attest` (`RegisterLegacy`) | protocol `net/api.rs` | old clients; also a registration saved by a client of before | the hub's: `YO_MIN_APP` ≥ the first builds with `attest`; the client's decoding stays |
+  | One envelope for all devices (no `Yo-Copies`) | hub `mail.rs` | old clients | the next `YO_MIN_APP` raise |
+  | A profile name from clients before profiles | client `receive.rs` | old clients | `YO_MIN_APP` ≥ the first builds without it |
+  | Link v1, safety number v2, backup v3 writes | §2.4, §2.5, §2.3 | old clients | the vault cutoff (§5.2) |
+  | Schemas 1–11 (a hub database from before the mesh) | hub `db/schema.rs` | old hub data | the last such backup expired |
+  | Keychain item v1/v2, state files and rows of before, saves from before multi-device, the old storage key, crash reports as text, devices from before attestation, backup v3 → vault | client `migrations/`, `state.rs`, `statedb/`, `help.rs` | local data | never |
 
 ## 5. Considerations
 ### 5.1 Known limits
@@ -678,7 +694,7 @@ One network of hubs serves several apps. Each app has accounts of its own; apps 
 ### 5.2 Planned
 - Accounts and groups: additional devices (phase 2), username changes or releases, group admins and invite links.
 - Backup v4: bind version, door and user id as AAD, and commit to `K`. With the vault (§2.6) its doors replace backup v3's.
-- Vault cutoff (§2.6): once the apps with it on are past their minimum builds, device auth keys, signed requests and backup v3 go; the hub password and the doors remain.
+- Vault cutoff (§2.6): once the apps with it on are past their minimum builds, backup v3 writes and signed requests of devices whose account has a vault go; the hub password and the doors remain. An install from before the vault updates at any time after it (§4.4): its account is migrated from the device's own state, which needs the first vault write and its hub password without a device signature (proven by the account key's signature in `BoundIdentity`), and reading a backup v3 record stays while an account without a vault has one.
 - Oblivious HTTP (§4.1) for every client; the direct endpoints end at 80 % adoption (#8).
 - Privacy: cover traffic, key transparency and private contact discovery.
 - Abuse: attestation at registration if accounts are made in bulk.

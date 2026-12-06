@@ -1,5 +1,5 @@
 //! The keychain item v1/v2 and the old state files of an install from before the keys were libsignal's: signed in
-//! once, then gone. Remove once every keychain item is v3.
+//! once, then gone. Kept permanently: migrates local data from keychain item v1/v2 and the state files of before.
 use crate::keychain::{Item, ITEM_VERSION};
 use crate::AppContent;
 use crate::{signal::Entries, state::State, Error, Result};

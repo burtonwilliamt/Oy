@@ -547,9 +547,9 @@ impl<C: AppContent> Client<C> {
     /// Whether this plaintext from `user` comes for the first time (the last `SEEN` kept), noting it.
     pub(super) fn first_time(&mut self, user: &str, device: &Key, plaintext: &[u8]) -> bool {
         let id = sha256(&[user.as_bytes(), device, plaintext].concat());
-        // Ids saved before multi-device name no device: read until `LEGACY_UNTIL_MS`.
-        let legacy = (self.wall() < crate::LEGACY_UNTIL_MS).then(|| sha256(&[user.as_bytes(), plaintext].concat()));
-        if self.state.received.contains(&id) || legacy.is_some_and(|legacy| self.state.received.contains(&legacy)) {
+        // Kept permanently (a migration of local data): ids saved before multi-device name no device.
+        let legacy = sha256(&[user.as_bytes(), plaintext].concat());
+        if self.state.received.contains(&id) || self.state.received.contains(&legacy) {
             return false;
         }
         self.state.received.push_back(id);

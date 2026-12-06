@@ -2059,7 +2059,7 @@ impl Db {
         ];
         let is_murm = self.murm.is_some();
         // The devices as the whole mesh saw them where it has them (`device_seen`), else as this hub did.
-        let devices = if is_murm && self.has_device_seen()? { mesh_stat::MESH_DEVICES } else { "account_device" };
+        let devices = if is_murm && self.has_mesh_tables()? { mesh_stat::MESH_DEVICES } else { "account_device" };
         let on_devices = |sql: &str| sql.replace("FROM account_device", &format!("FROM {devices}"));
         let others: Vec<(&str, String)> = if problems_only {
             vec![]

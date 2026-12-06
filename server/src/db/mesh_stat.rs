@@ -90,14 +90,6 @@ fn counters(alias: &str) -> String {
 }
 
 /// Whether the mesh has `device_seen` (`conn`: the hub's, its lock held).
-pub(crate) fn has_device_seen(conn: &Connection) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT count(*) = 1 FROM synchronized.sqlite_schema WHERE type = 'table' AND name = 'device_seen'",
-        [],
-        |r| r.get(0),
-    )
-}
-
 fn upsert_hour(node: &str, metric: &str, key: &str, hour: i64, value: i64) -> rusqlite::Result<Statement> {
     statement(
         "INSERT INTO stat_mesh(node,hour,metric,key,value) VALUES(?1,?2,?3,?4,?5)
@@ -141,11 +133,6 @@ impl Db {
         Ok(written)
     }
 
-    /// Whether the mesh has `device_seen` (a release from before has not).
-    pub(crate) fn has_device_seen(&self) -> rusqlite::Result<bool> {
-        has_device_seen(&self.conn())
-    }
-
     /// The leader: the request counts of accounts that are gone (as each node's local ones go with the account).
     async fn prune_requests(&self) -> rusqlite::Result<()> {
         let Some(m) = &self.murm else { return Ok(()) };
@@ -171,9 +158,6 @@ impl Db {
     /// The leader: the rows of devices that are gone (their synced row deleted) out of `device_seen`.
     async fn prune_device_seen(&self) -> rusqlite::Result<()> {
         let Some(m) = &self.murm else { return Ok(()) };
-        if !self.has_device_seen()? {
-            return Ok(());
-        }
         let gone: Vec<Vec<u8>> = self
             .conn()
             .prepare(
@@ -195,7 +179,8 @@ impl Db {
 
     pub(crate) fn has_mesh_tables(&self) -> rusqlite::Result<bool> {
         self.conn().query_row(
-            "SELECT count(*) = 2 FROM synchronized.sqlite_schema WHERE type = 'table' AND name IN ('stat_mesh', 'mesh_diag')",
+            "SELECT count(*) = 3 FROM synchronized.sqlite_schema WHERE type = 'table'
+             AND name IN ('stat_mesh', 'mesh_diag', 'device_seen')",
             [],
             |r| r.get(0),
         )
@@ -315,15 +300,13 @@ impl Db {
             )?);
         }
         // The devices whose mesh row is behind this node's activity.
-        if has_device_seen(&conn)? {
-            type Row = (Vec<u8>, Option<String>, Option<String>, i64, Option<i64>);
-            let rows: Vec<Row> = conn
-                .prepare(DEVICE_CHANGES)?
-                .query_map([DEVICES_PER_FLUSH], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
-                .collect::<rusqlite::Result<_>>()?;
-            for (id, app, version, day, ohttp) in rows {
-                out.statements.push(statement(DEVICE_UPSERT, params![id, app, version, day, ohttp])?);
-            }
+        type Row = (Vec<u8>, Option<String>, Option<String>, i64, Option<i64>);
+        let rows: Vec<Row> = conn
+            .prepare(DEVICE_CHANGES)?
+            .query_map([DEVICES_PER_FLUSH], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (id, app, version, day, ohttp) in rows {
+            out.statements.push(statement(DEVICE_UPSERT, params![id, app, version, day, ohttp])?);
         }
         // The reports taken since, into the mesh's groups.
         self.report_rows(&conn, &mut out)?;

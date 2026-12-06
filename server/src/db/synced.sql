@@ -276,8 +276,8 @@ CREATE TABLE IF NOT EXISTS device_seen (
     seen_day INTEGER NOT NULL,
     ohttp_day INTEGER
 ) WITHOUT ROWID;
--- No longer written (the backfill of every node's diag of before is done). Kept while a node of v0.2.2 may run,
--- which still reads it; drop after that (migrations).
+-- No longer written (the backfill of every node's diag of before is done). Kept while a node of v0.3.0 may run,
+-- which still reads it; drop in the release after.
 CREATE TABLE IF NOT EXISTS mesh_diag_backfill (
     node TEXT NOT NULL,
     signature TEXT NOT NULL,
