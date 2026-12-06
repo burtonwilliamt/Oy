@@ -8,6 +8,8 @@ pub(crate) use inbox::MESSAGE_SCHEMA;
 mod leader;
 mod mesh_stat;
 pub(crate) use inbox::cleared;
+#[path = "migrations/mod.rs"]
+mod migrations;
 mod schema;
 pub(crate) mod vault;
 use crate::murmur::{field, statement};
@@ -15,7 +17,7 @@ use crate::murmur::{field, statement};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 // The in-file tests use these through `super::*`.
 #[cfg(test)]
-use schema::{
+use migrations::before_the_mesh::{
     as_schema_10, migrate_diagnostics, with_feedback_type, with_support, with_support_done, with_todos,
     LEGACY_FEEDBACK, SCHEMA_10,
 };
@@ -4770,7 +4772,7 @@ mod tests {
         }
     }
 
-    /// Schema 10 to 11: every table under its area's name, its rows, indexes and trigger with it (`schema::RENAMED`).
+    /// Schema 10 to 11: every table under its area's name, its rows, indexes and trigger with it (`migrations::before_the_mesh::RENAMED`).
     #[test]
     fn schema_10_reaches_11_with_every_row_under_the_new_names() {
         let path = std::env::temp_dir().join(format!("oy-schema-11-{}.sqlite", std::process::id()));
@@ -4812,18 +4814,18 @@ mod tests {
             conn.execute("INSERT INTO account_storage VALUES (?1, 1, X'00', 1)", [leo]).unwrap();
             conn.execute("INSERT OR IGNORE INTO account_contact_key VALUES (?1, X'00', 1)", [leo]).unwrap();
             conn.execute("INSERT OR IGNORE INTO account_profile VALUES (?1, X'00')", [leo]).unwrap();
-            let before = schema::RENAMED.iter().map(|(_, new)| count(&conn, new)).collect();
+            let before = migrations::before_the_mesh::RENAMED.iter().map(|(_, new)| count(&conn, new)).collect();
             as_schema_10(&conn);
             before
         };
-        for (n, (old, _)) in before.iter().zip(schema::RENAMED) {
+        for (n, (old, _)) in before.iter().zip(migrations::before_the_mesh::RENAMED) {
             assert!(*n > 0, "{old}: a row to move");
         }
         for _ in 0..2 {
             let db = Db::open(&path).unwrap();
             let conn = db.conn();
             assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 12);
-            for (n, (old, new)) in before.iter().zip(schema::RENAMED) {
+            for (n, (old, new)) in before.iter().zip(migrations::before_the_mesh::RENAMED) {
                 assert_eq!(count(&conn, new), *n, "{new}");
                 assert!(!conn.prepare("SELECT 1 FROM sqlite_master WHERE name = ?1").unwrap().exists([old]).unwrap());
             }
@@ -4875,7 +4877,7 @@ mod tests {
                 names.sort();
                 names
             };
-            for (_, new) in schema::RENAMED {
+            for (_, new) in migrations::before_the_mesh::RENAMED {
                 assert_eq!(columns(&conn, new), columns(&fresh.conn(), new), "{new}: as a new hub makes it");
             }
             drop(conn);

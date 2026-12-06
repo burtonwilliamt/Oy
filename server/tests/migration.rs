@@ -124,3 +124,69 @@ async fn imports_schema_11_without_modifying_the_source() {
     assert_eq!(bytes, [0, 1, 128, 255]);
     node.stop().await.unwrap();
 }
+
+/// A database of before (schema 9 or 11, the first node's final archive holds both) from the schema it was written
+/// with (`fixtures/schema-N.sql`: the tables only), with an account, its name and a device in the names of that schema.
+fn of_before(path: &std::path::Path, version: u32) {
+    let db = Connection::open(path).unwrap();
+    db.execute_batch(match version {
+        9 => include_str!("fixtures/schema-9.sql"),
+        _ => include_str!("fixtures/schema-11.sql"),
+    })
+    .unwrap();
+    let (account, name, device) = match version {
+        9 => ("users", "handles", "devices"),
+        _ => ("account", "account_name", "account_device"),
+    };
+    db.execute(&format!("INSERT INTO {account}(id,account_key,created_at) VALUES(x'03',zeroblob(32),1)"), []).unwrap();
+    db.execute(
+        &format!("INSERT INTO {name}(kind,value,user_id,spelling) VALUES(2,CAST('LEO' AS BLOB),x'03','Leo')"),
+        [],
+    )
+    .unwrap();
+    db.execute(
+        &format!(
+            "INSERT INTO {device}(id,user_id,device_key,auth_key,push_platform,push_token,created_at,last_seen_at)
+             VALUES(x'05',x'03',zeroblob(32),zeroblob(32),0,x'',1,1)"
+        ),
+        [],
+    )
+    .unwrap();
+}
+
+/// A schema-9 database of before opens as 12 in a standalone hub (then `oy migrate` takes it): its account, name and
+/// device are there, the app yo's.
+#[test]
+fn a_schema_9_database_of_before_comes_up_to_12() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.db");
+    of_before(&path, 9);
+    drop(oy_hub::db::Db::open(path.to_str().unwrap()).unwrap());
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 12);
+    let text = |sql: &str| db.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
+    assert_eq!(text("SELECT app || ':' || spelling FROM account_name"), "yo:Leo");
+    assert_eq!(text("SELECT hex(user_id) FROM account_device"), "03");
+}
+
+/// A schema-11 database of before is imported by `oy migrate` into a new first node.
+#[test]
+fn a_schema_11_database_of_before_imports() {
+    let dir = tempfile::tempdir().unwrap();
+    of_before(&dir.path().join("old.db"), 11);
+    let mut cfg: toml::Table = toml::from_str(include_str!("fixtures/node.toml")).unwrap();
+    cfg["node"]["data_dir"] = "new".into();
+    cfg["node"]["listen"] = format!("127.0.0.1:{}", ports::free_port()).into();
+    fs::write(dir.path().join("murmur.toml"), toml::to_string(&cfg).unwrap()).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_oy"))
+        .env_clear()
+        .current_dir(dir.path())
+        .args(["migrate", "--from", "old.db"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let app = Connection::open(dir.path().join("new/app.db")).unwrap();
+    let text = |sql: &str| app.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
+    assert_eq!(text("SELECT app || ':' || spelling FROM account_name"), "yo:Leo");
+    assert_eq!(text("SELECT hex(user_id) FROM account_device"), "03");
+}

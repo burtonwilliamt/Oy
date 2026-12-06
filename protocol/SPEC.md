@@ -683,8 +683,10 @@ One network of hubs serves several apps. Each app has accounts of its own; apps 
   | One envelope for all devices (no `Yo-Copies`) | hub `mail.rs` | old clients | the next `YO_MIN_APP` raise |
   | A profile name from clients before profiles | client `receive.rs` | old clients | `YO_MIN_APP` ≥ the first builds without it |
   | Link v1, safety number v2, backup v3 writes | §2.4, §2.5, §2.3 | old clients | the vault cutoff (§5.2) |
-  | Schemas 1–11 (a hub database from before the mesh, imported by `oy migrate`) | hub `db/schema.rs` | old hub data | never while an archive with such a database is kept (the final archive of the first node holds schema 9 and 11 databases) |
+  | Schemas 1–11 (a hub database from before the mesh, imported by `oy migrate`) | hub `migrations/` | old hub data | never while an archive with such a database is kept (the final archive of the first node holds schema 9 and 11 databases) |
+  | A backup v3 record kept for its migration: an opaque blob per account, handed out only to a request signed by one of its doors' keys (§2.4) and deleted once the account has a vault | hub `account.rs` (`GET /backup/{id}`), `vault.rs` (`DELETE /backup`) | a device's migration of an account from before | no backup v3 record left |
   | Keychain item v1/v2, state files and rows of before, saves from before multi-device, the old storage key, crash reports as text, devices from before attestation, backup v3 → vault | client `migrations/`, `state.rs`, `statedb/`, `help.rs` | local data | never |
+  The client alone knows backup v3: reading and opening a record (the recovery key's derivations) is part of its migration to the vault, never of its sign-in or doors. The hub reads nothing in a record it hands out.
 
 ## 5. Considerations
 ### 5.1 Known limits
@@ -694,7 +696,7 @@ One network of hubs serves several apps. Each app has accounts of its own; apps 
 ### 5.2 Planned
 - Accounts and groups: additional devices (phase 2), username changes or releases, group admins and invite links.
 - Backup v4: bind version, door and user id as AAD, and commit to `K`. With the vault (§2.6) its doors replace backup v3's.
-- Vault cutoff (§2.6): once the apps with it on are past their minimum builds, backup v3 writes and signed requests of devices whose account has a vault go; the hub password and the doors remain. An install from before the vault updates at any time after it (§4.4): its account is migrated from the device's own state, which needs the first vault write and its hub password without a device signature (proven by the account key's signature in `BoundIdentity`), and reading a backup v3 record stays while an account without a vault has one.
+- Vault cutoff (§2.6): once the apps with it on are past their minimum builds, backup v3 writes and signed requests of devices whose account has a vault go; the hub password and the doors remain. An install from before the vault updates at any time after it (§4.4): its account is migrated from the device's own state, which needs the first vault write and its hub password without a device signature (proven by the account key's signature in `BoundIdentity`). A new phone of an account that never got a vault signs in with the recovery key: the client's migration fetches the account's backup v3 record (an opaque blob to the hub, handed out against the recovery key's proof), opens it, makes the vault and has the record deleted.
 - Oblivious HTTP (§4.1) for every client; the direct endpoints end at 80 % adoption (#8).
 - Privacy: cover traffic, key transparency and private contact discovery.
 - Abuse: attestation at registration if accounts are made in bulk.
