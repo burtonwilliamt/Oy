@@ -156,6 +156,8 @@ struct Mesh {
     bin: String,
     /// The murmur.toml its nodes' files are made from (a node of today, or another release's whole file).
     tables: String,
+    /// Whether its hubs add devices, with the vault on (`YO_ADD_DEVICES`, `YO_VAULT`): links of v1 and v2.
+    link: bool,
 }
 
 impl Drop for Mesh {
@@ -215,22 +217,27 @@ impl Mesh {
 
     /// `start_from`, the nodes' tables from `tables` (another release's murmur.toml).
     async fn start_old(voters: u64, bin: String, tables: String) -> Self {
-        Self::start_inner(voters, false, bin, Some(tables)).await
+        Self::start_inner(voters, false, bin, Some(tables), false).await
     }
 
     /// `start_with`, the hubs started from `bin`.
     async fn start_from(voters: u64, attest: bool, bin: String) -> Self {
-        Self::start_inner(voters, attest, bin, None).await
+        Self::start_inner(voters, attest, bin, None, false).await
     }
 
-    async fn start_inner(voters: u64, attest: bool, bin: String, tables: Option<String>) -> Self {
+    /// `start_from`, the hubs adding devices with the vault on (`link`).
+    async fn start_linking(voters: u64, bin: String) -> Self {
+        Self::start_inner(voters, false, bin, None, true).await
+    }
+
+    async fn start_inner(voters: u64, attest: bool, bin: String, tables: Option<String>, link: bool) -> Self {
         let root = std::env::temp_dir().join(format!("oy-latency-{}-{voters}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         assert!(Command::new(&bin).env_clear().arg("test-keys").arg(root.join("keys")).status().unwrap().success());
         let mesh_name = format!("latency-{}", std::process::id());
         let tables = tables.unwrap_or_else(|| include_str!("fixtures/node.toml").to_owned());
-        let mut mesh = Self { root, hubs: vec![], urls: vec![], mesh: mesh_name, attest, bin, tables };
+        let mut mesh = Self { root, hubs: vec![], urls: vec![], mesh: mesh_name, attest, bin, tables, link };
         let pin = mesh.run(None, &["operator-key", "new", mesh.root.join("operator.key").to_str().unwrap()]);
         for i in 0..NODES.len() {
             mesh.configure(i, pin.trim(), voters);
@@ -354,6 +361,9 @@ impl Mesh {
             );
         if self.attest {
             cmd.env("YO_NAME_ATTEST", "on");
+        }
+        if self.link {
+            cmd.env("YO_ADD_DEVICES", "1").env("YO_VAULT", "1");
         }
         if i == 0 && !self.root.join(name).join("synchronized.db").exists() {
             cmd.env("YO_MURMUR_NEW_MESH", "1");
@@ -1276,6 +1286,185 @@ async fn an_attestation_challenge_is_the_meshs() {
         let way = format!("{} → {}", NODES[issuer].0, NODES[user].0);
         eprintln!("{way:<16} {:>9} {:>11} {:>8}", ms(issued), ms(checked), ms(signed_up));
     }
+}
+
+/// What one link took (spec 2.5): opened, its key fetched (v2), the bundle put in, and from that answer to the waiting
+/// device's.
+struct Linked {
+    open: Duration,
+    key: Option<Duration>,
+    put: Duration,
+    delivered: Duration,
+}
+
+/// A link opened at `urls[open]` (v2: with an ML-KEM key, fetched again at `urls[answer]`), answered at `urls[answer]`
+/// by `phone` while the new device waits at `urls[wait]` (up to `wait_s`): what it took, or where it failed.
+async fn link_once(
+    urls: &[String],
+    phone: &Phone,
+    (open, answer, wait): (usize, usize, usize),
+    v2: bool,
+    wait_s: u64,
+) -> Result<Linked, String> {
+    let key = oyip::seal::vault::MailboxKey::from_seed(&[(open * 9 + answer * 3 + wait) as u8; 64]).public();
+    let post = reqwest::Client::new().post(format!("{}{}", urls[open], api::LINK));
+    let (status, opened, body) = timed(if v2 { post.body(key.clone()) } else { post }).await;
+    if status != 200 {
+        return Err(format!("open {status}"));
+    }
+    let answered = String::from_utf8(body.to_vec()).unwrap();
+    let id = match (v2, answered.strip_suffix(".pq")) {
+        (true, Some(id)) => id.to_owned(),
+        (true, None) => return Err("open: no v2 link".into()),
+        (false, _) => answered,
+    };
+    let mut fetched = None;
+    if v2 {
+        let (status, took, body) =
+            timed(reqwest::Client::new().get(format!("{}{}", urls[answer], api::link_key_path(&id)))).await;
+        if status != 200 || body.as_ref() != key.as_slice() {
+            return Err(format!("key {status}"));
+        }
+        fetched = Some(took);
+    }
+    let path = api::link_path(&id);
+    let bundle = vec![0x42; if v2 { 2000 } else { 300 }];
+    let waiting = timed(reqwest::Client::new().get(format!("{}{path}?wait={wait_s}", urls[wait])));
+    let answering = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (status, took, _) = timed(phone.signed(&urls[answer], reqwest::Method::PUT, &path, bundle.clone())).await;
+        (status, took, Instant::now())
+    };
+    let ((taken, _, got), (put, put_took, put_at)) = tokio::join!(waiting, answering);
+    let delivered = put_at.elapsed();
+    match (put, taken) {
+        (204, 200) if got == bundle => Ok(Linked { open: opened, key: fetched, put: put_took, delivered }),
+        (put, taken) => Err(format!("put {put}, wait {taken}")),
+    }
+}
+
+/// The mesh as Cloudflare spreads one user's two devices over its nodes: a link opened at one node, answered at a
+/// second, the new device waiting at a third, v1 and v2, with three voters (the live mesh) and with one. The way the
+/// live link takes first (opened at Falkenstein, answered at Tokyo, waited at Chicago); every link goes through, each
+/// step's time printed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_link_is_the_meshs() {
+    if !netem() {
+        return;
+    }
+    for voters in [3, 1] {
+        let mesh = Mesh::start_linking(voters, oy()).await;
+        let ok = |r: &[String]| match voters {
+            3 => r[0] == "leader" && r[1..].iter().all(|r| r == "follower"),
+            _ => r[0] == "leader" && r[1..].iter().all(|r| r == "learner"),
+        };
+        mesh.wait_roles("the mesh", 60, ok).await;
+        let (phone, _) =
+            Phone::register(&mesh.urls[0], &format!("linker{voters}x{}", std::process::id() % 10000)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        eprintln!("\nvoters = {voters}: a link opened, answered and waited for at these nodes (ms)");
+        eprintln!(
+            "{:<24} {:>3} {:>6} {:>5} {:>5} {:>10}",
+            "open → answer → wait", "", "open", "key", "put", "delivered"
+        );
+        for way in [(0, 1, 2), (2, 1, 0), (1, 2, 0), (0, 2, 1), (0, 0, 0), (1, 1, 1), (2, 2, 2)] {
+            for v2 in [false, true] {
+                let linked = link_once(&mesh.urls, &phone, way, v2, 20).await;
+                let label = format!("{} → {} → {}", NODES[way.0].0, NODES[way.1].0, NODES[way.2].0);
+                let linked = linked.unwrap_or_else(|why| panic!("{label} (v2 {v2}): {why}"));
+                let key = linked.key.map_or("-".to_owned(), |k| ms(k).to_string());
+                eprintln!(
+                    "{label:<24} {:>3} {:>6} {key:>5} {:>5} {:>10}",
+                    if v2 { "v2" } else { "v1" },
+                    ms(linked.open),
+                    ms(linked.put),
+                    ms(linked.delivered)
+                );
+            }
+        }
+        drop(mesh);
+    }
+}
+
+/// A rolling update from `OY_BIN_OLD` (a release that keeps links in each node's memory, as v0.3.0; its murmur.toml
+/// as today's, Oy's tables built in) to this build, three voters, node by node in the live order. At each step every
+/// way a link can take (opened at one node, answered at one, waited for at one: 27), v1 and v2: a link goes through
+/// exactly when all three are new nodes, or all three are one old node (an old node's links are its memory). What
+/// fails meanwhile is printed; once every node is new, every way goes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn links_during_a_rolling_update() {
+    if !netem() {
+        return;
+    }
+    let Ok(old) = std::env::var("OY_BIN_OLD") else {
+        eprintln!("links_during_a_rolling_update: OY_BIN_OLD (a release's oy) not set; skipped");
+        return;
+    };
+    let mut mesh = Mesh::start_linking(3, old).await;
+    let healthy = |r: &[String]| r.iter().filter(|r| *r == "follower").count() == 2;
+    mesh.wait_roles("three voters", 60, healthy).await;
+    let (phone, _) = Phone::register(&mesh.urls[0], &format!("rolling{}", std::process::id() % 10000)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for step in 0..=NODES.len() {
+        if step > 0 {
+            let i = step - 1;
+            mesh.stop(i);
+            mesh.bin = oy();
+            mesh.launch(i, None);
+            mesh.wait_serving(i).await;
+            mesh.wait_roles("three voters again", 60, healthy).await;
+            let lag_zero = Instant::now();
+            while (0..NODES.len()).any(|n| mesh.status(n)["lag"].as_u64() != Some(0)) {
+                assert!(lag_zero.elapsed() < Duration::from_secs(30), "lag after {}", NODES[i].0);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        let new = |n: usize| n < step;
+        let (mut through, mut failed, mut wrong) = (0, vec![], vec![]);
+        for open in 0..NODES.len() {
+            for answer in 0..NODES.len() {
+                for wait in 0..NODES.len() {
+                    for v2 in [false, true] {
+                        let way = (open, answer, wait);
+                        let expected = [open, answer, wait].iter().all(|&n| new(n))
+                            || (open == answer && answer == wait && !new(open));
+                        let linked = link_once(&mesh.urls, &phone, way, v2, 3).await;
+                        let label = format!(
+                            "{}{} → {}{} → {}{} {}",
+                            NODES[open].0,
+                            if new(open) { "*" } else { "" },
+                            NODES[answer].0,
+                            if new(answer) { "*" } else { "" },
+                            NODES[wait].0,
+                            if new(wait) { "*" } else { "" },
+                            if v2 { "v2" } else { "v1" }
+                        );
+                        match linked {
+                            Ok(_) => through += 1,
+                            Err(why) => failed.push(format!("{label}: {why}")),
+                        }
+                        if linked_ok(&failed, &label) != expected {
+                            wrong.push(label);
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "\n{step} of {} nodes on this build (* new): {through} of 54 links through, {} failed",
+            NODES.len(),
+            failed.len()
+        );
+        for line in &failed {
+            eprintln!("  {line}");
+        }
+        assert!(wrong.is_empty(), "not as expected: {wrong:#?}");
+    }
+}
+
+/// Whether the link `label` went through (it is not among the `failed`).
+fn linked_ok(failed: &[String], label: &str) -> bool {
+    !failed.iter().any(|line| line.starts_with(&format!("{label}:")))
 }
 
 /// Murmur 0.1 → 0.2 in place (golive/R22-REBUILD.md): a mesh of three voters on `OY_BIN_OLD` (an Oy on Murmur 0.1)

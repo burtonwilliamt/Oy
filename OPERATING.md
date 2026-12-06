@@ -163,6 +163,12 @@ binary kept as `BIN.prev`; the new one swapped in; restart; wait until healthy a
 
 Rollback of a node: `mv BIN.prev BIN` and restart it, the same way.
 
+Linking a device across a rolling update from a release that kept links in each node's memory (v0.3.0 and before) to
+one that keeps them in the mesh: until every node runs the new release, a link goes through only when its three
+requests (opened, answered, waited for) all reach new nodes, or all reach one old node; any other link answers `404`
+and the user starts it again. Tested in the latency mesh (`links_during_a_rolling_update`, `OY_BIN_OLD` = v0.3.0's
+oy): 6, 6, 18 of 54 ways through with 0, 1, 2 nodes updated, all 54 once all three are.
+
 A binary of another Murmur is taken node by node when it speaks the same Murmur wire version (`oy --version` ends in
 `wire N`; the oy of release-6 to release-8, which does not say it, speaks 2); another wire version, or one that cannot
 be told, is refused: such an update stops every node at once.
