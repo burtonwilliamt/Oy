@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import sqlite3
@@ -146,6 +147,32 @@ class MurmurTest(unittest.TestCase):
         db = users.murmur_db(self.dir.name)
         self.assertEqual(dict(users.requests_24h(db, hour)), {user: 4 + 6 + 2})
         db.close()
+
+    def test_vaults_and_their_doors_counts_only(self):
+        """Anna has a vault with a signed-in device and a recovery key (one way back); Botty only the old backup; a
+        third account neither. Counts, kinds, serial and time only: nothing sealed leaves the table."""
+        from unittest.mock import patch
+        a, b = bytes(16), b"\x01" * 16
+        app = sqlite3.connect(os.path.join(self.dir.name, "app.db"))
+        app.execute("INSERT INTO account(id, account_key, created_at, bot) VALUES(?, x'0c', 3000, 0)", (b"\x02" * 16,))
+        app.execute("INSERT INTO account_vault VALUES (?, 7, x'5ea1ed', x'00', x'00', x'00', ?)", (a, 1000))
+        app.executemany("INSERT INTO account_mailbox VALUES (?, 'yo', ?, ?, x'00', x'5ea1ed', x'00')",
+                        [(a, 0, b"\x0a" * 32), (a, 1, b"\x0b" * 16)])
+        cols = [r[1] for r in app.execute("PRAGMA table_info(account_backup)")]
+        app.execute(f"INSERT INTO account_backup({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                    [b if c == "user_id" else (0 if "at" in c or c in ("serial", "version") else b"\x00") for c in cols])
+        app.commit()
+        app.close()
+        with patch.object(users, "env_value", lambda name, key: "1" if key == "YO_VAULT" else None):
+            out = users.hub("live", self.dir.name)
+        self.assertEqual(out["vault"], {"enabled": True, "total": 3, "vault": 1, "backup_only": 1, "neither": 1,
+                                        "one_door": 1, "no_door": 0, "updated_24h": 0})
+        anna = next(u for u in out["users"] if u["name"] == "Anna")
+        self.assertEqual((anna["doors"], anna["door_kinds"]), (2, {"device": 1, "recovery key": 1}))
+        botty = next(u for u in out["users"] if u["name"] == "Botty")
+        self.assertEqual((botty["doors"], botty["door_kinds"]), (None, None))
+        self.assertNotIn("5ea1ed", json.dumps(out["users"]) + json.dumps(out["vault"]))
+        self.assertFalse(users.hub("live", self.dir.name)["vault"]["enabled"], "YO_VAULT not set: off")
 
     def test_not_a_data_dir(self):
         os.remove(os.path.join(self.dir.name, "local.db"))

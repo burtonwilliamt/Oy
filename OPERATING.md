@@ -338,6 +338,11 @@ Each user's signed requests (the users table's "24 h") the same way: each hub co
 write per user and hour, kept 48 hours, a gone account's removed. The page adds the mesh's finished hours and the
 admin node's running one.
 
+The vault (spec 2.6) on the page: a Vault row under Secured (accounts with a vault, on the old backup only, neither;
+of the vaults those with one way back or none) and a Doors column in the users table (the vault's mailboxes, by kind
+in the hover), from the synced `account_vault` and `account_mailbox`: existence, serial, time, kinds and counts, never
+anything sealed. Hidden while the hub's `YO_VAULT` is off and nobody has a vault.
+
 The levels' history is the admin node's own (each hub samples them every hour into its `local.stat`). When the admin
 moves to another node, `--levels-from OLD` keeps the old node's levels (counts only, read there and copied to
 `/var/lib/yo-admin/levels-NAME.db` before the page restarts; run again, it replaces them): per hour the page takes the

@@ -1541,6 +1541,7 @@ if (document.body.classList.contains("login")) {
     : key === "secured" ? Number(!!u.secured)
     : key === "platform" ? (u.app || "").split("/")[0]
     : key === "attested" ? ({ attested: 2, failed: 1 }[u.attest] ?? 0)
+    : key === "doors" ? (u.doors ?? -1)
     : key === "push" ? Number(!!u[key]) : u[key] ?? 0;
   for (const th of document.querySelectorAll("#all-users-table th[data-sort]")) {
     th.tabIndex = 0;
@@ -1612,6 +1613,16 @@ if (document.body.classList.contains("login")) {
       const at = u.attest_at ? " " + date(u.attest_at) : "";
       iconCell(u.attest === "attested" ? icon("shield-check", "secured", `attested${at}`)
         : u.attest === "failed" ? icon("shield", "", `attestation failed${u.attest_reason ? ": " + u.attest_reason : ""}${at}`) : null);
+      // Doors: the vault's mailboxes, the kinds in the hover; one way back alone (or none) stands out.
+      if (u.doors == null) cell(tr, "–", "num muted");
+      else {
+        const ways = Object.entries(u.door_kinds || {}).filter(([k]) => k !== "device").reduce((a, [, n]) => a + n, 0);
+        const d = el("span", null, num(u.doors));
+        hint(d, { head: `${num(u.doors)} doors`, rows: [...Object.entries(u.door_kinds || {}).map(([k, n]) => ({ label: k[0].toUpperCase() + k.slice(1), value: num(n) })),
+          { section: "Ways back" }, { label: "Recovery key, passkey or keychain", value: num(ways) }],
+          note: ways < 2 ? (ways ? "One way back only: no second." : "No way back but a signed-in device.") : null });
+        cell(tr, d, ways < 2 ? "num warn" : "num");
+      }
       cell(tr, u.push ? tag("on", "ok") : tag("off", "muted"));
       cell(tr, u.queued ? num(u.queued) : "–", "num muted group");
       // Signed requests to strangers in 24 h (spec 3.3): a flood by a stranger stands out; contacts' are never counted.
@@ -1619,7 +1630,7 @@ if (document.body.classList.contains("login")) {
       cell(tr, rel(u.created), "group", date(u.created));
       cell(tr, seenDay(u.last_seen), null, u.last_seen ? new Date(u.last_seen).toLocaleDateString() : "never seen");
     }
-    if (!list.length) cell(body.insertRow(), h && !h.error ? "No users yet." : (h?.error || "No data"), "empty").colSpan = 10;
+    if (!list.length) cell(body.insertRow(), h && !h.error ? "No users yet." : (h?.error || "No data"), "empty").colSpan = 11;
   };
 
   // ---- reports: handled is kept by the admin page (done.json); ticked in a user's details
@@ -3442,8 +3453,27 @@ if (document.body.classList.contains("login")) {
       const groups = row("user", "Groups", "group-create", h.groups ?? 0, false);
       // Yos / user heads the right card, above Speed.
       const [active, secured, attested, yos] = statsRows(h);
-      $("uc-rows").replaceChildren(sparkRows([active, secured, attested, deviceRow(), groups, ...(pushData ? [pushRow(h)] : [])], true));
+      const vault = vaultRow(h);
+      $("uc-rows").replaceChildren(sparkRows([active, secured, ...(vault ? [vault] : []), attested, deviceRow(), groups, ...(pushData ? [pushRow(h)] : [])], true));
       $("delivery-rows").replaceChildren(sparkRows([yos, ...perfRows(h), media, ...botCards(h)], true));
+    };
+    // Vault (spec 2.6), under Secured: the share of accounts with a vault; the hover splits all accounts into vault,
+    // old backup only and neither, and counts the vaults with one way back (or none). None where the hub has no vault
+    // tables, or the vault is off and nobody has one (live before it is on); greyed while off.
+    const vaultRow = (h) => {
+      const v = h.vault;
+      if (!v || (!v.enabled && !v.vault)) return null;
+      const pct = (n) => (v.total ? pctText((100 * n) / v.total) : "–");
+      return { ico: "key", label: v.enabled ? "Vault" : "Vault (off)", value: pct(v.vault), bar: v.total ? v.vault / v.total : 0,
+        cls: v.enabled ? null : "muted",
+        title: { cap: 1, head: "Vault, all accounts", rows: [
+          { label: "With a vault", value: `${num(v.vault)} · ${pct(v.vault)}` },
+          { label: "Old backup only", value: `${num(v.backup_only)} · ${pct(v.backup_only)}` },
+          { label: "Neither", value: `${num(v.neither)} · ${pct(v.neither)}` },
+          { section: "Of the vaults" },
+          { label: "One way back only", value: num(v.one_door) }, { label: "No way back (devices only)", value: num(v.no_door) },
+          { label: "Changed in 24 h", value: num(v.updated_24h) }],
+          note: v.enabled ? "Ways back: recovery key, passkey, keychain. Counts only, nothing sealed." : "The vault is off on this hub (YO_VAULT)." } };
     };
     // Secured: accounts with a backup, this week's new ones, and the share per sign-up day.
     const securedCard = () => {

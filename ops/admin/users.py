@@ -844,6 +844,44 @@ def levels(db, now: int, messages=None, blobs=None) -> dict:
 MESH_STRAY_FRESH_MS = 5 * 60_000
 
 
+# The vault (spec 2.6): what the hub keeps of it anyway, never anything sealed: that an account has one (its serial
+# and when it changed), and its mailboxes by kind: a signed-in device's (0), and the doors, the ways back in: recovery
+# key (1), passkey (2), keychain / Block Store (3). Synced tables: the mesh's.
+MAILBOX_KINDS = {0: "device", 1: "recovery key", 2: "passkey", 3: "keychain"}
+
+
+def vault_doors(db) -> dict:
+    """{user id: {"serial", "updated_at", "doors": mailboxes, "kinds": {kind name: n}}} of the accounts with a vault;
+    {} on a hub without the tables."""
+    if not (has_table(db, "account_vault") and has_table(db, "account_mailbox")):
+        return {}
+    out = {uid: {"serial": serial, "updated_at": at, "doors": 0, "kinds": {}}
+           for uid, serial, at in db.execute("SELECT user_id, serial, updated_at FROM account_vault")}
+    for uid, kind, n in db.execute("SELECT user_id, kind, count(*) FROM account_mailbox GROUP BY 1, 2"):
+        if uid in out:
+            out[uid]["doors"] += n
+            name = MAILBOX_KINDS.get(kind, f"kind {kind}")
+            out[uid]["kinds"][name] = out[uid]["kinds"].get(name, 0) + n
+    return out
+
+
+def vault_summary(db, name: str, now: int, doors: dict) -> dict | None:
+    """The accounts by where their way back is: a vault, the old backup only, neither; of the vaults, those with
+    exactly one door (no second way back) and with none, and those changed in 24 hours. "enabled": the hub's YO_VAULT
+    (the page greys the row while it is off). None on a hub without the vault's tables."""
+    if not has_table(db, "account_vault"):
+        return None
+    total = db.execute("SELECT count(*) FROM account").fetchone()[0]
+    backup_only = db.execute("SELECT count(*) FROM account_backup b WHERE NOT EXISTS "
+                             "(SELECT 1 FROM account_vault v WHERE v.user_id = b.user_id)").fetchone()[0] \
+        if has_table(db, "account_backup") else 0
+    ways = [sum(n for k, n in d["kinds"].items() if k != "device") for d in doors.values()]
+    return {"enabled": env_value(name, "YO_VAULT") == "1", "total": total, "vault": len(doors),
+            "backup_only": backup_only, "neither": max(0, total - len(doors) - backup_only),
+            "one_door": ways.count(1), "no_door": ways.count(0),
+            "updated_24h": sum(1 for d in doors.values() if d["updated_at"] and d["updated_at"] > now - DAY_MS)}
+
+
 def requests_24h(db, hour: int) -> list:
     """[(user id, signed requests in the last 24 hours)]: where the mesh has them (Oy's db/mesh_stat.rs: each node's
     per user and hour, once the hour is over, in stat_mesh as metric "request"), the mesh's finished hours and this
@@ -959,6 +997,11 @@ def hub(name: str, path: str) -> dict:
         requests = dict(part("requests_24h", lambda: requests_24h(db, hour), []))
         for u in users:
             u["requests_24h"] = requests.get(bytes.fromhex(u["id"]), 0)
+        # Each account's doors (its vault's mailboxes, by kind); None without a vault.
+        doors = part("vault_doors", lambda: vault_doors(db), {})
+        for u in users:
+            d = doors.get(bytes.fromhex(u["id"]))
+            u["doors"], u["door_kinds"] = (d["doors"], d["kinds"]) if d else (None, None)
         # Each account's attestation verdict (spec 4.2), measured only: "attested", "failed" (with its reason), none.
         # attest_at is the latest verdict's time: the Attested row's line is derived from it as Secured's is from
         # backup_at, so an account attested again moves to the later time (the hub's `attested` level has no such drift).
@@ -1044,6 +1087,7 @@ def hub(name: str, path: str) -> dict:
                                                       " WHERE name = 'kind'").fetchone()[0] else ""))),
             # Statistics without anyone's friends: with Signal's protocol the hub keeps no chats or groups at all.
             "attestation": part("attestation", lambda: attestation(db, now)),
+            "vault": part("vault", lambda: vault_summary(db, name, now, doors)),
             "active_users": part("active_users", lambda: one(
                 "SELECT count(DISTINCT user_id) FROM account_device WHERE last_seen_at > ?", week_ago)),
             "active_today": part("active_today", lambda: one(
