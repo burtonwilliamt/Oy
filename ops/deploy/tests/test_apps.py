@@ -39,7 +39,7 @@ push = true
 
 
 def setup(tmp_path):
-    section = tmp_path / "oy-app.yo.toml"
+    section = tmp_path / "yo.oy-app.toml"
     section.write_text(SECTION)
     keys = tmp_path / "keys"
     keys.mkdir()

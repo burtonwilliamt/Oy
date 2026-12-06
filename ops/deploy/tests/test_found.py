@@ -45,7 +45,7 @@ keys = "unused"
 
 
 def setup(tmp_path):
-    section = tmp_path / "oy-app.yo.toml"
+    section = tmp_path / "yo.oy-app.toml"
     section.write_text(SECTION)
     path = tmp_path / "oy-deploy.toml"
     path.write_text(CFG.replace("SECTION", str(section)))

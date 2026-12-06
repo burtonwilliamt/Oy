@@ -71,7 +71,7 @@ class App:
     """An app the network serves: its section (the body of `[apps.NAME]`, from the app's repo: no secrets) and the
     local directory with its key files (never in a repo; sent to the nodes over SSH stdin)."""
     name: str
-    # The app's section file (the app repo's defaults), e.g. ../yo/oy-app.yo.toml; or a list of them, merged in
+    # The app's section file (the app repo's defaults), e.g. ../yo/yo.oy-app.toml; or a list of them, merged in
     # order (a later file's values win, sub-tables key by key).
     section: str | list
     keys: str  # local directory: server.cert, zk.params and the files the section names

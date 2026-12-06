@@ -51,7 +51,7 @@ ssh = "admin@192.0.2.20"         # not root: steps run with sudo -n
 # network's values over the section (a later value wins, sub-tables key by key).
 # [[app]]
 # name = "yo"
-# section = "../yo/oy-app.yo.toml"
+# section = "../yo/yo.oy-app.toml"
 # keys = "~/oy-keys/yo"
 #
 # [apps.yo]

@@ -103,14 +103,14 @@ def test_paths_are_relative_to_the_config_file(tmp_path, monkeypatch):
     hub.mkdir()
     (hub / "yo.toml").write_text('tables = "murmur-tables.toml"\n[[node]]\nid = "hub-1"\nzone = "eu"\n'
                                  'ssh = "local"\n[[app]]\nname = "yo"\n'
-                                 'section = ["../yo/oy-app.yo.toml", "extra.toml"]\nkeys = "keys/yo"\n'
+                                 'section = ["../yo/yo.oy-app.toml", "extra.toml"]\nkeys = "keys/yo"\n'
                                  '[[app]]\nname = "todo"\nsection = "/abs/todo.toml"\nkeys = "~/k"\n')
     monkeypatch.chdir(tmp_path)  # anywhere but the config's directory
     monkeypatch.setenv("HOME", str(tmp_path))
     s = config.load(str(hub / "yo.toml"))
     assert s.nodes[0].id == "hub-1"
     assert s.tables == str(hub / "murmur-tables.toml")
-    assert s.apps[0].sections() == [str(hub / "../yo/oy-app.yo.toml"), str(hub / "extra.toml")]
+    assert s.apps[0].sections() == [str(hub / "../yo/yo.oy-app.toml"), str(hub / "extra.toml")]
     assert s.apps[0].keys == str(hub / "keys/yo")
     assert s.apps[1].section == "/abs/todo.toml" and s.apps[1].keys == str(tmp_path / "k")
     with pytest.raises(SystemExit):
@@ -118,11 +118,11 @@ def test_paths_are_relative_to_the_config_file(tmp_path, monkeypatch):
 
 
 def test_one_file_holds_the_apps_values_and_the_secrets_references(tmp_path):
-    (tmp_path / "oy-app.yo.toml").write_text('[apps.yo]\nlink = false\nmin_build = []\n[apps.yo.push]\n'
+    (tmp_path / "yo.oy-app.toml").write_text('[apps.yo]\nlink = false\nmin_build = []\n[apps.yo.push]\n'
                                              'enabled = true\nalert = "Hi"\n')
     (tmp_path / "yo.toml").write_text(
         'mesh_name = "yo"\n[[node]]\nid = "hub-1"\nzone = "eu"\nssh = "local"\n'
-        '[[app]]\nname = "yo"\nsection = "oy-app.yo.toml"\nkeys = "k"\n'
+        '[[app]]\nname = "yo"\nsection = "yo.oy-app.toml"\nkeys = "k"\n'
         '[apps.yo]\nlink = true\n[apps.yo.push]\napns_topic = "app.example"\n'
         '[apps.todo]\nlink = true\n'  # no [[app]] todo: not served, not rendered
         '[secrets.operator_key]\nop = "document X, vault Private"\n')
