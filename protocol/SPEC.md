@@ -662,6 +662,8 @@ JSON = { "version": n,
 
 ### 4.4 Apps
 One network of hubs serves several apps. Each app has accounts of its own; apps differ in the hub only by its configuration (`oy.toml`, `[apps.NAME]`), never by code. What an app's messages mean is its clients' (§3.2); helpers an app runs on servers (bots) are clients with accounts of their own (§3.5).
+- **Example.** Yo is an app on Oy; its own layer (what a Yo is, its config section) is [Yo's spec](https://github.com/YoAgain/yo/blob/main/core/SPEC.md).
+- **Wire names.** Some names on the wire still say `yo` (the `Yo-App` and `Yo-Nonce` headers, `/.well-known/yo-*`, HKDF labels), from Oy's origin in Yo. They are protocol facts and change only with a protocol v2.
 - **Name.** An app is named by 2–16 of a–z, 0–9 and `-`, a letter first. The name never changes. `yo` is the app of every account, name, group and help thread from before apps, and of requests that name none.
 - **Naming the app.** Clients MUST send `Yo-App: APP/PLATFORM/BUILD[ VERSION]`. A `Yo-App` of `PLATFORM/BUILD` (clients from before apps) names `yo`. A signed request is its account's app; one whose `Yo-App` names another is `400`. An anonymous request is the app its `Yo-App` names. Inside OHTTP the inner `Yo-App` names it (§4.1).
 - **Unknown, disabled, later.** A request naming an app the hub does not serve is `404`; a disabled app answers `410` and keeps its data. A hub that does not yet serve an app another hub of its network already serves (a configuration rolled out node by node) answers `503`; clients retry as for any `503`.
