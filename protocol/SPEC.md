@@ -683,7 +683,7 @@ One network of hubs serves several apps. Each app has accounts of its own; apps 
   | One envelope for all devices (no `Yo-Copies`) | hub `mail.rs` | old clients | the next `YO_MIN_APP` raise |
   | A profile name from clients before profiles | client `receive.rs` | old clients | `YO_MIN_APP` ≥ the first builds without it |
   | Link v1, safety number v2, backup v3 writes | §2.4, §2.5, §2.3 | old clients | the vault cutoff (§5.2) |
-  | Schemas 1–11 (a hub database from before the mesh) | hub `db/schema.rs` | old hub data | the last such backup expired |
+  | Schemas 1–11 (a hub database from before the mesh, imported by `oy migrate`) | hub `db/schema.rs` | old hub data | never while an archive with such a database is kept (the final archive of the first node holds schema 9 and 11 databases) |
   | Keychain item v1/v2, state files and rows of before, saves from before multi-device, the old storage key, crash reports as text, devices from before attestation, backup v3 → vault | client `migrations/`, `state.rs`, `statedb/`, `help.rs` | local data | never |
 
 ## 5. Considerations
