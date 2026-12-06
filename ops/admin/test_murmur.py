@@ -174,6 +174,32 @@ class MurmurTest(unittest.TestCase):
         self.assertNotIn("5ea1ed", json.dumps(out["users"]) + json.dumps(out["vault"]))
         self.assertFalse(users.hub("live", self.dir.name)["vault"]["enabled"], "YO_VAULT not set: off")
 
+    def test_a_users_last_seen_is_the_newest_of_its_devices_and_sources(self):
+        """Per device the newest of the synced row's time, this node's own activity and the mesh's day (device_seen,
+        its start); per user the newest of its devices; none at all: 0 (the page's "–"). Every account is listed."""
+        day = 86_400_000
+        app = sqlite3.connect(os.path.join(self.dir.name, "app.db"))
+        accounts = {b"\x21" * 16: "synced only", b"\x22" * 16: "mesh only", b"\x23" * 16: "both", b"\x24" * 16: "none"}
+        for i, uid in enumerate(accounts):
+            app.execute("INSERT INTO account(id, account_key, created_at, bot) VALUES(?, ?, 5, 0)", (uid, bytes([i])))
+        devices = [(b"\x31" * 16, b"\x21" * 16, 3 * day + 5), (b"\x32" * 16, b"\x22" * 16, 0),
+                   (b"\x33" * 16, b"\x23" * 16, 2 * day), (b"\x34" * 16, b"\x23" * 16, 9 * day + 7),
+                   (b"\x35" * 16, b"\x24" * 16, 0)]
+        app.executemany("INSERT INTO account_device(id, user_id, home_node, device_key, auth_key, push_platform, push_token,"
+                        " created_at, last_seen_at, app, number) VALUES(?, ?, 'hub-1', ?, x'00', 1, x'01', 5, ?, 'ios/202612010000', ?)",
+                        [(i, u, i, seen, n) for n, (i, u, seen) in enumerate(devices)])
+        app.executemany("INSERT INTO device_seen VALUES(?, 'ios/202612010000', '1.0', ?, NULL)",
+                        [(b"\x32" * 16, 6), (b"\x33" * 16, 8)])  # the mesh's: day 6; day 8 over the synced day 2
+        app.commit()
+        app.close()
+        out = users.hub("live", self.dir.name)
+        seen = {u["id"]: u["last_seen"] for u in out["users"]}
+        self.assertEqual(len(out["users"]), out["total"], "every account")
+        self.assertEqual(seen[(b"\x21" * 16).hex()], 3 * day + 5)  # only the synced row
+        self.assertEqual(seen[(b"\x22" * 16).hex()], 6 * day)  # only the mesh's day
+        self.assertEqual(seen[(b"\x23" * 16).hex()], 9 * day + 7)  # its newest device (the other: day 8 by the mesh)
+        self.assertFalse(seen[(b"\x24" * 16).hex()], "nothing: no time")
+
     def test_not_a_data_dir(self):
         os.remove(os.path.join(self.dir.name, "local.db"))
         with self.assertRaises(OSError):

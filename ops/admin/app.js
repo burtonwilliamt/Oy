@@ -162,6 +162,18 @@ const meshSystem = (nodes, now) => {
   return { rows, cpu: top("cpu"), mem: top("mem"), disk: top("disk"), rx: sum("rx"), tx: sum("tx") };
 };
 // </node-stats-view>
+// @seen-day
+// Last seen is kept to the day (the hub's device_seen: a UTC day; the synced row and a node's own: the hour), so it
+// shows as a day: "today" and "yesterday" by the UTC day, then the date; "–" without any.
+const seenDayOf = (ms, now) => {
+  if (!ms) return "–";
+  const ago = Math.floor(now / 86400000) - Math.floor(ms / 86400000);
+  if (ago <= 0) return "today";
+  if (ago === 1) return "yesterday";
+  return new Date(ms).toLocaleDateString("en", { day: "numeric", month: "short", timeZone: "UTC",
+    ...(new Date(ms).getUTCFullYear() !== new Date(now).getUTCFullYear() ? { year: "numeric" } : {}) });
+};
+// @end
 // A crash or error group's title and text from its payload; "expected" ones (known to happen) count but stay hidden.
 const diagPayload = (d) => {
   try { return JSON.parse(d.payload) ?? {}; } catch { return d.payload ?? {}; }
@@ -249,7 +261,7 @@ if (document.body.classList.contains("login")) {
     return unit(Math.floor(d / 30), "month");
   };
   // Last seen counts to the day only (the hub writes it once a day, on purpose).
-  const seenDay = (ms) => (!ms ? "–" : Date.now() - ms < 86400000 ? "today" : Date.now() - ms < 2 * 86400000 ? "yesterday" : rel(ms));
+  const seenDay = (ms) => seenDayOf(ms, Date.now());
   const clock = (ms) => {
     if (!ms) return "";
     const d = new Date(ms), today = new Date().toDateString() === d.toDateString();
@@ -1553,6 +1565,7 @@ if (document.body.classList.contains("login")) {
     th.addEventListener("click", go);
     th.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); go(); } });
   }
+  const ALL_ROWS = 1000;
   const drawAllUsers = (h) => {
     for (const th of document.querySelectorAll("#all-users-table th[data-sort]")) {
       th.classList.toggle("sorted", th.dataset.sort === allSort.key);
@@ -1575,7 +1588,8 @@ if (document.body.classList.contains("login")) {
       const any = releasesKnown.map(([a]) => build(a)).sort().at(-1);
       newestRelease[p] = any && (!own || own.slice(0, 8) < any.slice(0, 8)) ? String(+any - 100) : own;
     }
-    for (const u of list) {
+    // Every account comes; the first ALL_ROWS of the order are drawn (a big dev hub's thousands stay quick).
+    for (const u of list.slice(0, ALL_ROWS)) {
       // No click: a name opens nothing (the support chat is reached from its own table).
       const tr = body.insertRow();
       // Two or more devices: a pill after the name with the count; each device (build, push, added, last seen) in its hover.
@@ -1628,9 +1642,12 @@ if (document.body.classList.contains("login")) {
       // Signed requests to strangers in 24 h (spec 3.3): a flood by a stranger stands out; contacts' are never counted.
       cell(tr, u.requests_24h ? num(u.requests_24h) : "–", u.requests_24h >= 100 ? "num bad" : "num muted");
       cell(tr, rel(u.created), "group", date(u.created));
-      cell(tr, seenDay(u.last_seen), null, u.last_seen ? new Date(u.last_seen).toLocaleDateString() : "never seen");
+      cell(tr, seenDay(u.last_seen), null, u.last_seen ? `${new Date(u.last_seen).toLocaleDateString(undefined, { timeZone: "UTC" })} (UTC day)` : "never seen");
     }
     if (!list.length) cell(body.insertRow(), h && !h.error ? "No users yet." : (h?.error || "No data"), "empty").colSpan = 11;
+    else if (list.length > ALL_ROWS || (h?.total ?? 0) > list.length)
+      cell(body.insertRow(), `${num(Math.min(ALL_ROWS, list.length))} of ${num(h?.total ?? list.length)} accounts in this order`
+        + ((h?.total ?? 0) > list.length ? ` (the ${num(list.length)} seen most recently are here)` : "") + ": sort by a column to see others.", "empty").colSpan = 11;
   };
 
   // ---- reports: handled is kept by the admin page (done.json); ticked in a user's details

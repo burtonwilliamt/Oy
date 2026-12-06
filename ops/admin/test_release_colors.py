@@ -41,5 +41,16 @@ class ReleaseColorTests(unittest.TestCase):
         self.assertEqual(hue["Below minimum"], 4)
 
 
+    def test_last_seen_by_the_utc_day(self):
+        src = Path(__file__).with_name("app.js").read_text()
+        fn = re.search(r"// @seen-day\n(.*?)// @end", src, re.S).group(1)
+        day, now = 86_400_000, 20_793 * 86_400_000 + 3_600_000  # 6 Dec 2026, 01:00 UTC
+        calls = [now - 1, now - 2 * 3_600_000, 20_792 * day, 20_791 * day + 5, 20_400 * day, 0, None]
+        js = fn + f"console.log(JSON.stringify({json.dumps(calls)}.map((ms) => seenDayOf(ms, {now}))))"
+        out = json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, check=True).stdout)
+        # 23:00 the day before is "yesterday", not "today" (two hours ago).
+        self.assertEqual(out, ["today", "yesterday", "yesterday", "Dec 4", "Nov 8, 2025", "–", "–"])
+
+
 if __name__ == "__main__":
     unittest.main()

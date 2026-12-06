@@ -31,6 +31,11 @@ OUT = os.environ.get("ADMIN_USERS_FILE", "./users.json")
 DAY_MS = 86400 * 1000
 WEEK_MS = 7 * DAY_MS
 LIMIT = 1000  # rows per hub; the totals count everyone
+# The users table's rows: every account up to USERS_LIMIT (the most recently seen first beyond it; the page sorts
+# them and draws the first rows of its order). 1,000 was too few: on a hub with more people seen in a day, every row
+# was today's, and the shares the page derives from the list (Secured, Attested over time) counted only them. A big
+# dev hub's thousands of never-seen test accounts stay out of users.json (about 0.5 KB a user).
+USERS_LIMIT = 5_000
 
 USERS = """
 SELECT u.id, u.created_at,
@@ -989,7 +994,7 @@ def hub(name: str, path: str) -> dict:
              "devices": devices, "last_seen": seen, "push": bool(push_token), "platform": platform,
              "secured": backup is not None, "backup_at": backup, "queued": queued, "app": text(app)}
             for uid, created, name, devices, seen, platform, push_token, backup, queued, app
-            in db.execute(USERS if has_app else USERS.replace("max(d.app)", "NULL"), (LIMIT,))
+            in db.execute(USERS if has_app else USERS.replace("max(d.app)", "NULL"), (USERS_LIMIT,))
         ], [])
         # Signed requests (spec 3.3) each user sent in the last 24 hours: strangers' floods. The hub counts requests
         # only, per hour (request_hours, kept 25 hours); a contact's delivery is sealed and never counted by sender.
