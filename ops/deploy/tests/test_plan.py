@@ -350,6 +350,41 @@ def test_update_refuses_unless_the_hub_says_it_is_safe(tmp_path, status, ok):
         assert "is retired but still a member" in done.stderr
 
 
+REMOVED = "node 7 was removed 14 h ago and may still hand over its rows for up to 23 h: wait until its handover_pending is None, or make sure it is dead or stopped"
+RETIRED = "hub-3 (id 9, generation 1) is retired but still a member: finish its leave, or remove it, first"
+
+
+@pytest.mark.parametrize("blockers,flag,ok", [
+    ([REMOVED], False, False),            # Murmur's block holds without the operator's word
+    ([REMOVED], True, True),              # the operator knows the removed node is stopped after its handover
+    ([REMOVED, REMOVED.replace("7", "8", 1)], True, True),
+    ([REMOVED, RETIRED], True, False),    # any other reason still refuses
+    ([RETIRED], True, False),
+    ([], True, False),                    # "not safe" without reasons: cannot tell, refused
+])
+def test_removed_stopped_lets_only_removals_pass(tmp_path, blockers, flag, ok):
+    import json
+    import subprocess
+    status = json.dumps({"upgrade": {"safe": False, "blockers": blockers}})
+    hub = tmp_path / "oy"
+    hub.write_text(f"#!/bin/sh\n[ \"$1 $2\" = \"status --json\" ] && echo '{status}'\n")
+    hub.chmod(0o755)
+    n = config.Node("hub-1", "local", "local", bin=str(hub), run_as="", listen="127.0.0.1:1")
+    done = subprocess.run(["sh", "-c", steps.upgrade_check(n, removed_stopped=flag).script], capture_output=True,
+                          text=True)
+    assert (done.returncode == 0) == ok, done
+    if ok:
+        assert "removed members, stopped after their handover" in done.stdout and "node 7 was removed" in done.stdout
+    else:
+        assert "refused: not safe to update now" in done.stderr, done
+
+
+def test_removed_stopped_reaches_update_and_murmur(tmp_path, capsys):
+    for cmd in (["update", "hub-2", "--binary", "/bin/true"], ["murmur", "hub-2"]):
+        out = dry(tmp_path, capsys, *cmd, "--removed-stopped", "--dry-run")
+        assert "--removed-stopped" in out and "removed members, stopped after their handover" in out, out[:400]
+
+
 def test_murmur_writes_one_node_s_murmur_toml_and_restarts_it(tmp_path, capsys):
     out = dry(tmp_path, capsys, "murmur", "hub-2", "--dry-run")
     titles = [line.split("] ", 1)[1].split(" -- ")[0] for line in out.splitlines() if line.startswith("# [")]
@@ -359,6 +394,17 @@ def test_murmur_writes_one_node_s_murmur_toml_and_restarts_it(tmp_path, capsys):
     assert "-- hub-1" not in out, "only the node named"
     with pytest.raises(SystemExit, match="one node at a time"):
         dry(tmp_path, capsys, "murmur", "hub-1", "hub-2", "--dry-run")
+
+
+def test_murmur_toml_is_readable_by_the_user_the_node_runs_as(tmp_path):
+    """A second instance beside the first (its own user): the file belongs to its group, not to `yo` (a hub that
+    cannot read its murmur.toml does not start)."""
+    s = config.parse({"mesh_name": "test", "operator_keys": ["ab" * 32],
+                      "node": [{"id": "hub-1", "zone": "eu", "ssh": "x", "etc": "/etc/oy-dev", "run_as": "yo-dev"},
+                               {"id": "hub-2", "zone": "us", "ssh": "y"}]})
+    write = lambda n: next(st for st in steps.murmur_plan(s, n) if st.title.startswith("murmur.toml")).script
+    assert "-o root -g yo-dev /dev/stdin /etc/oy-dev/murmur.toml" in write(s.node("hub-1"))
+    assert "-o root -g yo /dev/stdin" in write(s.node("hub-2"))
 
 
 def test_murmur_writes_what_the_config_renders_and_keeps_the_one_before(tmp_path):

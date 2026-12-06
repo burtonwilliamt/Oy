@@ -153,7 +153,10 @@ and caught up.
 
 First the hub must say the mesh is safe to update (`upgrade.safe` in its status, Murmur's upgrade blockers: a retired
 member, a removal within 23 h, a join within 5 minutes, a handover under way; "cannot tell" when the leader does not
-answer); else the plan stops with the reasons. A binary other than the config's `binary_sha256` is refused before
+answer); else the plan stops with the reasons. A removal holds updates for 23 hours, in case the removed node still
+hands its rows over; when the operator knows every such node is stopped after its handover (its hub exited as removed,
+its unit and socket disabled, its Murmur port unreachable), `--removed-stopped` (on `update` and `murmur`) lets those
+removals alone pass, and names them; any other reason still stops the plan. A binary other than the config's `binary_sha256` is refused before
 anything runs. Then: the binary uploaded beside the old one and its SHA-256 checked on the node; in a mesh of more
 than one node, a binary built with another Murmur refused (that update stops every node at once, above); the old
 binary kept as `BIN.prev`; the new one swapped in; restart; wait until healthy and caught up.

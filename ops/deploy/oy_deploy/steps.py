@@ -1044,11 +1044,23 @@ head -c 300 {NODE_STATS_DIR}/{e.name}/node.json; echo
 
 # --- update: one node at a time ----------------------------------------------------------------------------------
 
-def upgrade_check(n: Node) -> Step:
+REMOVED_ONLY = json_field(
+    '"yes" if (s.get("upgrade") or {}).get("blockers") and all(__import__("re").match(r"node \\d+ was removed ", b) '
+    'for b in s["upgrade"]["blockers"]) else "no"')
+
+
+def upgrade_check(n: Node, removed_stopped: bool = False) -> Step:
     """Refuses (exit 1, the plan stops) unless the hub says the mesh is safe to update now (Murmur's upgrade blockers:
-    a retired member, a recent removal or join, ...; "cannot tell" when the leader does not answer)."""
+    a retired member, a recent removal or join, ...; "cannot tell" when the leader does not answer).
+    `removed_stopped`: the operator knows every member removed within Murmur's 23 hours is stopped after its handover
+    (Murmur's own rule: an update is safe when the blockers name only such nodes): passes when every blocker is such a
+    removal, and names them; any other blocker still refuses."""
     check = f"""s=$({mesh_cmd(n, "status", "--json")}) || {{ echo "refused: no status from {n.id}" >&2; exit 1; }}
-if [ "$(printf '%s' "$s" | {SAFE})" != true ]; then
+if [ "$(printf '%s' "$s" | {SAFE})" != true ] && {'true' if removed_stopped else 'false'} \\
+    && [ "$(printf '%s' "$s" | {REMOVED_ONLY})" = yes ]; then
+  echo "safe but for removed members, stopped after their handover (--removed-stopped):"
+  printf '%s' "$s" | {BLOCKERS} | sed 's/^/  /'
+elif [ "$(printf '%s' "$s" | {SAFE})" != true ]; then
   echo "refused: not safe to update now:" >&2
   printf '%s' "$s" | {BLOCKERS} | sed 's/^/  /' >&2
   exit 1
@@ -1065,7 +1077,7 @@ def handoff(n: Node) -> Step:
                 f'{mesh_cmd(n, "leader-handoff")} || echo "no handoff (an oy of before): the mesh elects"\n')
 
 
-def murmur_plan(s: Settings, n: Node) -> list[Step]:
+def murmur_plan(s: Settings, n: Node, removed_stopped: bool = False) -> list[Step]:
     """One node's murmur.toml written again as this config renders it (Oy's tables under the operator's [murmur]: a
     changed redundancy or parity), then a restart, as `update` does one: refused unless the mesh is safe to update now,
     and unless the node's oy reads this murmur.toml (one that names its Murmur wire version, which reads `[tables]
@@ -1077,9 +1089,9 @@ def murmur_plan(s: Settings, n: Node) -> list[Step]:
     write = (f"cat > {q(path + '.new')}\n"
              f"diff -u {q(path)} {q(path + '.new')} && {{ rm -f {q(path + '.new')}; echo 'unchanged'; exit 0; }} || true\n"
              f"cp -a {q(path)} {q(prev)}\n"
-             f"{put(path)} < {q(path + '.new')}\nrm -f {q(path + '.new')}\n")
+             f"{put(path, group=n.run_as or 'yo')} < {q(path + '.new')}\nrm -f {q(path + '.new')}\n")
     return [
-        upgrade_check(n),
+        upgrade_check(n, removed_stopped),
         Step("murmur", "an oy that reads this murmur.toml", n, reads),
         Step("murmur", "murmur.toml (the one before kept as .prev)", n, write,
              stdin=("text", murmur_toml(s, n, s.nodes))),
@@ -1114,7 +1126,7 @@ exit 1
 """
 
 
-def update_plan(n: Node, binary: str, sha256: str, alone: bool) -> list[Step]:
+def update_plan(n: Node, binary: str, sha256: str, alone: bool, removed_stopped: bool = False) -> list[Step]:
     """One node's update in place: no `oy leave` (final in Murmur 0.2: a node that left never comes back), only a
     restart, which the mesh rides out as any restart. Refused unless the hub says the mesh is safe to update now; the
     upload's SHA-256 checked on the node; in a mesh of more nodes (`alone` false) a binary of another Murmur wire
@@ -1122,7 +1134,7 @@ def update_plan(n: Node, binary: str, sha256: str, alone: bool) -> list[Step]:
     (OPERATING.md). Another Murmur of the same wire version runs beside the old one, node by node. The binary before
     stays beside it (`.prev`) for a rollback by hand."""
     new, cur, prev = q(n.bin + ".new"), q(n.bin), q(n.bin + ".prev")
-    steps = [upgrade_check(n)]
+    steps = [upgrade_check(n, removed_stopped)]
     steps.append(Step("update", "upload binary (checksum checked on the node)", n,
                       f"cat > {new}\nchmod 0755 {new}\n"
                       f'echo "{sha256}  {n.bin}.new" | sha256sum -c --quiet - || '

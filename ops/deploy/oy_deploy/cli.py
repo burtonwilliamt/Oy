@@ -214,7 +214,7 @@ def cmd_update(s: config.Settings, a) -> int:
     if s.binary_sha256 and digest != s.binary_sha256 and not a.dry_run:
         raise SystemExit(f"oy-deploy update: {path}: sha256 {digest}, the config pins {s.binary_sha256} "
                          "(update binary_sha256 for a new release)")
-    plan = steps.update_plan(n, path, digest, alone=len(s.nodes) == 1)
+    plan = steps.update_plan(n, path, digest, alone=len(s.nodes) == 1, removed_stopped=a.removed_stopped)
     if use_tui(a):
         from .tui import RunApp
         return RunApp(s, plan, f"update {n.id}").run() or 0
@@ -227,7 +227,7 @@ def cmd_murmur(s: config.Settings, a) -> int:
     run; the operator starts the next once this one is healthy and caught up."""
     if len(a.nodes) != 1:
         raise SystemExit("oy-deploy murmur: one node at a time: oy-deploy murmur NODE")
-    plan = steps.murmur_plan(s, s.node(a.nodes[0]))
+    plan = steps.murmur_plan(s, s.node(a.nodes[0]), removed_stopped=a.removed_stopped)
     if use_tui(a):
         from .tui import RunApp
         return RunApp(s, plan, f"murmur {a.nodes[0]}").run() or 0
@@ -540,11 +540,15 @@ def parser() -> argparse.ArgumentParser:
     up = sub.add_parser("update", help="rolling update: leave, replace binary, restart, wait healthy")
     up.add_argument("nodes", nargs="*", help="the one node to update")
     up.add_argument("--binary", help="the oy binary to install")
+    up.add_argument("--removed-stopped", action="store_true",
+                    help="the members removed within Murmur's 23 hours are stopped after their handover: their removals alone do not hold the update (any other reason still does)")
     common(up)
 
     mu = sub.add_parser("murmur", help="a node's murmur.toml as the config renders it ([murmur] redundancy, parity), "
                         "then a restart; one node per run")
     mu.add_argument("nodes", nargs="*", help="the one node")
+    mu.add_argument("--removed-stopped", action="store_true",
+                    help="as for update: removed members stopped after their handover do not hold it")
     common(mu)
 
     ap = sub.add_parser("apps", help="the apps' sections and keys onto the nodes, then oy reload, one by one")
